@@ -249,6 +249,16 @@ pub mod ffi {
         pub fn ava1_test_refuse_key(key: *const u8);
         pub fn ava1_test_last_pair_code() -> u32;
         pub fn ava1_test_logs() -> u32;
+        pub fn ava1_test_ends(out: *mut u8, cap: usize) -> usize;
+        pub fn ava1_test_ends_clear();
+        pub fn ava1_test_end_format(
+            reason: c_int,
+            err: c_int,
+            detail: *const c_char,
+            out: *mut u8,
+            cap: usize,
+        ) -> usize;
+        pub fn ava1_end_reason_name(reason: c_int) -> *const c_char;
         pub fn ava1_server_open_pairing(seconds: u32);
         pub fn ava1_server_pairing_open() -> c_int;
         pub fn ava1_server_stop();
@@ -931,6 +941,16 @@ impl CServer {
         unsafe { ffi::ava1_test_logs() }
     }
 
+    /// The connection-end records (`ava1_end_format` lines) since the last [`CServer::clear_ends`].
+    pub fn ends(&self) -> Vec<String> {
+        c_ends()
+    }
+
+    /// Forgets the connection-end records seen so far.
+    pub fn clear_ends(&self) {
+        unsafe { ffi::ava1_test_ends_clear() }
+    }
+
     pub fn open_pairing(&self, seconds: u32) {
         unsafe { ffi::ava1_server_open_pairing(seconds) }
     }
@@ -978,6 +998,33 @@ impl Drop for CServer {
             unsafe { ffi::ava1_server_stop() };
         }
     }
+}
+
+/// The connection-end records collected by the test server's `on_end`.
+pub fn c_ends() -> Vec<String> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let n = unsafe { ffi::ava1_test_ends(buf.as_mut_ptr(), buf.len()) };
+    String::from_utf8_lossy(&buf[..n])
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// `ava1_end_format` of a fixed record with this reason, err and detail.
+pub fn c_end_format(reason: i32, err: i32, detail: &str) -> String {
+    let d = CString::new(detail).unwrap();
+    let mut buf = vec![0u8; 512];
+    let n =
+        unsafe { ffi::ava1_test_end_format(reason, err, d.as_ptr(), buf.as_mut_ptr(), buf.len()) };
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+/// `ava1_end_reason_name`.
+pub fn c_end_reason_name(reason: i32) -> String {
+    let p = unsafe { ffi::ava1_end_reason_name(reason) };
+    unsafe { std::ffi::CStr::from_ptr(p) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// `ava1_job_retire` on a job that is no longer listed (0 = refused, as it must be).

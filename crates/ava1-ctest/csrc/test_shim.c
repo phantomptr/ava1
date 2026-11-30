@@ -46,6 +46,56 @@ static void on_log(const char *msg) {
     __atomic_add_fetch(&g_logs, 1, __ATOMIC_SEQ_CST);
 }
 
+/* Connection-end records (ava1_server_cfg_t.on_end), formatted, one per line. */
+static pthread_mutex_t g_ends_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_ends[64 * 1024];
+static size_t g_ends_len;
+
+static void on_end(const ava1_end_t *e) {
+    char line[512];
+    size_t n = ava1_end_format(e, line, sizeof line);
+    pthread_mutex_lock(&g_ends_mu);
+    if (g_ends_len + n + 2 < sizeof g_ends) {
+        memcpy(g_ends + g_ends_len, line, n);
+        g_ends_len += n;
+        g_ends[g_ends_len++] = '\n';
+        g_ends[g_ends_len] = '\0';
+    }
+    pthread_mutex_unlock(&g_ends_mu);
+}
+
+size_t ava1_test_ends(char *out, size_t cap) {
+    size_t n;
+    pthread_mutex_lock(&g_ends_mu);
+    n = g_ends_len < cap ? g_ends_len : cap;
+    memcpy(out, g_ends, n);
+    pthread_mutex_unlock(&g_ends_mu);
+    return n;
+}
+
+void ava1_test_ends_clear(void) {
+    pthread_mutex_lock(&g_ends_mu);
+    g_ends_len = 0;
+    g_ends[0] = '\0';
+    pthread_mutex_unlock(&g_ends_mu);
+}
+
+size_t ava1_test_end_format(int reason, int err, const char *detail, char *out, size_t cap) {
+    ava1_end_t e;
+    memset(&e, 0, sizeof e);
+    e.sid[0] = 0xab;
+    e.sid[7] = 0x01;
+    e.lane = 3;
+    e.reason = (uint8_t)reason;
+    e.err = err;
+    e.ip = 0x0100007fu; /* 127.0.0.1 in network order on a little-endian host */
+    e.age_ms = 1500;
+    e.idle_ms = 20;
+    snprintf(e.peer_name, sizeof e.peer_name, "%s", "pc \"x\"\n");
+    snprintf(e.detail, sizeof e.detail, "%s", detail);
+    return ava1_end_format(&e, out, cap);
+}
+
 static void on_pair(const char *name, uint32_t code) {
     (void)name;
     __atomic_add_fetch(&g_pair_requests, 1, __ATOMIC_SEQ_CST);
@@ -201,6 +251,7 @@ int ava1_test_server_start(const uint8_t secret[32], const char *peers_path, con
     cfg.log = on_log;
     cfg.rpc = rpc;
     cfg.refused = t_refused;
+    cfg.on_end = on_end;
     ava1_test_refuse_key(NULL);
     __atomic_store_n(&g_logs, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_pair_requests, 0, __ATOMIC_SEQ_CST);
@@ -493,6 +544,7 @@ int ava1_test_server_start_echo(const uint8_t secret[32], const char *peers_path
     cfg.handshake_ms = handshake_ms;
     cfg.rpc = rpc;
     cfg.data = &ECHO;
+    cfg.on_end = on_end;
     cfg.caps = AVA1_CAP_DATA_PLANE;
     rc = ava1_server_start(&cfg);
     return rc != 0 ? rc : (int)ava1_server_port();
@@ -2099,6 +2151,7 @@ int ava1_test_server_start_data(const uint8_t secret[32], const char *peers_path
     cfg.handshake_ms = handshake_ms;
     cfg.rpc = data_rpc; /* the data plane's methods, then node.info */
     cfg.data = ava1_data_hooks();
+    cfg.on_end = on_end;
     cfg.caps = AVA1_CAP_DATA_PLANE | AVA1_CAP_SHARED_JOBS; /* what an application embedding the node does */
     rc = ava1_server_start(&cfg);
     if (rc != 0) {

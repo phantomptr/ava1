@@ -41,6 +41,7 @@ static uint64_t rate_deadline(uint64_t now, uint32_t grace_ms, uint32_t min_rate
 static int write_all(ava1_conn_t *c, const uint8_t *p, size_t n, size_t *sent) {
     int fd = c->fd;
     uint64_t deadline = 0;
+    c->tx_errno = 0;
     if (c->send_idle_ms && c->min_rate) deadline = rate_deadline(ava1_now_ms(), c->send_idle_ms, c->min_rate, n);
     while (n > 0) {
         ssize_t k;
@@ -60,6 +61,7 @@ static int write_all(ava1_conn_t *c, const uint8_t *p, size_t n, size_t *sent) {
             pr = poll(&pf, 1, wait);
             if (pr < 0) {
                 if (errno == EINTR) continue;
+                c->tx_errno = errno;
                 return AVA1_E_IO;
             }
             if (pr == 0) return AVA1_E_TIMEOUT; /* the peer stopped reading */
@@ -69,6 +71,7 @@ static int write_all(ava1_conn_t *c, const uint8_t *p, size_t n, size_t *sent) {
         if (k < 0) {
             if (errno == EINTR) continue;
             if ((errno == EAGAIN || errno == EWOULDBLOCK) && c->send_idle_ms) continue;
+            c->tx_errno = errno;
             return (errno == EAGAIN || errno == EWOULDBLOCK) ? AVA1_E_TIMEOUT : AVA1_E_IO;
         }
         p += k;
@@ -112,7 +115,10 @@ static int read_all(ava1_conn_t *c, uint8_t *p, size_t n) {
                      * to write, writing a reply): the peer's bytes may be waiting unread.
                      * Silence is only what nothing to read right now proves. */
                     int ready = readable_now(fd);
-                    if (ready < 0) return AVA1_E_IO;
+                    if (ready < 0) {
+                        c->rx_errno = errno;
+                        return AVA1_E_IO;
+                    }
                     if (ready == 0) return AVA1_E_TIMEOUT;
                     goto take;
                 }
@@ -125,6 +131,7 @@ static int read_all(ava1_conn_t *c, uint8_t *p, size_t n) {
             pr = poll(&pf, 1, wait);
             if (pr < 0) {
                 if (errno == EINTR) continue;
+                c->rx_errno = errno;
                 return AVA1_E_IO;
             }
             if (c->tick && c->tick(c->tick_arg) != 0) return AVA1_E_CLOSED;
@@ -135,6 +142,7 @@ static int read_all(ava1_conn_t *c, uint8_t *p, size_t n) {
         if (k == 0) return AVA1_E_CLOSED;
         if (k < 0) {
             if (errno == EINTR) continue;
+            c->rx_errno = errno;
             return (errno == EAGAIN || errno == EWOULDBLOCK) ? AVA1_E_TIMEOUT : AVA1_E_IO;
         }
         c->last_rx_ms = ava1_now_ms();
@@ -142,6 +150,12 @@ static int read_all(ava1_conn_t *c, uint8_t *p, size_t n) {
         n -= (size_t)k;
     }
     return 0;
+}
+
+/* Records why this side broke the connection; the first reason stays. */
+static void broke(ava1_conn_t *c, int why, int err) {
+    int none = 0;
+    if (atomic_compare_exchange_strong(&c->broke_why, &none, why)) c->broke_errno = err;
 }
 
 void ava1_conn_init(ava1_conn_t *c, int fd) {
@@ -187,6 +201,7 @@ static int send_frame_locked(ava1_conn_t *c, uint8_t type, uint8_t flags, uint32
     ava1_header_encode(&h, frame);
     if (c->keyed && c->send_ctr >= AVA1_NONCE_CEILING) {
         /* Nonce space exhausted: never seal again under this key. */
+        broke(c, AVA1_BROKE_NONCE, 0);
         c->broken = 1;
         shutdown(c->fd, SHUT_RDWR);
         return AVA1_E_IO;
@@ -198,6 +213,8 @@ static int send_frame_locked(ava1_conn_t *c, uint8_t type, uint8_t flags, uint32
     rc = write_all(c, frame, total, &sent);
     if (rc != 0 && (sent > 0 || c->keyed)) {
         /* Half a frame, or a counter spent on a frame the peer never got. */
+        if (rc == AVA1_E_TIMEOUT) broke(c, AVA1_BROKE_SEND_STALL, 0);
+        else broke(c, AVA1_BROKE_SEND_ERROR, c->tx_errno);
         c->broken = 1;
         shutdown(c->fd, SHUT_RDWR);
     }
@@ -341,6 +358,7 @@ int ava1_conn_post(ava1_conn_t *c, uint8_t type, uint8_t flags, uint32_t channel
     if (c->broken) return AVA1_E_IO;
     if (len > AVA1_Q_BYTES) {
         /* One frame alone over the bound: the connection cannot carry it. */
+        broke(c, AVA1_BROKE_QUEUE_FULL, 0);
         c->broken = 1;
         shutdown(c->fd, SHUT_RDWR);
         return AVA1_E_BUSY;
@@ -359,6 +377,7 @@ int ava1_conn_post(ava1_conn_t *c, uint8_t type, uint8_t flags, uint32_t channel
     } else if (c->q_n >= AVA1_Q_ENTRIES || c->q_bytes + len > AVA1_Q_BYTES) {
         /* A peer that lets the queue fill is not draining: the connection is over. */
         rc = AVA1_E_BUSY;
+        broke(c, AVA1_BROKE_QUEUE_FULL, 0);
         c->broken = 1;
         shutdown(c->fd, SHUT_RDWR);
     } else {

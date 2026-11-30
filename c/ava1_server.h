@@ -28,6 +28,64 @@ typedef struct {
     void (*on_session_end)(const uint8_t sid[16]);
 } ava1_data_hooks_t;
 
+/* Why one connection of a session ended (diagnostics only: never on the wire). Every connection
+ * that sent at least one byte gets one record when it ends (ava1_server_cfg_t.on_end): lane 0 is
+ * the control connection, so its record says why the session ended; a lane's says why that lane
+ * did. Never renumber: an embedder may keep the numbers in a log. */
+enum {
+    AVA1_END_UNKNOWN = 0,
+    AVA1_END_PEER_BYE = 1,          /* the peer said goodbye: a normal finish */
+    AVA1_END_PEER_CLOSED = 2,       /* the peer closed the connection without a goodbye */
+    AVA1_END_PEER_RESET = 3,        /* the connection was reset under us (err: ECONNRESET, EPIPE) */
+    AVA1_END_PEER_ERROR = 4,        /* the peer sent an Error frame (err: its code) */
+    AVA1_END_SOCKET_ERROR = 5,      /* another socket error (err: errno) */
+    AVA1_END_IDLE_TIMEOUT = 6,      /* nothing received for dead_after_ms */
+    AVA1_END_SLOW_FRAME = 7,        /* a frame arrived slower than min_frame_rate */
+    AVA1_END_HANDSHAKE_TIMEOUT = 8, /* the handshake or Join did not finish within handshake_ms */
+    AVA1_END_SEND_STALL = 9,        /* our send made no progress: the peer stopped reading (its window is full) */
+    AVA1_END_QUEUE_FULL = 10,       /* our queue to the peer filled: it is not draining */
+    AVA1_END_SEND_ERROR = 11,       /* our send failed (err: errno) */
+    AVA1_END_PROTOCOL = 12,         /* a malformed or unexpected frame (detail names it) */
+    AVA1_END_AUTH = 13,             /* a frame that does not open, a refused Join, a frame before pairing */
+    AVA1_END_REFUSED = 14,          /* the device is blocked, or not paired while pairing is closed */
+    AVA1_END_PAIRING_EXPIRED = 15,  /* a pairing that was not confirmed in time */
+    AVA1_END_CREDIT = 16,           /* a lane frame over its credit, or over the data budget */
+    AVA1_END_DATA_REFUSED = 17,     /* the data layer refused a frame (detail) */
+    AVA1_END_NO_MEMORY = 18,        /* out of memory */
+    AVA1_END_LIMIT = 19,            /* a session, connection, address or descriptor limit */
+    AVA1_END_LANE_REPLACED = 20,    /* a newer connection took this lane over */
+    AVA1_END_SESSION_REPLACED = 21, /* the same device opened a new session */
+    AVA1_END_SESSION_ENDED = 22,    /* a lane of a session whose control connection had ended */
+    AVA1_END_HANGUP = 23,           /* this side ended the session (ava1_server_hangup) */
+    AVA1_END_FORGOTTEN = 24,        /* the device was removed from the trust store */
+    AVA1_END_STOPPING = 25,         /* the server is stopping */
+    AVA1_END_INTERNAL = 26,         /* no random source, a thread that would not start, a spent nonce */
+    AVA1_END_COUNT
+};
+
+/* One connection's end. */
+typedef struct {
+    uint8_t sid[16];    /* all zero when it ended before it belonged to a session */
+    uint16_t lane;      /* 0 = control */
+    uint8_t reason;     /* AVA1_END_* */
+    int err;            /* the errno or the AVA1 code behind it, or 0 */
+    uint32_t ip;        /* peer address, network order (0 for a console this one dialled) */
+    uint64_t age_ms;    /* how long the connection lived */
+    uint64_t idle_ms;   /* since its last byte arrived */
+    char peer_name[64]; /* what the device called itself; empty before the handshake */
+    char detail[96];    /* which frame, which check; may be empty */
+} ava1_end_t;
+
+/* "peer-bye", "idle-timeout", ...: short, stable, one word. */
+const char *ava1_end_reason_name(int reason);
+/* One line, no newline: `sid=<first 8 bytes hex> lane=L reason=R err=E ip=A age_ms=N idle_ms=N
+ * peer="P" detail="D"` (err text after the number when it is an errno). Quotes and control bytes
+ * in P and D become '?'. Returns the length written (cut to cap - 1). */
+size_t ava1_end_format(const ava1_end_t *e, char *out, size_t cap);
+/* For data hooks (they run on the connection's reader thread): why the hook is about to refuse a
+ * frame, so the record of the connection it closes says so. The first note of a connection stays. */
+void ava1_server_end_note(int reason, int err, const char *detail);
+
 typedef struct ava1_server_cfg {
     uint16_t port;              /* 0 = any free port (tests) */
     int bind_loopback;          /* 1 = 127.0.0.1 only (tests) */
@@ -77,6 +135,9 @@ typedef struct ava1_server_cfg {
     int (*refused)(const uint8_t key[32]);
     /* What an operator should know (an unreadable peers file, a pairing not stored). */
     void (*log)(const char *msg);
+    /* A connection ended (see ava1_end_t). Runs on that connection's own thread with no server
+     * lock held, after the connection stopped serving; must not block for long. NULL = none. */
+    void (*on_end)(const ava1_end_t *e);
     /* Runs on a worker thread. Returns an AVA1 status; writes the body to out. */
     int (*rpc)(uint16_t method, const uint8_t *body, uint32_t body_len, uint8_t *out, size_t cap,
                size_t *out_len);

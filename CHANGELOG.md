@@ -11,6 +11,22 @@ C library:
   payload SDK's `utimensat`, a bare system call stub, and the console kept the write time, so a
   skip-existing upload that compares size and time sent every file again. It now uses `utimes`
   (then `futimes`, then `utimensat`) and logs the first failure.
+- Every connection that ends says why. A new `on_end` callback in the server config gets an
+  `ava1_end_t` for each connection that sent at least one byte: its session and lane (0 = the
+  control connection, so its record is why the session ended), a reason code (`AVA1_END_*`: the
+  peer said goodbye, closed, reset the connection or sent an Error; nothing arrived for
+  `dead_after_ms`; a frame slower than the rate floor; a send that stalled because the peer stopped
+  reading; a protocol, authentication or pairing failure; a refused device; credit or data budget;
+  out of memory; a session, connection or descriptor limit; a newer lane or session replacing it; a
+  hangup; the server stopping), the errno or code behind it, the peer's address and name, how long
+  it lived and how long since its last byte. `ava1_end_format` makes it one line;
+  `ava1_server_end_note` lets the data hooks say why they refuse a frame. Connections refused in the
+  accept loop (a limit, no descriptor left) get a record too, at most one a second. Nothing on the
+  wire changes.
+
+Rust crate:
+
+- `Session::session_id()`: the id the server gave the session, to match a server's records of it.
 
 ## 1.0.13
 

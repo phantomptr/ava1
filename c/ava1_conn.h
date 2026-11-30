@@ -45,6 +45,14 @@ typedef struct {
     /* A write failed part-way (or after sealing): the stream is torn, so nothing more
      * is sent. Read and written from several threads. */
     _Atomic int broken;
+    /* Why this side broke it (AVA1_BROKE_*, the first one wins) and the errno behind it: what a
+     * session-end record names, since the reader then sees only its own read fail. */
+    _Atomic int broke_why;
+    _Atomic int broke_errno;
+    /* errno of the reader's last failed read (0 = none, or end of stream). Reader thread only. */
+    int rx_errno;
+    /* errno of the last failed write. Under wmu. */
+    int tx_errno;
     /* Liveness after the handshake (SPEC.md §6). Any byte received is proof of life, so a
      * large frame on a slow link never looks dead; set by the reader before serving. */
     uint32_t idle_ms;     /* a read with no byte for this long fails (AVA1_E_TIMEOUT); 0 = none */
@@ -74,6 +82,12 @@ typedef struct {
     size_t q_bytes;
     ava1_qitem_t *q_head, *q_tail;
 } ava1_conn_t;
+
+/* Why this side broke a connection (ava1_conn_t.broke_why). */
+#define AVA1_BROKE_SEND_STALL 1 /* a send made no progress: the peer stopped reading */
+#define AVA1_BROKE_SEND_ERROR 2 /* a send failed (broke_errno) */
+#define AVA1_BROKE_QUEUE_FULL 3 /* the post queue filled: the peer is not draining */
+#define AVA1_BROKE_NONCE 4      /* the nonce space is spent */
 
 /* CLOCK_MONOTONIC in milliseconds. */
 uint64_t ava1_now_ms(void);

@@ -88,6 +88,7 @@ typedef struct {
     /* The same device connected again: this session is over. It keeps its slot until its
      * control thread leaves, but no lane may join it and it is no longer counted. */
     int superseded;
+    uint8_t end_why; /* why it was superseded (AVA1_END_*): what its connections' records say */
     conn_t *members[MEMBERS];
     /* This console dialled the peer (ava1_server_dial): its lanes are ours, no Join comes in. */
     int outbound;
@@ -175,6 +176,192 @@ static void slog(const char *fmt, ...) {
 }
 
 static uint32_t cfg_or(uint32_t v, uint32_t dflt) { return v ? v : dflt; }
+
+static uint64_t now_ms(void);
+
+/* ---- why a connection ended (ava1_end_t) ---------------------------------------------------- */
+
+/* Each connection has its own reader thread (conn_main, outbound_main), so what is known about
+ * how it ends lives in thread-local state: the first reason noted stays (later ones are what the
+ * first caused, such as our own shutdown read back as a closed socket). */
+static __thread struct {
+    int active; /* a byte arrived: the connection gets a record */
+    int noted;
+    uint8_t reason;
+    int err;
+    uint64_t start_ms;
+    uint8_t sid[16];
+    uint16_t lane;
+    char peer_name[64];
+    char detail[96];
+} t_end;
+
+static void end_vnote(int reason, int err, const char *fmt, va_list ap) {
+    if (t_end.noted) return;
+    t_end.noted = 1;
+    t_end.reason = (uint8_t)reason;
+    t_end.err = err;
+    vsnprintf(t_end.detail, sizeof t_end.detail, fmt, ap);
+}
+
+static void end_note(int reason, int err, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    end_vnote(reason, err, fmt, ap);
+    va_end(ap);
+}
+
+void ava1_server_end_note(int reason, int err, const char *detail) {
+    end_note(reason, err, "%s", detail ? detail : "");
+}
+
+static void end_where(const uint8_t sid[16], uint16_t lane) {
+    memcpy(t_end.sid, sid, 16);
+    t_end.lane = lane;
+}
+
+/* Why this side broke the connection, if it did (a send that stalled or failed, a full queue). */
+static int end_from_broke(ava1_conn_t *c) {
+    int e = atomic_load(&c->broke_errno);
+    switch (atomic_load(&c->broke_why)) {
+    case AVA1_BROKE_SEND_STALL:
+        end_note(AVA1_END_SEND_STALL, 0, "a send made no progress for %u ms: the peer stopped reading",
+                 (unsigned)c->send_idle_ms);
+        return 1;
+    case AVA1_BROKE_SEND_ERROR:
+        if (e == ECONNRESET || e == EPIPE) end_note(AVA1_END_PEER_RESET, e, "sending: %s", strerror(e));
+        else end_note(AVA1_END_SEND_ERROR, e, "sending: %s", e ? strerror(e) : "failed");
+        return 1;
+    case AVA1_BROKE_QUEUE_FULL:
+        end_note(AVA1_END_QUEUE_FULL, 0, "the queue to the peer filled: it is not reading");
+        return 1;
+    case AVA1_BROKE_NONCE:
+        end_note(AVA1_END_INTERNAL, 0, "the nonce space is spent");
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* A send of ours failed (`what` it was). */
+static void end_from_send(ava1_conn_t *c, const char *what) {
+    if (!end_from_broke(c)) end_note(AVA1_END_SEND_ERROR, c->tx_errno, "sending %s failed", what);
+}
+
+/* A read failed with rc (AVA1_E_*); `body`: it was reading a frame's body. */
+static void end_from_read(ava1_conn_t *c, int rc, int body) {
+    int e = c->rx_errno;
+    if (end_from_broke(c)) return;
+    switch (rc) {
+    case AVA1_E_CLOSED:
+        end_note(AVA1_END_PEER_CLOSED, 0, "the peer closed the connection");
+        break;
+    case AVA1_E_IO:
+        if (e == ECONNRESET || e == EPIPE) end_note(AVA1_END_PEER_RESET, e, "%s", strerror(e));
+        else end_note(AVA1_END_SOCKET_ERROR, e, "%s", e ? strerror(e) : "read failed");
+        break;
+    case AVA1_E_TIMEOUT:
+        if (!c->idle_ms) end_note(AVA1_END_HANDSHAKE_TIMEOUT, 0, "the handshake did not finish in time");
+        else if (body && now_ms() - c->last_rx_ms < c->idle_ms)
+            end_note(AVA1_END_SLOW_FRAME, 0, "a frame arrived slower than %u bytes/s", (unsigned)c->min_rate);
+        else end_note(AVA1_END_IDLE_TIMEOUT, 0, "nothing received for %u ms", (unsigned)c->idle_ms);
+        break;
+    case AVA1_E_TAG:
+        end_note(AVA1_END_AUTH, rc, "a frame did not open under the connection's key");
+        break;
+    case AVA1_E_TOOLONG:
+        end_note(AVA1_END_PROTOCOL, rc, "a frame larger than allowed");
+        break;
+    default:
+        end_note(AVA1_END_PROTOCOL, rc, "a bad frame header (%d)", rc);
+        break;
+    }
+}
+
+static const char *const END_NAMES[AVA1_END_COUNT] = {
+    "unknown",         "peer-bye",         "peer-closed",   "peer-reset",        "peer-error",
+    "socket-error",    "idle-timeout",     "slow-frame",    "handshake-timeout", "send-stall",
+    "queue-full",      "send-error",       "protocol",      "auth",              "refused",
+    "pairing-expired", "credit",           "data-refused",  "no-memory",         "limit",
+    "lane-replaced",   "session-replaced", "session-ended", "hangup",            "forgotten",
+    "stopping",        "internal",
+};
+
+const char *ava1_end_reason_name(int reason) {
+    return reason >= 0 && reason < AVA1_END_COUNT ? END_NAMES[reason] : "unknown";
+}
+
+/* Printable ASCII without quotes: one line that cannot be forged into two. */
+static void end_clean(const char *in, char *out, size_t cap) {
+    size_t i;
+    for (i = 0; i + 1 < cap && in[i]; i++) {
+        unsigned char ch = (unsigned char)in[i];
+        out[i] = (ch < 0x20 || ch >= 0x7f || ch == '"') ? '?' : (char)ch;
+    }
+    out[i] = '\0';
+}
+
+size_t ava1_end_format(const ava1_end_t *e, char *out, size_t cap) {
+    char name[64], det[96];
+    int n;
+    if (!cap) return 0;
+    end_clean(e->peer_name, name, sizeof name);
+    end_clean(e->detail, det, sizeof det);
+    n = snprintf(out, cap,
+                 "sid=%02x%02x%02x%02x%02x%02x%02x%02x lane=%u reason=%s err=%d ip=%u.%u.%u.%u age_ms=%llu "
+                 "idle_ms=%llu peer=\"%s\" detail=\"%s\"",
+                 e->sid[0], e->sid[1], e->sid[2], e->sid[3], e->sid[4], e->sid[5], e->sid[6], e->sid[7],
+                 (unsigned)e->lane, ava1_end_reason_name(e->reason), e->err, e->ip & 0xffu, (e->ip >> 8) & 0xffu,
+                 (e->ip >> 16) & 0xffu, e->ip >> 24, (unsigned long long)e->age_ms, (unsigned long long)e->idle_ms,
+                 name, det);
+    if (n < 0) {
+        out[0] = '\0';
+        return 0;
+    }
+    return (size_t)n < cap ? (size_t)n : cap - 1;
+}
+
+/* Hands the embedder this thread's connection record (once a byte arrived). No lock held. */
+static void end_emit(ava1_conn_t *c, uint32_t ip) {
+    ava1_end_t e;
+    uint64_t t = now_ms();
+    if (!t_end.active || !S.cfg.on_end) return;
+    memset(&e, 0, sizeof e);
+    memcpy(e.sid, t_end.sid, 16);
+    e.lane = t_end.lane;
+    e.reason = t_end.noted ? t_end.reason : AVA1_END_UNKNOWN;
+    e.err = t_end.err;
+    e.ip = ip;
+    e.age_ms = t - t_end.start_ms;
+    e.idle_ms = c->last_rx_ms ? t - c->last_rx_ms : e.age_ms;
+    snprintf(e.peer_name, sizeof e.peer_name, "%s", t_end.peer_name);
+    snprintf(e.detail, sizeof e.detail, "%s", t_end.detail);
+    S.cfg.on_end(&e);
+}
+
+/* A record for a connection refused before it had a thread (the accept loop: a limit, or no
+ * descriptor left). At most one a second; the ones left out are counted in the next. Accept loop
+ * only. */
+static void end_refused(uint32_t ip, int err, const char *why) {
+    static uint64_t last_ms;
+    static unsigned skipped;
+    ava1_end_t e;
+    uint64_t t = now_ms();
+    if (!S.cfg.on_end) return;
+    if (last_ms && t - last_ms < 1000u) {
+        skipped++;
+        return;
+    }
+    last_ms = t;
+    memset(&e, 0, sizeof e);
+    e.reason = AVA1_END_LIMIT;
+    e.err = err;
+    e.ip = ip;
+    if (skipped) snprintf(e.detail, sizeof e.detail, "%s (and %u more refused)", why, skipped);
+    else snprintf(e.detail, sizeof e.detail, "%s", why);
+    skipped = 0;
+    S.cfg.on_end(&e);
+}
 
 /* Monotonic only: a settimeofday jump on the console must not age or revive anything. */
 static uint64_t now_ms(void) { return ava1_now_ms(); }
@@ -268,6 +455,7 @@ static void supersede_locked(int keep, const uint8_t peer[32], const sess_terms_
             !(k->restricted && s->restricted && memcmp(k->r_job, s->r_job, 16) == 0))
             continue;
         s->superseded = 1;
+        if (!s->end_why) s->end_why = AVA1_END_SESSION_REPLACED;
         for (m = 0; m < MEMBERS; m++) {
             if (!s->members[m]) continue;
             release_ip_locked(s->members[m]);
@@ -477,6 +665,33 @@ static int lane_current(int idx, const uint8_t sid[16], uint16_t lane, uint32_t 
     ok = sess_is_locked(idx, sid) && !S.sessions[idx].superseded && S.sessions[idx].lane_gen[lane] == gen;
     pthread_mutex_unlock(&mu);
     return ok;
+}
+
+/* Whether the session's own state ended this connection (stop, supersede, hangup, a newer lane,
+ * a session already gone): noted, 1. Checked before a failed read is blamed on the peer, since
+ * those paths shut the socket down and the read then sees it closed. */
+static int end_from_session(int idx, const uint8_t sid[16], uint16_t lane, uint32_t gen) {
+    int why = 0;
+    if (S.stopping) {
+        end_note(AVA1_END_STOPPING, 0, "the server is stopping");
+        return 1;
+    }
+    pthread_mutex_lock(&mu);
+    if (!sess_is_locked(idx, sid)) why = lane ? AVA1_END_SESSION_ENDED : 0;
+    else if (S.sessions[idx].superseded)
+        why = S.sessions[idx].end_why ? S.sessions[idx].end_why : AVA1_END_SESSION_REPLACED;
+    else if (lane && S.sessions[idx].lane_gen[lane] != gen) why = AVA1_END_LANE_REPLACED;
+    pthread_mutex_unlock(&mu);
+    switch (why) {
+    case 0: return 0;
+    case AVA1_END_SESSION_ENDED: end_note(why, 0, "its session's control connection had ended"); break;
+    case AVA1_END_SESSION_REPLACED: end_note(why, 0, "the device opened a new session"); break;
+    case AVA1_END_LANE_REPLACED: end_note(why, 0, "a newer connection took lane %u over", (unsigned)lane); break;
+    case AVA1_END_HANGUP: end_note(why, 0, "this console ended the session"); break;
+    case AVA1_END_FORGOTTEN: end_note(why, 0, "the device was removed from the trusted devices"); break;
+    default: end_note(why, 0, "%s", ""); break;
+    }
+    return 1;
 }
 
 static int is_data_type(uint8_t t) { return t >= 0x20 && t <= 0x3F; }
@@ -861,6 +1076,7 @@ static int do_rpc(conn_t *k, int idx, const uint8_t sid[16], uint32_t ch, const 
     rpc_job_t *j;
     int paired, slot;
     if (ava1_rpc_request_decode(body, len, &q) != 0) {
+        end_note(AVA1_END_PROTOCOL, 0, "a bad RpcRequest");
         (void)send_error(&k->io, AVA1_ERR_PROTOCOL, "bad RpcRequest");
         return 1;
     }
@@ -965,40 +1181,64 @@ static int handle_frame(conn_t *k, int idx, const uint8_t sid[16], uint16_t lane
         }
         pthread_mutex_unlock(&mu);
         if (!paired) { /* SPEC.md §5: nothing but PairConfirm before the pairing is accepted */
+            end_note(AVA1_END_AUTH, 0, "a data frame (type 0x%02x) before pairing", (unsigned)type);
             (void)send_error(&k->io, AVA1_ERR_NOT_PAIRED, "pair first");
             return 1;
         }
         if (!allowed) {
+            end_note(AVA1_END_AUTH, 0, "a frame (type 0x%02x) the ticket does not cover", (unsigned)type);
             (void)send_error(&k->io, AVA1_ERR_NOT_PAIRED, "the ticket does not cover this");
             return 1;
         }
         if (!S.cfg.data || !S.cfg.data->on_control) return 0;
-        return S.cfg.data->on_control(sid, peer, type, flags, body, len) != 0;
+        if (S.cfg.data->on_control(sid, peer, type, flags, body, len) == 0) return 0;
+        end_note(AVA1_END_DATA_REFUSED, 0, "a control frame (type 0x%02x) was refused", (unsigned)type);
+        return 1;
     }
     switch (type) {
     case AVA1_TYPE_PING: {
         ava1_ping_t p;
-        if (ava1_ping_decode(body, len, &p) != 0) return 1;
-        return send_liveness(&k->io, AVA1_TYPE_PONG, p.seq, p.t_us) == AVA1_E_IO;
+        if (ava1_ping_decode(body, len, &p) != 0) {
+            end_note(AVA1_END_PROTOCOL, 0, "a bad Ping");
+            return 1;
+        }
+        if (send_liveness(&k->io, AVA1_TYPE_PONG, p.seq, p.t_us) != AVA1_E_IO) return 0;
+        end_from_send(&k->io, "a Pong");
+        return 1;
     }
     case AVA1_TYPE_PONG:
         return 0;
     case AVA1_TYPE_PAIR_PAKE_CLIENT:
         if (lane != 0) break;
-        return pair_pake(&k->io, idx, k->ip, ch, body, len);
+        if (pair_pake(&k->io, idx, k->ip, ch, body, len) == 0) return 0;
+        end_note(AVA1_END_AUTH, 0, "the pairing exchange (PairPakeClient) failed");
+        return 1;
     case AVA1_TYPE_PAIR_CONFIRM:
         if (lane != 0) break;
-        return pair_confirm(&k->io, idx, k->ip, ch, body, len);
+        if (pair_confirm(&k->io, idx, k->ip, ch, body, len) == 0) return 0;
+        end_note(AVA1_END_AUTH, 0, "the pairing was not confirmed (wrong code or refused)");
+        return 1;
     case AVA1_TYPE_RPC_REQUEST:
         if (lane != 0) break;
-        return do_rpc(k, idx, sid, ch, body, len);
-    case AVA1_TYPE_BYE:
-    case AVA1_TYPE_ERROR:
+        if (do_rpc(k, idx, sid, ch, body, len) == 0) return 0;
+        end_from_send(&k->io, "an RPC answer");
         return 1;
+    case AVA1_TYPE_BYE:
+        end_note(AVA1_END_PEER_BYE, 0, "%s", "");
+        return 1;
+    case AVA1_TYPE_ERROR: {
+        ava1_error_t e;
+        if (ava1_error_decode(body, len, &e) == 0)
+            end_note(AVA1_END_PEER_ERROR, e.code, "%.*s", (int)(e.message_len > 90 ? 90 : e.message_len),
+                     (const char *)e.message);
+        else end_note(AVA1_END_PEER_ERROR, 0, "an Error frame");
+        return 1;
+    }
     default:
         if (flags & AVA1_FLAG_IGNORABLE) return 0;
         break;
     }
+    end_note(AVA1_END_PROTOCOL, 0, "an unexpected frame (type 0x%02x) on lane %u", (unsigned)type, (unsigned)lane);
     (void)send_error(&k->io, AVA1_ERR_PROTOCOL, "unexpected frame");
     return 1;
 }
@@ -1023,8 +1263,14 @@ typedef struct {
 static int serve_tick(void *arg) {
     serve_t *x = arg;
     uint64_t t = now_ms();
-    if (S.stopping) return 1;
-    if (x->lane != 0 && !lane_current(x->idx, x->sid, x->lane, x->gen)) return 1;
+    if (S.stopping) {
+        end_note(AVA1_END_STOPPING, 0, "the server is stopping");
+        return 1;
+    }
+    if (x->lane != 0 && !lane_current(x->idx, x->sid, x->lane, x->gen)) {
+        (void)end_from_session(x->idx, x->sid, x->lane, x->gen);
+        return 1;
+    }
     if (x->lane == 0) {
         /* An unconfirmed session is only useful while it can still be confirmed: it ends
          * with the pairing window, or after the confirm deadline. */
@@ -1035,12 +1281,16 @@ static int serve_tick(void *arg) {
                    t - S.sessions[x->idx].since_ms > cfg_or(S.cfg.pair_confirm_ms, PAIR_CONFIRM_MS));
         pthread_mutex_unlock(&mu);
         if (expired) {
+            end_note(AVA1_END_PAIRING_EXPIRED, 0, "the pairing was not confirmed in time");
             (void)send_error(&x->k->io, AVA1_ERR_PAIRING_CLOSED, "pairing was not confirmed in time");
             return 1;
         }
     }
     if (t - x->last_ping >= S.cfg.ping_every_ms) {
-        if (send_liveness(&x->k->io, AVA1_TYPE_PING, ++x->ping_seq, t * 1000u) == AVA1_E_IO) return 1;
+        if (send_liveness(&x->k->io, AVA1_TYPE_PING, ++x->ping_seq, t * 1000u) == AVA1_E_IO) {
+            end_from_send(&x->k->io, "a Ping");
+            return 1;
+        }
         x->last_ping = t;
     }
     return 0;
@@ -1058,7 +1308,10 @@ static void serve_loop(conn_t *k, int idx, const uint8_t sid[16], uint16_t lane,
     restricted = S.sessions[idx].restricted;
     outbound = S.sessions[idx].outbound;
     memcpy(r_job, S.sessions[idx].r_job, 16);
+    if (sess_is_locked(idx, sid))
+        snprintf(t_end.peer_name, sizeof t_end.peer_name, "%s", S.sessions[idx].peer_name);
     pthread_mutex_unlock(&mu);
+    end_where(sid, lane);
     memset(&x, 0, sizeof x);
     x.k = k;
     x.idx = idx;
@@ -1080,24 +1333,56 @@ static void serve_loop(conn_t *k, int idx, const uint8_t sid[16], uint16_t lane,
         ava1_header_t h;
         size_t blen;
         uint8_t *heap = NULL;
-        if (ava1_conn_recv_header(&k->io, &h, &blen) != 0) break;
+        int rc = ava1_conn_recv_header(&k->io, &h, &blen);
+        if (rc != 0) {
+            if (!end_from_session(idx, sid, lane, gen)) end_from_read(&k->io, rc, 0);
+            break;
+        }
         if (lane != 0 && is_data_type(h.type)) {
             /* A lane data frame's body never touches the 64 KiB control buffer: it is
              * admitted against credit, read into its own heap buffer and handed over. */
             const ava1_data_hooks_t *dh = S.cfg.data;
-            if (outbound) break; /* we send on our lanes; the receiver has nothing to send on them */
-            if (!dh || !dh->admit || !dh->on_lane || dh->admit(sid, lane, blen) != 0) break;
+            if (outbound) { /* we send on our lanes; the receiver has nothing to send on them */
+                end_note(AVA1_END_PROTOCOL, 0, "a data frame on a lane this console sends on");
+                break;
+            }
+            if (!dh || !dh->admit || !dh->on_lane) {
+                end_note(AVA1_END_PROTOCOL, 0, "a data frame, but this server has no data plane");
+                break;
+            }
+            if (dh->admit(sid, lane, blen) != 0) {
+                end_note(AVA1_END_CREDIT, 0, "a %zu-byte frame was not admitted", blen);
+                break;
+            }
             heap = ava1_frame_alloc(blen, NULL); /* pooled: released with ava1_frame_free(heap, ava1_frame_cap(blen)) */
-            if (!heap || ava1_conn_recv_body(&k->io, heap, blen) != 0 ||
-                (restricted && (blen < 16 || memcmp(heap, r_job, 16) != 0))) { /* a ticket's one job only */
+            if (!heap) {
+                end_note(AVA1_END_NO_MEMORY, ENOMEM, "no memory for a %zu-byte frame", blen);
+            } else if ((rc = ava1_conn_recv_body(&k->io, heap, blen)) != 0) {
+                if (!end_from_session(idx, sid, lane, gen)) end_from_read(&k->io, rc, 1);
+            } else if (restricted && (blen < 16 || memcmp(heap, r_job, 16) != 0)) { /* a ticket's one job only */
+                end_note(AVA1_END_AUTH, 0, "a frame for another job than the ticket's");
+                rc = -1;
+            }
+            if (!heap || rc != 0) {
                 (void)ava1_frame_free(heap, ava1_frame_cap(blen));
                 dh->on_lane(sid, lane, h.type, h.channel, NULL, blen);
                 break;
             }
-            if (dh->on_lane(sid, lane, h.type, h.channel, heap, blen) != 0) break;
+            if (dh->on_lane(sid, lane, h.type, h.channel, heap, blen) != 0) {
+                end_note(AVA1_END_DATA_REFUSED, 0, "a lane frame (type 0x%02x) was refused", (unsigned)h.type);
+                break;
+            }
             continue;
         }
-        if (blen > CTRL_MAX || ava1_conn_recv_body(&k->io, buf, blen) != 0) break;
+        if (blen > CTRL_MAX) {
+            end_note(AVA1_END_PROTOCOL, 0, "a %zu-byte frame on lane %u (most %u)", blen, (unsigned)lane,
+                     (unsigned)CTRL_MAX);
+            break;
+        }
+        if ((rc = ava1_conn_recv_body(&k->io, buf, blen)) != 0) {
+            if (!end_from_session(idx, sid, lane, gen)) end_from_read(&k->io, rc, 1);
+            break;
+        }
         if (handle_frame(k, idx, sid, lane, h.type, h.flags, h.channel, buf, blen) != 0) break;
     }
     k->io.tick = NULL;
@@ -1141,11 +1426,13 @@ static void run_control(conn_t *k, uint8_t *buf, size_t len) {
     memset(c2s, 0, sizeof c2s);
     memset(s2c, 0, sizeof s2c);
     if (ava1_hs1_decode(buf, len, &m1) != 0) {
+        end_note(AVA1_END_PROTOCOL, 0, "a bad Hs1");
         (void)send_error(&k->io, AVA1_ERR_PROTOCOL, "bad Hs1");
         goto out;
     }
     if (ava1_platform_random(secret, 32) != 0 || ava1_platform_random(sid, 16) != 0 ||
         ava1_platform_random(nonce_s, 16) != 0) {
+        end_note(AVA1_END_INTERNAL, 0, "no random source");
         (void)send_error(&k->io, AVA1_ERR_INTERNAL, "no random source");
         goto out;
     }
@@ -1154,10 +1441,13 @@ static void run_control(conn_t *k, uint8_t *buf, size_t len) {
     ava1_noise_init(&ns, 0, &S.cfg.identity, &eph, PROLOGUE, sizeof PROLOGUE);
     if (ava1_noise_read(&ns, m1.noise, m1.noise_len, pl, sizeof pl, &pn) != 0 ||
         ava1_hello_info_decode(pl, pn, &hello) != 0) {
+        end_note(AVA1_END_AUTH, 0, "handshake message 1 did not verify");
         (void)send_error(&k->io, AVA1_ERR_PROTOCOL, "bad handshake");
         goto out;
     }
     if (hello.version_min > AVA1_PROTOCOL_VERSION || hello.version_max < AVA1_PROTOCOL_VERSION) {
+        end_note(AVA1_END_PROTOCOL, 0, "no protocol version in common (%u..%u)", (unsigned)hello.version_min,
+                 (unsigned)hello.version_max);
         (void)send_error(&k->io, AVA1_ERR_UNSUPPORTED_VERSION, "no protocol version in common");
         goto out;
     }
@@ -1176,20 +1466,41 @@ static void run_control(conn_t *k, uint8_t *buf, size_t len) {
     ava1_w_init(&w, pl, sizeof pl);
     if (ava1_server_info_encode(&si, &w) != 0 ||
         ava1_noise_write(&ns, pl, w.len, msg, sizeof msg, &mn) != 0 ||
-        send_noise(&k->io, AVA1_TYPE_HS2, msg, mn) != 0)
+        send_noise(&k->io, AVA1_TYPE_HS2, msg, mn) != 0) {
+        end_from_send(&k->io, "Hs2");
         goto out;
-    if (ava1_conn_recv(&k->io, &type, &flags, &ch, buf, CTRL_MAX, &len) != 0 || type != AVA1_TYPE_HS3 ||
-        ava1_hs3_decode(buf, len, &m3) != 0 ||
-        ava1_noise_read(&ns, m3.noise, m3.noise_len, pl, sizeof pl, &pn) != 0)
+    }
+    {
+        int rc = ava1_conn_recv(&k->io, &type, &flags, &ch, buf, CTRL_MAX, &len);
+        if (rc != 0) {
+            end_from_read(&k->io, rc, 0);
+            goto out;
+        }
+    }
+    if (type != AVA1_TYPE_HS3 || ava1_hs3_decode(buf, len, &m3) != 0) {
+        end_note(AVA1_END_PROTOCOL, 0, "expected Hs3, got type 0x%02x", (unsigned)type);
         goto out;
+    }
+    if (ava1_noise_read(&ns, m3.noise, m3.noise_len, pl, sizeof pl, &pn) != 0) {
+        end_note(AVA1_END_AUTH, 0, "handshake message 3 did not verify");
+        goto out;
+    }
     ci_ok = ava1_client_info_decode(pl, pn, &ci) == 0;
-    if (ci_ok) clean_name(ci.name, ci.has_name ? ci.name_len : 0, peer_name);
-    if (ava1_noise_split(&ns, c2s, s2c) != 0) goto out;
+    if (ci_ok) {
+        clean_name(ci.name, ci.has_name ? ci.name_len : 0, peer_name);
+        snprintf(t_end.peer_name, sizeof t_end.peer_name, "%s", peer_name);
+    }
+    end_where(sid, 0);
+    if (ava1_noise_split(&ns, c2s, s2c) != 0) {
+        end_note(AVA1_END_INTERNAL, 0, "the handshake keys could not be split");
+        goto out;
+    }
     ava1_control_key(c2s, k->io.recv_key);
     ava1_control_key(s2c, k->io.send_key);
     k->io.keyed = 1;
     if (!ci_ok) {
         /* No pairing nonce (SPEC.md 4.6): refused, sealed like every frame from here on. */
+        end_note(AVA1_END_PROTOCOL, 0, "a bad ClientInfo");
         (void)send_error(&k->io, AVA1_ERR_PROTOCOL, "bad ClientInfo");
         goto out;
     }
@@ -1197,6 +1508,7 @@ static void run_control(conn_t *k, uint8_t *buf, size_t len) {
      * that opens handshakes and never finishes them must not hold the slots paired devices
      * need (the connection limits bound it instead). */
     if ((idx = sess_reserve()) < 0) {
+        end_note(AVA1_END_LIMIT, 0, "too many sessions (%d)", MAX_SESSIONS);
         (void)send_error(&k->io, AVA1_ERR_BUSY, "too many sessions");
         goto out;
     }
@@ -1226,6 +1538,7 @@ static void run_control(conn_t *k, uint8_t *buf, size_t len) {
         if (S.cfg.refused && S.cfg.refused(ns.rs)) verdict = -1;
         else if (!trusted && S.cfg.admit_new) verdict = S.cfg.admit_new(ns.rs, peer_name, k->ip);
         if (verdict < 0) {
+            end_note(AVA1_END_REFUSED, 0, "this device is blocked on this console");
             (void)send_error(&k->io, AVA1_ERR_PAIRING_CLOSED, "this device is blocked on this console");
             goto out;
         }
@@ -1250,16 +1563,19 @@ static void run_control(conn_t *k, uint8_t *buf, size_t len) {
     }
     pthread_mutex_unlock(&mu);
     if (!known && !open) {
+        end_note(AVA1_END_REFUSED, 0, "this device is not paired and pairing is closed");
         (void)send_error(&k->io, AVA1_ERR_PAIRING_CLOSED, "this device is not paired and pairing is closed");
         goto out;
     }
     if (busy) {
+        end_note(AVA1_END_LIMIT, 0, "too many devices are pairing");
         (void)send_error(&k->io, AVA1_ERR_BUSY, "too many devices are pairing");
         goto out;
     }
     /* A random code for this session, shown on this console's screen only: never derived from
      * the transcript and never sent (SPEC.md 5.5). */
     if (!known && ava1_random_code(&pair_code) != 0) {
+        end_note(AVA1_END_INTERNAL, 0, "no random source");
         (void)send_error(&k->io, AVA1_ERR_INTERNAL, "no random source");
         goto out;
     }
@@ -1271,7 +1587,10 @@ static void run_control(conn_t *k, uint8_t *buf, size_t len) {
         ava1_launch_proof(S.cfg.launch_token, ns.h, wel.launch_proof);
     }
     ava1_w_init(&w, pl, sizeof pl);
-    if (ava1_welcome_encode(&wel, &w) != 0) goto out;
+    if (ava1_welcome_encode(&wel, &w) != 0) {
+        end_note(AVA1_END_INTERNAL, 0, "the Welcome could not be encoded");
+        goto out;
+    }
     /* Registered BEFORE the Welcome goes out: a client opens its lanes the moment it is
      * welcomed, and a Join that beat the registration was refused as an unknown session. If
      * the send then fails, the control connection is dead and the session ends with it. */
@@ -1285,6 +1604,7 @@ static void run_control(conn_t *k, uint8_t *buf, size_t len) {
         /* The slot is filled, so `out` will not release it: end the session here, or it is
          * held (and counted against the session and unpaired limits) until a restart. A
          * lane may have joined in the meantime (the session id was in message 2). */
+        end_from_send(&k->io, "the Welcome");
         if (S.cfg.data && S.cfg.data->on_session_end) S.cfg.data->on_session_end(sid);
         sess_remove(idx, sid);
         goto out;
@@ -1359,9 +1679,11 @@ static void run_lane(conn_t *k, uint8_t *buf, size_t len) {
     memset(c2s, 0, sizeof c2s);
     memset(s2c, 0, sizeof s2c);
     if (ava1_join_decode(buf, len, &j) != 0 || j.lane_id == 0 || j.lane_id > AVA1_MAX_LANES) {
+        end_note(AVA1_END_PROTOCOL, 0, "a bad Join");
         (void)send_error(&k->io, AVA1_ERR_BAD_JOIN, "bad Join");
         return;
     }
+    end_where(j.session_id, j.lane_id);
     pthread_mutex_lock(&mu);
     idx = sess_find_locked(j.session_id);
     if (idx >= 0 && S.sessions[idx].outbound) idx = -1; /* the peer knows its keys: it must not add lanes to ours */
@@ -1382,6 +1704,10 @@ static void run_lane(conn_t *k, uint8_t *buf, size_t len) {
     }
     pthread_mutex_unlock(&mu);
     if (!(fresh && paired)) {
+        if (fresh) end_note(AVA1_END_AUTH, 0, "a Join to a session that is not paired");
+        else if (idx < 0) end_note(AVA1_END_AUTH, 0, "a Join to an unknown or ended session");
+        else if (!verified) end_note(AVA1_END_AUTH, 0, "a Join with a bad tag");
+        else end_note(AVA1_END_AUTH, 0, "a replayed Join");
         if (fresh) (void)send_error(&k->io, AVA1_ERR_NOT_PAIRED, "pair first");
         else (void)send_error(&k->io, AVA1_ERR_BAD_JOIN, "join refused");
         goto wipe;
@@ -1391,13 +1717,16 @@ static void run_lane(conn_t *k, uint8_t *buf, size_t len) {
     /* A fresh server nonce per join: a replayed Join (even one older than the nonce
      * window) still gets keys never used before (SPEC.md §4.3). */
     if (ava1_platform_random(ack.server_nonce, sizeof ack.server_nonce) != 0) {
+        end_note(AVA1_END_INTERNAL, 0, "no random source");
         (void)send_error(&k->io, AVA1_ERR_INTERNAL, "no random source");
         goto wipe;
     }
     ava1_join_ack_tag(s2c, j.session_id, j.lane_id, j.client_nonce, ack.server_nonce, ack.tag);
     ava1_w_init(&w, out, sizeof out);
-    if (ava1_join_ack_encode(&ack, &w) != 0 || ava1_conn_send(&k->io, AVA1_TYPE_JOIN_ACK, 0, out, w.len) != 0)
+    if (ava1_join_ack_encode(&ack, &w) != 0 || ava1_conn_send(&k->io, AVA1_TYPE_JOIN_ACK, 0, out, w.len) != 0) {
+        end_from_send(&k->io, "the JoinAck");
         goto wipe;
+    }
     ava1_lane_key(c2s, j.lane_id, j.client_nonce, ack.server_nonce, k->io.recv_key);
     ava1_lane_key(s2c, j.lane_id, j.client_nonce, ack.server_nonce, k->io.send_key);
     k->io.keyed = 1;
@@ -1405,7 +1734,13 @@ static void run_lane(conn_t *k, uint8_t *buf, size_t len) {
      * connection takes the lane over (ending an older connection of the same id) only
      * once its first sealed frame has opened under the new lane key, within the
      * handshake deadline still in force. Until then the older connection stays. */
-    if (ava1_conn_recv(&k->io, &type, &flags, &ch, buf, CTRL_MAX, &len) != 0) goto wipe;
+    {
+        int rc = ava1_conn_recv(&k->io, &type, &flags, &ch, buf, CTRL_MAX, &len);
+        if (rc != 0) {
+            end_from_read(&k->io, rc, 0);
+            goto wipe;
+        }
+    }
     pthread_mutex_lock(&mu);
     if (sess_is_locked(idx, j.session_id) && !S.sessions[idx].superseded) {
         gen = ++S.sessions[idx].lane_gen[j.lane_id];
@@ -1414,6 +1749,7 @@ static void run_lane(conn_t *k, uint8_t *buf, size_t len) {
         paired = 0;
     }
     pthread_mutex_unlock(&mu);
+    if (!paired) end_note(AVA1_END_SESSION_ENDED, 0, "the session ended before the lane was ready");
     if (paired && handle_frame(k, idx, j.session_id, j.lane_id, type, flags, ch, buf, len) == 0) {
         conn_publish(idx, j.session_id, j.lane_id, k);
         if (S.cfg.data && S.cfg.data->on_lane_change) S.cfg.data->on_lane_change(j.session_id, j.lane_id, 1);
@@ -1430,19 +1766,30 @@ wipe:
 static void *conn_main(void *arg) {
     conn_t *k = arg;
     uint8_t *buf = malloc(CTRL_MAX);
+    memset(&t_end, 0, sizeof t_end);
+    t_end.start_ms = now_ms();
     set_timeouts(k->io.fd, S.cfg.handshake_ms);
     k->io.deadline_ms = now_ms() + S.cfg.handshake_ms;
     if (buf) {
         uint8_t type, flags;
         uint32_t ch;
         size_t len;
-        if (ava1_conn_recv(&k->io, &type, &flags, &ch, buf, CTRL_MAX, &len) == 0) {
+        int rc = ava1_conn_recv(&k->io, &type, &flags, &ch, buf, CTRL_MAX, &len);
+        /* A connection that never sent a byte (a reachability probe) gets no record. */
+        t_end.active = k->io.last_rx_ms != 0;
+        if (rc == 0) {
             if (type == AVA1_TYPE_HS1) run_control(k, buf, len);
             else if (type == AVA1_TYPE_JOIN) run_lane(k, buf, len);
-            else (void)send_error(&k->io, AVA1_ERR_PROTOCOL, "expected Hs1 or Join");
+            else {
+                end_note(AVA1_END_PROTOCOL, 0, "expected Hs1 or Join, got type 0x%02x", (unsigned)type);
+                (void)send_error(&k->io, AVA1_ERR_PROTOCOL, "expected Hs1 or Join");
+            }
+        } else {
+            end_from_read(&k->io, rc, 0);
         }
         free(buf);
     }
+    end_emit(&k->io, k->ip);
     member_drop(k);
     /* What was posted last (an Error saying why a lane closes) goes out first, briefly. */
     ava1_conn_drain(&k->io, 250);
@@ -1578,6 +1925,11 @@ static void *accept_main(void *arg) {
              * that killed the helper's accept loop. Out of descriptors or buffers the listener is
              * fine; any other error that goes on is a broken listener: rebind it. */
             int e = errno;
+            if (e == EMFILE || e == ENFILE || e == ENOBUFS || e == ENOMEM) {
+                char why[64];
+                snprintf(why, sizeof why, "accept failed: %s", strerror(e));
+                end_refused(0, e, why);
+            }
             if (e != EMFILE && e != ENFILE && e != ENOBUFS && e != ENOMEM && e != EAGAIN && e != EWOULDBLOCK &&
                 e != EINTR && e != ECONNABORTED) {
                 if (!err_since) err_since = now_ms();
@@ -1629,6 +1981,9 @@ static void *accept_main(void *arg) {
         }
         pthread_mutex_unlock(&mu);
         if (!admit) {
+            end_refused(ip, 0,
+                        per_ip ? "too many connections from this address"
+                               : (k ? "too many connections" : "no memory for a connection"));
             free(k);
             refuse_busy(fd, per_ip ? "too many connections from this address" : "too many connections");
             continue;
@@ -1752,6 +2107,7 @@ int ava1_server_forget(const uint8_t key[32]) {
         sess_t *s = &S.sessions[i];
         if (!s->used || s->outbound || memcmp(s->peer_key, key, 32) != 0) continue;
         s->superseded = 1;
+        if (!s->end_why) s->end_why = AVA1_END_FORGOTTEN;
         for (m = 0; m < MEMBERS; m++)
             if (s->members[m]) shutdown(s->members[m]->io.fd, SHUT_RDWR);
     }
@@ -2000,8 +2356,14 @@ static void *outbound_main(void *arg) {
     outbound_t o = *(outbound_t *)arg;
     uint8_t *buf = malloc(CTRL_MAX);
     free(arg);
+    memset(&t_end, 0, sizeof t_end);
+    t_end.start_ms = now_ms();
+    t_end.active = 1;
+    end_where(o.sid, o.lane);
     if (buf) serve_loop(o.k, o.idx, o.sid, o.lane, o.gen, buf);
+    else end_note(AVA1_END_NO_MEMORY, ENOMEM, "no memory for a connection buffer");
     free(buf);
+    end_emit(&o.k->io, 0);
     conn_withdraw(o.idx, o.sid, o.lane, o.k);
     if (o.lane != 0) {
         if (S.cfg.data && S.cfg.data->on_lane_change) S.cfg.data->on_lane_change(o.sid, o.lane, 0);
@@ -2135,6 +2497,7 @@ void ava1_server_hangup(const uint8_t sid[16]) {
         sess_t *s = &S.sessions[i];
         if (!s->used || memcmp(s->sid, sid, 16) != 0) continue;
         s->superseded = 1; /* no send reaches it any more; its readers end at their next tick */
+        if (!s->end_why) s->end_why = AVA1_END_HANGUP;
         for (m = 0; m < MEMBERS; m++)
             if (s->members[m]) shutdown(s->members[m]->io.fd, SHUT_RDWR);
     }
