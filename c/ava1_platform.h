@@ -10,7 +10,7 @@ int ava1_platform_random(uint8_t *buf, size_t n);
 void ava1_platform_sleep_ms(unsigned ms);
 /* Reserve real blocks for a new file (ENOSPC early, no fragmentation); 0 or an errno. */
 int ava1_platform_preallocate(int fd, uint64_t len);
-/* Set a file's mtime (seconds). The PS5 uses utimensat on the path (verified in backup.c). */
+/* Set a file's mtime (seconds). The PS5 tries utimes on the path, then futimes, then utimensat. */
 void ava1_platform_set_mtime(int fd, const char *path, uint64_t mtime);
 /* Best effort: drops the cached pages of bytes [off, off + len) of the file open at `fd` (written and
  * synced, so clean), so that the next read of them comes from the drive (JF_READBACK, SPEC.md §13.5).

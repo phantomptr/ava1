@@ -1,16 +1,19 @@
 /* PS5 (FreeBSD 11 based): kern.arandom is the kernel CSPRNG, the source FreeBSD 11's
  * own arc4random uses. getentropy() arrived in FreeBSD 12. */
 #include "ava1_platform.h"
+#include "ava1_events.h"
 
 #include <sys/types.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -44,13 +47,45 @@ int ava1_platform_preallocate(int fd, uint64_t len) {
     return ftruncate(fd, (off_t)len) == 0 ? 0 : errno; /* exFAT may refuse fallocate */
 }
 
+/* utimes and futimes are libkernel's own calls, and the PS5 sets a file's time with them (the zip
+ * extractor keeps times with utimes). The payload SDK's utimensat is a bare system call stub that
+ * answers the error number itself instead of -1 and errno, and with it alone the PS5 kept each
+ * file's write time, so a "same size and time" check never matched and every file was sent again.
+ * It stays as the last try. The first failure of each kind is logged once. */
+static int g_mtime_logged_path, g_mtime_logged_all;
+
+static void mtime_log(int *once, const char *what, int err) {
+    char line[160];
+    if (__atomic_exchange_n(once, 1, __ATOMIC_RELAXED)) return;
+    (void)snprintf(line, sizeof line, "set_mtime: %s (errno %d)", what, err);
+    ava1_log_event(line);
+}
+
 void ava1_platform_set_mtime(int fd, const char *path, uint64_t mtime) {
+    struct timeval tv[2];
     struct timespec ts[2];
-    (void)fd;
-    ts[0].tv_sec = (time_t)mtime;
-    ts[0].tv_nsec = 0;
-    ts[1] = ts[0];
-    (void)utimensat(AT_FDCWD, path, ts, 0);
+    int rc, err = EINVAL;
+    tv[0].tv_sec = (time_t)mtime;
+    tv[0].tv_usec = 0;
+    tv[1] = tv[0];
+    if (path) {
+        if (utimes(path, tv) == 0) return;
+        err = errno;
+        mtime_log(&g_mtime_logged_path, "utimes failed, trying futimes", err);
+    }
+    if (fd >= 0) {
+        if (futimes(fd, tv) == 0) return;
+        err = errno;
+    }
+    if (path) {
+        ts[0].tv_sec = (time_t)mtime;
+        ts[0].tv_nsec = 0;
+        ts[1] = ts[0];
+        rc = utimensat(AT_FDCWD, path, ts, 0);
+        if (rc == 0) return;
+        err = rc == -1 ? errno : rc;
+    }
+    mtime_log(&g_mtime_logged_all, "no call set the time, the file keeps its write time", err);
 }
 
 /* Dropping cached pages (JF_READBACK reads from the drive). FreeBSD 11's POSIX_FADV_DONTNEED releases the
