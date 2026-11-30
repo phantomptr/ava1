@@ -3,6 +3,15 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## Unreleased
+
+C library:
+
+- PS5: a received file keeps the time it had on the sender. The PS5 platform set it with the
+  payload SDK's `utimensat`, a bare system call stub, and the console kept the write time, so a
+  skip-existing upload that compares size and time sent every file again. It now uses `utimes`
+  (then `futimes`, then `utimensat`) and logs the first failure.
+
 ## 1.0.13
 
 Fixes from an audit of what a peer can make a node do. The wire format and what is written on disk do
