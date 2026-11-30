@@ -230,6 +230,12 @@ impl Session {
         self.est.peer_key
     }
 
+    /// The id the server gave this session in its handshake (SPEC.md §5): what a server's own
+    /// records of the session (its connection-end log) name it by.
+    pub fn session_id(&self) -> [u8; 16] {
+        self.est.session_id
+    }
+
     /// The name the other device sent in the handshake; empty if none.
     pub fn peer_name(&self) -> &str {
         &self.est.peer_name

@@ -1723,7 +1723,10 @@ static int data_on_control(const uint8_t sid[16], const uint8_t peer[32], uint8_
     int i, slot = -1, rc = 0, queued = 0;
     (void)flags;
     if (!D.running) return 0;
-    if (len < 16 || !well_formed(type, body, len)) return 1;
+    if (len < 16 || !well_formed(type, body, len)) {
+        ava1_server_end_note(AVA1_END_PROTOCOL, 0, "a malformed data-plane control frame");
+        return 1;
+    }
     pthread_mutex_lock(&O.mu);
     for (i = 0; i < AVA1_MAX_JOBS; i++) {
         opening_t *o = &O.o[i];
@@ -1810,11 +1813,15 @@ static void bound_each(ava1_job_t *j, void *ctx) {
 static int data_admit(const uint8_t sid[16], uint16_t lane, size_t len) {
     bound_t b;
     int ok;
-    if (!D.running) return 1;
+    if (!D.running) {
+        ava1_server_end_note(AVA1_END_DATA_REFUSED, 0, "the data layer is not running");
+        return 1;
+    }
     memset(&b, 0, sizeof b);
     b.sid = sid;
     ava1_job_foreach(bound_each, &b);
     if (b.any && len > b.bound) {
+        ava1_server_end_note(AVA1_END_CREDIT, 0, "a frame larger than any credit granted");
         post_error(sid, lane, AVA1_ERR_CREDIT, "a frame larger than the credit granted");
         return 1;
     }
@@ -1822,7 +1829,10 @@ static int data_admit(const uint8_t sid[16], uint16_t lane, size_t len) {
     ok = D.admitted + len <= D.cfg.budget;
     if (ok) D.admitted += len;
     pthread_mutex_unlock(&D.mu);
-    if (!ok) post_error(sid, lane, AVA1_ERR_CREDIT, "too much data in flight");
+    if (!ok) {
+        ava1_server_end_note(AVA1_END_CREDIT, 0, "too much data in flight (the data budget is spent)");
+        post_error(sid, lane, AVA1_ERR_CREDIT, "too much data in flight");
+    }
     return ok ? 0 : 1;
 }
 
@@ -1873,6 +1883,7 @@ static int data_on_lane(const uint8_t sid[16], uint16_t lane, uint8_t type, uint
         (void)ava1_frame_free(body, ava1_frame_cap(len));
         ava1_job_put_nowait(j);
         if (!over) return 0;
+        ava1_server_end_note(AVA1_END_CREDIT, 0, "a frame over its job's credit");
         post_error(sid, lane, AVA1_ERR_CREDIT, "the frame exceeds the credit granted");
         return 1; /* SPEC.md §12.4: the lane closes; the session and the job stay */
     }
