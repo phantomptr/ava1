@@ -835,14 +835,28 @@ uint32_t ava1_prealloc_reopen_wait_ms = AVA1_PREALLOC_REOPEN_WAIT_MS;
  * wait, open the same path again (no O_CREAT, no O_TRUNC) and check it is the same file at the same
  * size. Nothing has been written yet, so nothing can be lost or resumed at a wrong offset. *fdp is
  * replaced; 0, or an errno with *fdp closed (-1). Job mutex not held. */
+/* Whether two stats are the same file, unchanged: device, inode and size alone are not enough, as
+ * a file deleted and made again can get the same inode number back at once (Linux does), so the
+ * change and modification times must match too. */
+static int same_unchanged_file(const struct stat *a, const struct stat *b) {
+    if (a->st_dev != b->st_dev || a->st_ino != b->st_ino || a->st_size != b->st_size) return 0;
+#if defined(__APPLE__)
+    return a->st_ctimespec.tv_sec == b->st_ctimespec.tv_sec && a->st_ctimespec.tv_nsec == b->st_ctimespec.tv_nsec &&
+           a->st_mtimespec.tv_sec == b->st_mtimespec.tv_sec && a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec;
+#else
+    return a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec &&
+           a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
+#endif
+}
+
 static int prealloc_reopen(ava1_job_t *j, uint32_t id, const char *path, int *fdp) {
     struct stat a, b;
     int fd = *fdp, err;
-    if (fstat(fd, &a) != 0) {
+    if ((err = ava1_fsync_retry(fd, stopping_cb, j, NULL)) != 0) goto fail_open;
+    if (fstat(fd, &a) != 0) { /* after the sync: what the drive holds when it is closed */
         err = errno;
         goto fail_open;
     }
-    if ((err = ava1_fsync_retry(fd, stopping_cb, j, NULL)) != 0) goto fail_open;
     *fdp = -1;
     if (close(fd) != 0 && errno != EINTR) return errno; /* the descriptor is gone either way */
     {
@@ -858,7 +872,7 @@ static int prealloc_reopen(ava1_job_t *j, uint32_t id, const char *path, int *fd
         goto fail_open;
     }
     /* Someone replaced or changed the file between the close and the open: never write into that. */
-    if (a.st_dev != b.st_dev || a.st_ino != b.st_ino || a.st_size != b.st_size) {
+    if (!same_unchanged_file(&a, &b)) {
         err = EIO;
         goto fail_open;
     }
