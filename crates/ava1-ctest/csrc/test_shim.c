@@ -5,6 +5,7 @@
  * directly (tests only). An embedder extends it through test_shim.h's hooks. */
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -20,6 +21,7 @@
 #include "ava1_conn.h"
 #include "ava1_data.h"
 #include "ava1_frame.h"
+#include "ava1_internal.h" /* AVA1_PATH_CAP */
 #include "ava1_platform.h"
 
 #include "ava1_gen.h"
@@ -1232,6 +1234,8 @@ static int g_hold_commit;                           /* commits wait at COMMIT_VE
 static int g_corrupt_n;                             /* commits that find one byte of their part file flipped */
 static uint64_t g_corrupt_at;                       /* ... at this offset */
 static uint32_t g_prealloc_fault = UINT32_MAX - 1;  /* a file whose preallocation answers ENOSPC */
+static uint32_t g_reopen_fault = UINT32_MAX - 1;    /* a file whose reopen after preallocation answers EIO */
+static uint32_t g_reopen_swap = UINT32_MAX - 1;     /* a file replaced by another between that close and open */
 static int g_hold_synced;                           /* batches wait at BATCH_SYNCED (data fsynced, nothing recorded yet) while set */
 static uint32_t g_synced_held;                      /* batches waiting there now */
 static void t_hook(ava1_job_t *j, int point, uint32_t id) {
@@ -1266,6 +1270,18 @@ static void t_hook(ava1_job_t *j, int point, uint32_t id) {
         while (__atomic_load_n(&g_hold_synced, __ATOMIC_SEQ_CST) && !__atomic_load_n(&j->stopping, __ATOMIC_SEQ_CST))
             ava1_platform_sleep_ms(2);
         __atomic_sub_fetch(&g_synced_held, 1, __ATOMIC_SEQ_CST);
+    }
+    if (point == AVA1_HOOK_PREALLOC_REOPEN && id == __atomic_load_n(&g_reopen_swap, __ATOMIC_SEQ_CST)) {
+        /* Another file of the same size takes the part file's name while it is closed. */
+        char path[AVA1_PATH_CAP];
+        struct stat st;
+        int fd;
+        ava1_apply_path(j, id, 1, path, sizeof path);
+        if (stat(path, &st) == 0 && unlink(path) == 0 && (fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600)) >= 0) {
+            if (ftruncate(fd, st.st_size) != 0) {
+            }
+            close(fd);
+        }
     }
     if (point == AVA1_HOOK_BATCH_DIR_SYNCED) dir_hook_note(j, 0);
     if (point == AVA1_HOOK_PREP_DIR_SYNCED) dir_hook_note(j, 1);
@@ -1485,6 +1501,19 @@ static void rb_knobs_reset(void) {
 /* Every pwrite of file data writes at most `n` bytes (0: no cap): short writes, as a drive may return them. */
 void ava1_test_set_pwrite_max(size_t n) { __atomic_store_n(&ava1_test_pwrite_max, n, __ATOMIC_SEQ_CST); }
 void ava1_test_apply_fault_prealloc(uint32_t id) { __atomic_store_n(&g_prealloc_fault, id, __ATOMIC_SEQ_CST); }
+/* Part files of at least `min` bytes are synced, closed and opened again after their preallocation, with
+ * no wait (0: only where the platform asks, with its wait). */
+void ava1_test_prealloc_reopen(uint64_t min) {
+    static uint32_t wait_default = UINT32_MAX; /* the library's own value, kept the first time */
+    if (wait_default == UINT32_MAX) wait_default = __atomic_load_n(&ava1_prealloc_reopen_wait_ms, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&ava1_test_prealloc_reopen_min, min, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&ava1_prealloc_reopen_wait_ms, min ? 0u : wait_default, __ATOMIC_SEQ_CST);
+}
+/* File `id`'s reopen answers EIO / finds another file under its name (UINT32_MAX - 1: none). */
+void ava1_test_prealloc_reopen_fault(uint32_t id) { __atomic_store_n(&g_reopen_fault, id, __ATOMIC_SEQ_CST); }
+void ava1_test_prealloc_reopen_swap(uint32_t id) { __atomic_store_n(&g_reopen_swap, id, __ATOMIC_SEQ_CST); }
+/* Part files the job opened again after their preallocation. */
+uint32_t ava1_test_apply_pre_reopens(void) { return __atomic_load_n(&g_job->pre_reopens, __ATOMIC_SEQ_CST); }
 /* ava1_apply_compact's answer now (0 compacted, -1 skipped). */
 int ava1_test_apply_compact(void) { return ava1_apply_compact(g_job); }
 /* Commits queued or running. */
@@ -1518,6 +1547,7 @@ static int t_fault(ava1_job_t *j, int point, uint32_t id) {
     }
     if (point == AVA1_HOOK_BATCH_ALLOC && __atomic_exchange_n(&g_batch_alloc_fail, 0, __ATOMIC_SEQ_CST)) return ENOMEM;
     if (point == AVA1_HOOK_PREALLOC && id == __atomic_load_n(&g_prealloc_fault, __ATOMIC_SEQ_CST)) return ENOSPC;
+    if (point == AVA1_HOOK_PREALLOC_REOPEN && id == __atomic_load_n(&g_reopen_fault, __ATOMIC_SEQ_CST)) return EIO;
     if (point == AVA1_HOOK_RENAMED && id != UINT32_MAX) { /* one-shot: knob rename_fail = file id + 1 */
         uint32_t want = id + 1;
         if (__atomic_compare_exchange_n(&g_rename_fail, &want, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return EBUSY;
@@ -1852,6 +1882,9 @@ void ava1_test_apply_end(void) {
     __atomic_store_n(&g_sweep_fail_n, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_hold_commit, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_prealloc_fault, UINT32_MAX - 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_reopen_fault, UINT32_MAX - 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_reopen_swap, UINT32_MAX - 1, __ATOMIC_SEQ_CST);
+    ava1_test_prealloc_reopen(0);
     __atomic_store_n(&g_hook_sleep_ms, 0, __ATOMIC_SEQ_CST);
     if (g_job) ava1_job_put(g_job);
     g_job = NULL;

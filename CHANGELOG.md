@@ -7,6 +7,20 @@ see [README](README.md#versions).
 
 C library:
 
+- PS5: large files written to an exFAT drive keep their speed. On the PS5's exFAT, a file written
+  through the descriptor that preallocated it slowed down more and more (a 96 GB copy to a USB
+  drive fell from about 300 to 23 MB/s, ps5upload issue #1049). A new part file of 1 GiB or more
+  on exFAT is now fsynced, closed and, after 2 s, opened again (same device, inode and size, or the
+  file fails with EIO) before any data is written to it. The new platform call
+  `ava1_platform_reopen_after_prealloc` decides it (only the PS5 says yes, for `exfatfs`); a build
+  can name an off-switch file with `AVA1_PREALLOC_REOPEN_OFF_FLAG`. Idea and first patch by
+  Maxym77.
+- The log says more about large files and local copies: one line per part file of 1 GiB or more
+  (its filesystem, how it was preallocated, how long that took, and the reopen), and a copy job
+  writes its progress once a minute (every ten minutes after the first hour) with the speed over
+  that minute and since the start. `ava1_platform_preallocate` now names the call that answered,
+  and `ava1_platform_fs_type` names a descriptor's filesystem.
+
 - PS5: a received file keeps the time it had on the sender. The PS5 platform set it with the
   payload SDK's `utimensat`, a bare system call stub, and the console kept the write time, so a
   skip-existing upload that compares size and time sent every file again. It now uses `utimes`

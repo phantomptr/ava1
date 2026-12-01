@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/mount.h> /* fstatfs */
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
@@ -41,10 +42,32 @@ int ava1_platform_random(uint8_t *buf, size_t n) {
 
 void ava1_platform_sleep_ms(unsigned ms) { usleep((useconds_t)ms * 1000u); }
 
-int ava1_platform_preallocate(int fd, uint64_t len) {
+int ava1_platform_preallocate(int fd, uint64_t len, const char **how) {
     int rc = posix_fallocate(fd, 0, (off_t)len);
+    *how = "posix_fallocate";
     if (rc == 0 || rc == ENOSPC) return rc;
-    return ftruncate(fd, (off_t)len) == 0 ? 0 : errno; /* exFAT may refuse fallocate */
+    *how = "ftruncate"; /* exFAT may refuse fallocate */
+    return ftruncate(fd, (off_t)len) == 0 ? 0 : errno;
+}
+
+void ava1_platform_fs_type(int fd, char *out, size_t cap) {
+    struct statfs sf;
+    if (fstatfs(fd, &sf) == 0) snprintf(out, cap, "%.*s", (int)sizeof sf.f_fstypename, sf.f_fstypename);
+    else if (cap) out[0] = 0;
+}
+
+/* AVA1_PREALLOC_REOPEN_OFF_FLAG: a file whose presence turns the reopen off, when the build names one
+ * (-DAVA1_PREALLOC_REOPEN_OFF_FLAG='"/path/to/flag"'). */
+#ifndef AVA1_PREALLOC_REOPEN_OFF_FLAG
+#define AVA1_PREALLOC_REOPEN_OFF_FLAG NULL
+#endif
+
+int ava1_platform_reopen_after_prealloc(int fd) {
+    const char *off = AVA1_PREALLOC_REOPEN_OFF_FLAG;
+    char fs[32];
+    ava1_platform_fs_type(fd, fs, sizeof fs);
+    if (strcmp(fs, "exfatfs") != 0) return 0;
+    return !(off && access(off, F_OK) == 0);
 }
 
 /* utimes and futimes are libkernel's own calls, and the PS5 sets a file's time with them (the zip

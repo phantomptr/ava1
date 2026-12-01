@@ -110,6 +110,8 @@ void ava1_apply_finish_landed(ava1_job_t *j);
 #define AVA1_HOOK_SWEPT 11          /* a JnlSweep was appended (the files are durable in place) */
 #define AVA1_HOOK_BATCH_ALLOC 13    /* a sync batch is about to allocate its work lists: a nonzero ava1_apply_fault is "out of memory" (tests) */
 #define AVA1_HOOK_PREALLOC 9        /* a part file is about to be preallocated (job mutex NOT held) */
+#define AVA1_HOOK_PREALLOC_REOPEN 15 /* a preallocated part file was synced and closed, and is about to be
+                                       * opened again (job mutex NOT held); ava1_apply_fault may fail it (tests) */
 #define AVA1_HOOK_READBACK 14       /* JF_READBACK: a large file is about to be read back before its commit
                                      * (what was not already read back while it arrived) */
 /* Read-backs that find a file wrong before the job fails (each one first resends the file). */
@@ -118,6 +120,11 @@ void ava1_apply_finish_landed(ava1_job_t *j);
 extern size_t ava1_test_pwrite_max;
 /* Tests: every chunk's write first waits this many ms (0, the default: none). */
 extern uint32_t ava1_test_chunk_delay_ms;
+/* Tests: nonzero makes every drive take the reopen after preallocation (see prealloc_reopen in
+ * ava1_apply.c) for part files of at least this many bytes, as an exFAT drive does on the PS5. */
+extern uint64_t ava1_test_prealloc_reopen_min;
+/* How long a part file stays closed before that reopen (AVA1_PREALLOC_REOPEN_WAIT_MS; tests set 0). */
+extern uint32_t ava1_prealloc_reopen_wait_ms;
 extern void (*ava1_apply_hook)(ava1_job_t *j, int point, uint32_t id);
 /* Tests only (NULL in the payload): an errno to inject at a point instead of doing the work.
  * Consulted at AVA1_HOOK_DIR_SYNCED of the staged tree's rename and at AVA1_HOOK_RENAMED of a large

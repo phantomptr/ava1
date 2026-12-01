@@ -5,7 +5,12 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <sys/mman.h>
+#if defined(__APPLE__) || defined(__FreeBSD__)
+#include <sys/mount.h> /* fstatfs */
+#include <sys/param.h>
+#endif
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -25,12 +30,32 @@ int ava1_platform_random(uint8_t *buf, size_t n) {
 
 void ava1_platform_sleep_ms(unsigned ms) { usleep((useconds_t)ms * 1000u); }
 
-int ava1_platform_preallocate(int fd, uint64_t len) {
+int ava1_platform_preallocate(int fd, uint64_t len, const char **how) {
 #if defined(__linux__)
     int rc = posix_fallocate(fd, 0, (off_t)len);
+    *how = "posix_fallocate";
     if (rc == 0 || rc == ENOSPC) return rc;
 #endif
+    *how = "ftruncate";
     return ftruncate(fd, (off_t)len) == 0 ? 0 : errno;
+}
+
+void ava1_platform_fs_type(int fd, char *out, size_t cap) {
+#if defined(__APPLE__) || defined(__FreeBSD__)
+    struct statfs sf;
+    if (fstatfs(fd, &sf) == 0) {
+        snprintf(out, cap, "%.*s", (int)sizeof sf.f_fstypename, sf.f_fstypename);
+        return;
+    }
+#else
+    (void)fd;
+#endif
+    if (cap) out[0] = 0;
+}
+
+int ava1_platform_reopen_after_prealloc(int fd) {
+    (void)fd;
+    return 0; /* only the PS5's exFAT needs it; tests force it with ava1_test_prealloc_reopen_min */
 }
 
 void ava1_platform_set_mtime(int fd, const char *path, uint64_t mtime) {

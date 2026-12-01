@@ -190,6 +190,11 @@ struct ava1_job {
     int fail_journal;
     uint32_t pre_files;
     int pre_slow_logged;
+    uint32_t pre_reopens;  /* part files closed and opened again after their preallocation (atomic) */
+    uint32_t pre_logged;   /* large files whose drive and preallocation were logged (atomic) */
+    /* A copy's progress line (log_copy_progress): when it was last written, bytes then, lines so far. */
+    uint64_t prog_ms, prog_bytes;
+    uint32_t prog_lines;
     /* Whole-job totals for the end-of-job summary (never reset by the periodic line): the job
      * thread's scan/data/dirs/journal microseconds; commit is the sum over workers (atomic). */
     uint64_t start_us, tot_scan_us, tot_data_us, tot_dirs_us, tot_jnl_us, tot_commit_us, tot_batches, tot_files;
