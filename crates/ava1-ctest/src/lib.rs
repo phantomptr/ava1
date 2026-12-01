@@ -389,6 +389,10 @@ pub mod ffi {
         pub fn ava1_test_apply_hold_commit(on: c_int);
         pub fn ava1_test_set_log_small_flag(path: *const c_char);
         pub fn ava1_test_apply_fault_prealloc(id: u32);
+        pub fn ava1_test_prealloc_reopen(min: u64);
+        pub fn ava1_test_prealloc_reopen_fault(id: u32);
+        pub fn ava1_test_prealloc_reopen_swap(id: u32);
+        pub fn ava1_test_apply_pre_reopens() -> u32;
         pub fn ava1_test_apply_compact() -> c_int;
         pub fn ava1_test_apply_commits_inflight() -> u32;
         pub fn ava1_test_apply_summary(out: *mut u8, cap: usize) -> usize;
@@ -1767,6 +1771,27 @@ impl CApplyJob {
     /// The preallocation of file `id` answers ENOSPC.
     pub fn fault_prealloc(&self, id: u32) {
         unsafe { ffi::ava1_test_apply_fault_prealloc(id) }
+    }
+
+    /// Part files of at least `min` bytes are synced, closed and opened again after their
+    /// preallocation, as on the PS5's exFAT, with no wait (0: only where the platform asks).
+    pub fn prealloc_reopen(&self, min: u64) {
+        unsafe { ffi::ava1_test_prealloc_reopen(min) }
+    }
+
+    /// File `id`'s reopen after its preallocation answers EIO.
+    pub fn fault_prealloc_reopen(&self, id: u32) {
+        unsafe { ffi::ava1_test_prealloc_reopen_fault(id) }
+    }
+
+    /// Another file of the same size takes file `id`'s part file name while it is closed for the reopen.
+    pub fn swap_on_prealloc_reopen(&self, id: u32) {
+        unsafe { ffi::ava1_test_prealloc_reopen_swap(id) }
+    }
+
+    /// Part files opened again after their preallocation so far.
+    pub fn prealloc_reopens(&self) -> u32 {
+        unsafe { ffi::ava1_test_apply_pre_reopens() }
     }
 
     /// Runs a journal compaction now: 0 compacted, -1 skipped.

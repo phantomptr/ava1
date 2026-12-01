@@ -539,9 +539,11 @@ void ava1_apply_fail(ava1_job_t *j, uint16_t status, const char *what, int err, 
         fprintf(stderr, "%s\n", line);
     }
     if (__atomic_load_n(&j->pre_files, __ATOMIC_RELAXED))
-        fprintf(stderr, "[ava1] job %02x%02x%02x%02x: preallocate took %llu ms for %llu MiB\n", j->id[0], j->id[1],
-                j->id[2], j->id[3], (unsigned long long)(__atomic_load_n(&j->pre_us, __ATOMIC_RELAXED) / 1000u),
-                (unsigned long long)(__atomic_load_n(&j->pre_bytes, __ATOMIC_RELAXED) >> 20));
+        fprintf(stderr, "[ava1] job %02x%02x%02x%02x: preallocate took %llu ms for %llu MiB, %u files opened again after it\n",
+                j->id[0], j->id[1], j->id[2], j->id[3],
+                (unsigned long long)(__atomic_load_n(&j->pre_us, __ATOMIC_RELAXED) / 1000u),
+                (unsigned long long)(__atomic_load_n(&j->pre_bytes, __ATOMIC_RELAXED) >> 20),
+                (unsigned)__atomic_load_n(&j->pre_reopens, __ATOMIC_RELAXED));
     if (credit) ava1_budget_give(credit);
     if (journal_done) {
         ava1_jnl_done_t d;
@@ -811,6 +813,78 @@ int ava1_apply_parallel(ava1_job_t *j, void (*fn)(ava1_job_t *, void *, uint32_t
 
 /* ---- applying ---------------------------------------------------------------------- */
 
+uint64_t ava1_test_prealloc_reopen_min;
+
+/* Part files smaller than this keep the descriptor that preallocated them (the slowdown builds up over
+ * many GB; the sync, close and open cost a little time per file). */
+#define PREALLOC_REOPEN_MIN (1ull << 30)
+/* Each part file of at least this size gets a line in the log (its drive, how it was preallocated),
+ * at most PREALLOC_LOG_MAX per job. */
+#define PREALLOC_LOG_MIN (1ull << 30)
+#define PREALLOC_LOG_MAX 16u
+/* How long the closed part file is left alone before it is opened again (see prealloc_reopen). */
+#ifndef AVA1_PREALLOC_REOPEN_WAIT_MS
+#define AVA1_PREALLOC_REOPEN_WAIT_MS 2000u
+#endif
+uint32_t ava1_prealloc_reopen_wait_ms = AVA1_PREALLOC_REOPEN_WAIT_MS;
+
+/* Issue #1049 (ps5upload): on the PS5's exFAT, a file written through the descriptor that grew it
+ * (the preallocation) slows down more and more: a 96 GB copy to a USB drive fell from about 300 to
+ * 23 MB/s, while the same file opened again after its preallocation kept full speed to the end.
+ * Batch fsyncs alone (every 64 MiB here) do not stop it. So, before any data is written: fsync, close,
+ * wait, open the same path again (no O_CREAT, no O_TRUNC) and check it is the same file at the same
+ * size. Nothing has been written yet, so nothing can be lost or resumed at a wrong offset. *fdp is
+ * replaced; 0, or an errno with *fdp closed (-1). Job mutex not held. */
+/* Whether two stats are the same file, unchanged: device, inode and size alone are not enough, as
+ * a file deleted and made again can get the same inode number back at once (Linux does), so the
+ * change and modification times must match too. */
+static int same_unchanged_file(const struct stat *a, const struct stat *b) {
+    if (a->st_dev != b->st_dev || a->st_ino != b->st_ino || a->st_size != b->st_size) return 0;
+#if defined(__APPLE__)
+    return a->st_ctimespec.tv_sec == b->st_ctimespec.tv_sec && a->st_ctimespec.tv_nsec == b->st_ctimespec.tv_nsec &&
+           a->st_mtimespec.tv_sec == b->st_mtimespec.tv_sec && a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec;
+#else
+    return a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec &&
+           a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
+#endif
+}
+
+static int prealloc_reopen(ava1_job_t *j, uint32_t id, const char *path, int *fdp) {
+    struct stat a, b;
+    int fd = *fdp, err;
+    if ((err = ava1_fsync_retry(fd, stopping_cb, j, NULL)) != 0) goto fail_open;
+    if (fstat(fd, &a) != 0) { /* after the sync: what the drive holds when it is closed */
+        err = errno;
+        goto fail_open;
+    }
+    *fdp = -1;
+    if (close(fd) != 0 && errno != EINTR) return errno; /* the descriptor is gone either way */
+    {
+        uint32_t ms = __atomic_load_n(&ava1_prealloc_reopen_wait_ms, __ATOMIC_RELAXED);
+        if (ms) ava1_platform_sleep_ms(ms); /* the wait that worked on the reporter's console */
+    }
+    HOOK(j, AVA1_HOOK_PREALLOC_REOPEN, id);
+    if (ava1_apply_fault && (err = ava1_apply_fault(j, AVA1_HOOK_PREALLOC_REOPEN, id)) != 0) return err; /* tests */
+    fd = open(path, O_RDWR | O_NOFOLLOW);
+    if (fd < 0) return errno;
+    if (fstat(fd, &b) != 0) {
+        err = errno;
+        goto fail_open;
+    }
+    /* Someone replaced or changed the file between the close and the open: never write into that. */
+    if (!same_unchanged_file(&a, &b)) {
+        err = EIO;
+        goto fail_open;
+    }
+    *fdp = fd;
+    __atomic_add_fetch(&j->pre_reopens, 1, __ATOMIC_RELAXED);
+    return 0;
+fail_open:
+    close(fd);
+    *fdp = -1;
+    return err;
+}
+
 /* Opens a large file's part file and outboard, preallocating a new part file (this
  * used to run under j->mu, so a minutes-long preallocation on a slow drive stalled
  * every other worker and the feeder). It touches no job lock; the caller publishes the
@@ -831,12 +905,13 @@ static int lfile_open_fds(ava1_job_t *j, uint32_t id, int create, int *fdp, int 
     if (fstat(fd, &st) == 0 && st.st_size == 0 && e->size > 0) {
         /* the old protocol preallocated for the same reason (runtime.c, "a sparse file on PS5 UFS collapses
          * from 60 to 2-3 MiB/s under dirty-buffer throttling"): keep it, and keep ENOSPC first. */
-        uint64_t t0, dt;
-        int rc;
+        uint64_t t0, dt, reopen_ms = 0;
+        const char *how = "fault";
+        int rc, reopened = 0;
         HOOK(j, AVA1_HOOK_PREALLOC, id);
         t0 = mono_us();
         rc = ava1_apply_fault ? ava1_apply_fault(j, AVA1_HOOK_PREALLOC, id) : 0; /* tests: an injected errno */
-        if (!rc) rc = ava1_platform_preallocate(fd, e->size);
+        if (!rc) rc = ava1_platform_preallocate(fd, e->size, &how);
         dt = mono_us() - t0;
         __atomic_add_fetch(&j->pre_us, dt, __ATOMIC_RELAXED);
         __atomic_add_fetch(&j->pre_bytes, e->size, __ATOMIC_RELAXED);
@@ -846,9 +921,32 @@ static int lfile_open_fds(ava1_job_t *j, uint32_t id, int create, int *fdp, int 
             fprintf(stderr, "[ava1] job %02x%02x%02x%02x: preallocation on this drive is slow (%llu ms for %llu MiB)\n",
                     j->id[0], j->id[1], j->id[2], j->id[3], (unsigned long long)(dt / 1000u),
                     (unsigned long long)(e->size >> 20));
-        if (rc == ENOSPC) {
-            close(fd);
-            return ENOSPC;
+        if (rc == 0) {
+            uint64_t min = __atomic_load_n(&ava1_test_prealloc_reopen_min, __ATOMIC_RELAXED);
+            if (min ? e->size >= min : e->size >= PREALLOC_REOPEN_MIN && ava1_platform_reopen_after_prealloc(fd)) {
+                uint64_t t1 = mono_us();
+                err = prealloc_reopen(j, id, path, &fd);
+                reopen_ms = (mono_us() - t1) / 1000u;
+                reopened = err ? -1 : 1;
+            }
+        }
+        /* Issue #1049: what a large file's drive did, so a slow copy's report says it. A few lines per job. */
+        if (e->size >= PREALLOC_LOG_MIN && __atomic_add_fetch(&j->pre_logged, 1, __ATOMIC_RELAXED) <= PREALLOC_LOG_MAX) {
+            char fs[32] = "", after[96] = "";
+            if (fd >= 0) ava1_platform_fs_type(fd, fs, sizeof fs);
+            if (reopened > 0)
+                snprintf(after, sizeof after, "; synced, closed and opened again in %llu ms", (unsigned long long)reopen_ms);
+            else if (reopened < 0)
+                snprintf(after, sizeof after, "; opening it again failed after %llu ms: %s", (unsigned long long)reopen_ms,
+                         strerror(err));
+            fprintf(stderr, "[ava1] job %02x%02x%02x%02x: file %u, %llu MiB, on %s: preallocated by %s in %llu ms (%s)%s\n",
+                    j->id[0], j->id[1], j->id[2], j->id[3], (unsigned)id, (unsigned long long)(e->size >> 20),
+                    fs[0] ? fs : "an unknown filesystem", how, (unsigned long long)(dt / 1000u), rc ? strerror(rc) : "ok",
+                    after);
+        }
+        if (rc == ENOSPC || reopened < 0) {
+            if (fd >= 0) close(fd);
+            return rc == ENOSPC ? ENOSPC : err;
         }
     }
     if (groups_of(e->size) >= 2) {
@@ -4113,6 +4211,27 @@ static void tune_workers(ava1_job_t *j, uint64_t now) {
     pthread_mutex_unlock(&j->mu);
 }
 
+/* Issue #1049: a console-local copy says how fast it writes as it goes, so a copy that slows down
+ * shows when and how much in the log. Every minute for the first hour, then every ten minutes. */
+#define PROGRESS_MS 60000u
+#define PROGRESS_LATE_MS 600000u
+#define PROGRESS_FAST_LINES 60u
+static void log_copy_progress(ava1_job_t *j, uint64_t now) {
+    uint64_t got, ms = now - j->prog_ms, all_ms = (mono_us() - j->start_us) / 1000u;
+    pthread_mutex_lock(&j->mu);
+    got = j->bytes_received;
+    pthread_mutex_unlock(&j->mu);
+    fprintf(stderr,
+            "[ava1] job %02x%02x%02x%02x: copy: %llu of %llu MiB written, %.0f MB/s over the last %llu s, %.0f MB/s "
+            "since the start\n",
+            j->id[0], j->id[1], j->id[2], j->id[3], (unsigned long long)(got >> 20), (unsigned long long)(j->m.bytes >> 20),
+            ms ? (double)(got - j->prog_bytes) / 1000.0 / (double)ms : 0.0, (unsigned long long)(ms / 1000u),
+            all_ms ? (double)got / 1000.0 / (double)all_ms : 0.0);
+    j->prog_ms = now;
+    j->prog_bytes = got;
+    j->prog_lines++;
+}
+
 /* One line of stderr.log per ten seconds of batches: where this job's time goes. */
 static void log_stats(ava1_job_t *j, uint64_t now) {
     double b = (double)j->st_batches;
@@ -4268,6 +4387,9 @@ static void *job_main(void *arg) {
             if (!j->finished || j->unswept_n) ava1_apply_status(j);
         }
         if (now - j->tune_ms >= 2000 && j->prepared && !j->finished) tune_workers(j, now);
+        if (j->kind == AVA1_JOB_COPY && j->prepared && !j->finished &&
+            now - j->prog_ms >= (j->prog_lines < PROGRESS_FAST_LINES ? PROGRESS_MS : PROGRESS_LATE_MS))
+            log_copy_progress(j, now);
     }
     return NULL;
 }
@@ -4278,7 +4400,7 @@ int ava1_apply_start(ava1_job_t *j) {
     j->batch_max = 256;
     j->start_us = mono_us();
     j->timing = ava1_send_timing_enabled();
-    j->tune_ms = j->status_ms = j->last_batch_ms = j->last_batch_end_ms = ava1_mono_ms();
+    j->tune_ms = j->status_ms = j->last_batch_ms = j->last_batch_end_ms = j->prog_ms = ava1_mono_ms();
     if (add_workers(j, cfg->workers_start) != 0 && j->nworkers == 0) return -1;
     j->want_workers = j->nworkers;
     if (ava1_thread_start(job_main, j, &j->thread) != 0) return -1;
