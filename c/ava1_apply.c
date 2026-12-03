@@ -34,6 +34,9 @@ typedef struct {
 void (*ava1_apply_hook)(ava1_job_t *j, int point, uint32_t id);
 int (*ava1_apply_fault)(ava1_job_t *j, int point, uint32_t id);
 int ava1_apply_hold_batches;
+uint64_t ava1_apply_rb_pace_bytes;
+uint32_t ava1_apply_rb_pace_stuck_ms;
+uint64_t ava1_apply_rb_pace_holds_all;
 #define HOOK(j, point, id) \
     do { \
         if (ava1_apply_hook) ava1_apply_hook((j), (point), (id)); \
@@ -504,6 +507,17 @@ size_t ava1_apply_summary(const ava1_job_t *j, char *out, size_t cap) {
                          (unsigned long long)__atomic_load_n(&j->rb_direct_reads, __ATOMIC_RELAXED),
                          (unsigned long long)__atomic_load_n(&j->rb_mismatches, __ATOMIC_RELAXED));
         if (m > 0) n += m;
+        if (m > 0 && (size_t)n < cap)
+            m = snprintf(out + n, cap - (size_t)n, "; at most %llu MiB behind the writes, data held for it %llu times, %llu ms",
+                         (unsigned long long)(__atomic_load_n(&j->rb_lag_max, __ATOMIC_RELAXED) >> 20),
+                         (unsigned long long)__atomic_load_n(&j->rb_pace_holds, __ATOMIC_RELAXED),
+                         (unsigned long long)__atomic_load_n(&j->rb_pace_ms, __ATOMIC_RELAXED));
+        if (m > 0) n += m;
+        if (m > 0 && (size_t)n < cap && __atomic_load_n(&j->rb_pace_letgo, __ATOMIC_RELAXED)) {
+            m = snprintf(out + n, cap - (size_t)n, " (%llu let go with no read finishing)",
+                         (unsigned long long)__atomic_load_n(&j->rb_pace_letgo, __ATOMIC_RELAXED));
+            if (m > 0) n += m;
+        }
     }
     return (size_t)n < cap ? (size_t)n : (cap ? cap - 1 : 0);
 }
@@ -534,7 +548,7 @@ void ava1_apply_fail(ava1_job_t *j, uint16_t status, const char *what, int err, 
     if (!first) return;
     ava1_log_job_event(status == AVA1_STATUS_OK ? "done" : "fail", j, status);
     if (j->start_us) { /* the apply engine ran: where its time went (a download or a move has none) */
-        char line[800];
+        char line[1024];
         (void)ava1_apply_summary(j, line, sizeof line);
         fprintf(stderr, "%s\n", line);
     }
@@ -626,7 +640,7 @@ static void give_back(ava1_job_t *j, size_t n) {
     pthread_mutex_lock(&j->mu);
     j->outstanding -= n;
     j->credit_back += n;
-    if (j->credit_back >= CREDIT_FLUSH) {
+    if (j->credit_back >= CREDIT_FLUSH && !j->rb_pacing) { /* paced: the job thread returns it later */
         flush = j->credit_back;
         j->credit_back = 0;
     }
@@ -3295,6 +3309,7 @@ static int rb_live_one(ava1_job_t *j, int crowded) {
     lf->rb_busy++;
     j->rb_bufs++;
     j->rb_live_run++;
+    j->rb_live_inflight += to - from;
     pthread_mutex_unlock(&j->mu);
     if ((rfd = rb_open_direct(j, id)) < 0) rfd = fd;
     if (!(buf = rb_buf_alloc())) rc = -ENOMEM;
@@ -3309,6 +3324,7 @@ static int rb_live_one(ava1_job_t *j, int crowded) {
     lf->rb_busy--;
     j->rb_bufs--;
     j->rb_live_run--;
+    j->rb_live_inflight -= to - from;
     /* lf is still j->lf[id]: a file's lf is freed or moved only with no live read in flight (quiesce waits
      * for rb_live_run, teardown joins these threads first). */
     if (lf->rb_gen == gen) { /* else: reset or written over since: what was read says nothing */
@@ -3388,6 +3404,109 @@ static void rb_live_kick(ava1_job_t *j) {
     pthread_mutex_unlock(&j->mu);
     fprintf(stderr, "[ava1] job %02x%02x%02x%02x: read-back: %u threads read large files back as they arrive\n", j->id[0],
             j->id[1], j->id[2], j->id[3], n);
+}
+
+/* ---- pacing ----
+ * The live read-back shares the drive with the writes. Where the drive cannot do both at the data's rate
+ * (a PS5 M.2 took ~357 MB/s of writes and read back ~166 MB/s beside them, ~520 MB/s together, but read
+ * alone at ~250 MB/s), the read-back falls behind, and what it has not read when the last byte arrives is
+ * read after it, with nothing left to overlap: a 64 GB file read back 31 GB in 126 s after its last byte.
+ * Reading that alone was slower than the drive is with both at once, so the job took longer than it would
+ * have with the writes slowed to the pace of the reads.
+ *
+ * So once the read-back is more than ava1_apply_rb_pace_bytes behind what the batches have made durable
+ * (its lag: what rb_todo holds of the files it may read now), the job holds back the credit it frees until
+ * the lag is down to half that. The sender then sends no more than its window (the bytes in flight still
+ * land) and the read-back catches up; the job ends at about the time its slower half (the writes or the
+ * reads) would, with at most about the lag left to read after its last byte. Nothing about what is read
+ * back, or when a group counts as read back, changes: this decides only when the sender may send more.
+ *
+ * It never holds a job up for long: a hold during which no read-back read finishes for
+ * ava1_apply_rb_pace_stuck_ms is let go and not taken again for twice that (the commit reads whatever the
+ * live read-back does not, as before), and no hold lasts past AVA1_READBACK_PACE_MAX_MS: the credit is then
+ * returned at once, far inside a sender's credit-stall limits. A local copy's reader waits while the job is
+ * paced (ava1_apply_paced), as a sender waits for credit. */
+
+static uint64_t rb_pace_hi(void) {
+    uint64_t b = __atomic_load_n(&ava1_apply_rb_pace_bytes, __ATOMIC_RELAXED);
+    return b ? b : AVA1_READBACK_PACE_BYTES;
+}
+
+/* Caller holds j->mu. Bytes made durable that the live read-back may read now and has not read yet (its reads
+ * in flight included). */
+static uint64_t rb_lag(const ava1_job_t *j) {
+    uint64_t lag = j->rb_live_inflight;
+    uint32_t k, n = j->lfl_all ? j->m.n : j->lfl_n;
+    for (k = 0; k < n; k++) {
+        uint32_t id = j->lfl_all ? k : j->lfl[k];
+        if (rb_live_file(j, id)) lag += ava1_rset_covered(&j->lf[id]->rb_todo);
+    }
+    return lag;
+}
+
+/* Moves with every read-back read that finishes, live or at a commit. */
+static uint64_t rb_reads_done(const ava1_job_t *j) {
+    return __atomic_load_n(&j->rb_read_us, __ATOMIC_RELAXED) + __atomic_load_n(&j->rb_live_reads, __ATOMIC_RELAXED);
+}
+
+static void rb_pace_end(ava1_job_t *j, uint64_t now) {
+    __atomic_add_fetch(&j->rb_pace_ms, now - j->rb_pace_since_ms, __ATOMIC_RELAXED);
+    j->rb_pacing = 0;
+}
+
+/* Job thread, j->mu held, every tick: takes or lets go of the hold. */
+static void rb_pace(ava1_job_t *j, uint64_t now) {
+    uint64_t hi = rb_pace_hi(), lag;
+    uint32_t stuck = __atomic_load_n(&ava1_apply_rb_pace_stuck_ms, __ATOMIC_RELAXED);
+    if (!stuck) stuck = AVA1_READBACK_PACE_STUCK_MS;
+    if (!j->readback || !j->rb_th_n || !j->lf || !rb_live_on(j)) {
+        if (j->rb_pacing) rb_pace_end(j, now);
+        return;
+    }
+    lag = rb_lag(j);
+    if (lag > j->rb_lag_max) __atomic_store_n(&j->rb_lag_max, lag, __ATOMIC_RELAXED);
+    if (!j->rb_pacing) {
+        if (lag > hi && now >= j->rb_pace_off_until_ms) {
+            __atomic_add_fetch(&ava1_apply_rb_pace_holds_all, 1, __ATOMIC_RELAXED);
+            if (__atomic_add_fetch(&j->rb_pace_holds, 1, __ATOMIC_RELAXED) == 1)
+                fprintf(stderr,
+                        "[ava1] job %02x%02x%02x%02x: read-back: %llu MiB behind the writes, so the data waits for it "
+                        "(down to %llu MiB)\n",
+                        j->id[0], j->id[1], j->id[2], j->id[3], (unsigned long long)(lag >> 20),
+                        (unsigned long long)(hi / 2 >> 20));
+            j->rb_pacing = 1;
+            j->rb_pace_since_ms = j->rb_pace_check_ms = now;
+            j->rb_pace_check_read = rb_reads_done(j);
+        }
+        return;
+    }
+    if (lag <= hi / 2 || now - j->rb_pace_since_ms >= AVA1_READBACK_PACE_MAX_MS) {
+        rb_pace_end(j, now);
+        return;
+    }
+    if (now - j->rb_pace_check_ms >= stuck) {
+        uint64_t r = rb_reads_done(j);
+        if (r == j->rb_pace_check_read) { /* no read finished: the data goes on, the commit reads the rest */
+            if (__atomic_add_fetch(&j->rb_pace_letgo, 1, __ATOMIC_RELAXED) == 1)
+                fprintf(stderr,
+                        "[ava1] job %02x%02x%02x%02x: read-back: no read finished in %u ms while the data waited for "
+                        "it; the data goes on\n",
+                        j->id[0], j->id[1], j->id[2], j->id[3], stuck);
+            rb_pace_end(j, now);
+            j->rb_pace_off_until_ms = now + 2ull * stuck;
+            return;
+        }
+        j->rb_pace_check_read = r;
+        j->rb_pace_check_ms = now;
+    }
+}
+
+int ava1_apply_paced(ava1_job_t *j) {
+    int p;
+    pthread_mutex_lock(&j->mu);
+    p = j->rb_pacing;
+    pthread_mutex_unlock(&j->mu);
+    return p;
 }
 
 /* ---- what was read back, kept for a later run of the same job in this process ----
@@ -4349,8 +4468,12 @@ static void *job_main(void *arg) {
             j->tune_busy++;
         }
         ev = j->ev_end || j->ev_resume;
-        flush = j->credit_back;
-        j->credit_back = 0;
+        rb_pace(j, now);
+        flush = 0;
+        if (!j->rb_pacing) { /* paced: the credit freed stays here until the read-back catches up */
+            flush = j->credit_back;
+            j->credit_back = 0;
+        }
         failed = !j->finished && j->final_status != 0; /* a worker's failure (worker_fail) */
         if (failed) {
             fail_status = j->final_status;

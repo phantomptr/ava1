@@ -1241,3 +1241,60 @@ async fn a_cancelled_overwrite_copy_leaves_no_part_file_and_no_user_file_lost() 
     }
     assert!(d.join("usb/g/big0").exists(), "the source is untouched");
 }
+
+/* ---- #986: JF_READBACK pacing on a local copy ---------------------------------------- */
+
+extern "C" {
+    fn ava1_test_rb_pace(bytes: u64, stuck_ms: u32, delay_ms: u32);
+    fn ava1_test_rb_pace_holds_all() -> u64;
+}
+
+/// A copy with the read-back whose reads are slower than its writes: the reader waits while the job
+/// holds the data back for the read-back (as a sender waits for credit), and the copy lands whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_waits_for_a_read_back_that_falls_behind_and_lands_whole() {
+    let d = dir("copy-rb-pace");
+    std::fs::create_dir_all(d.join("usb")).unwrap();
+    let big: Vec<u8> = (0..200usize << 20)
+        .map(|i| (i as u8).wrapping_mul(13) ^ (i >> 14) as u8)
+        .collect();
+    std::fs::write(d.join("usb/big.bin"), &big).unwrap();
+    let (me, mine) = paired_client(&d.join("peers"));
+    let srv = CServer::start_data(
+        SECRET,
+        &d.join("peers"),
+        &d.join("jobs"),
+        200,
+        2000,
+        2000,
+        0,
+    );
+    let holds0 = unsafe { ava1_test_rb_pace_holds_all() };
+    unsafe { ava1_test_rb_pace(4 << 20, 60_000, 300) };
+    let s = connect(&srv.addr(), me, mine, "rust", calm())
+        .await
+        .unwrap();
+    let job = [0x98; 16];
+    assert_eq!(
+        start(
+            &s,
+            job,
+            &d.join("usb/big.bin"),
+            &d.join("data/big.bin"),
+            gen::JF_SINGLE_FILE | gen::JF_READBACK
+        )
+        .await,
+        0
+    );
+    let st = wait_finished(&s, job).await;
+    unsafe { ava1_test_rb_pace(0, 0, 0) };
+    assert_eq!(st.state, Some(1), "{:?}", st.current);
+    assert!(
+        std::fs::read(d.join("data/big.bin")).unwrap() == big,
+        "the copy differs"
+    );
+    assert!(
+        unsafe { ava1_test_rb_pace_holds_all() } > holds0,
+        "the copy never waited for its read-back"
+    );
+}

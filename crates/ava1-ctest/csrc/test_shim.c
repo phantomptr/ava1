@@ -1438,10 +1438,14 @@ static uint64_t g_rbc_at;
 static int g_rb_hold;          /* live reads wait here while set (and the job is not stopping) */
 static uint32_t g_rb_held;     /* live reads waiting there now */
 static uint64_t g_rb_reads[2]; /* reads seen: [0] the commit's, [1] live */
+static uint64_t g_credit_sent; /* Credit bytes the apply job returned to its "sender" (rec_emit) */
+static uint32_t g_rb_delay_ms; /* every live read first waits this long: a read-back slower than the writes */
 static void t_rb_hook(ava1_job_t *j, uint32_t id, uint64_t off, uint64_t len, int fd, int live) {
     uint64_t at = __atomic_load_n(&g_rbc_at, __ATOMIC_SEQ_CST);
+    uint32_t delay = __atomic_load_n(&g_rb_delay_ms, __ATOMIC_SEQ_CST);
     (void)id;
     __atomic_add_fetch(&g_rb_reads[live ? 1 : 0], 1, __ATOMIC_SEQ_CST);
+    if (live && delay) ava1_platform_sleep_ms(delay);
     if (live && __atomic_load_n(&g_rb_hold, __ATOMIC_SEQ_CST)) {
         __atomic_add_fetch(&g_rb_held, 1, __ATOMIC_SEQ_CST);
         while (__atomic_load_n(&g_rb_hold, __ATOMIC_SEQ_CST) && !__atomic_load_n(&j->stopping, __ATOMIC_SEQ_CST))
@@ -1491,7 +1495,33 @@ void ava1_test_rb_stats(uint64_t out[14]) {
 }
 /* Every chunk's write first waits `ms` (0: none): the workers stay busy, chunks queue behind them. */
 void ava1_test_chunk_delay(uint32_t ms) { __atomic_store_n(&ava1_test_chunk_delay_ms, ms, __ATOMIC_SEQ_CST); }
+/* JF_READBACK pacing: the lag past which the job holds credit back (0: the default) and how long a hold
+ * may see no read finish (0: the default); every live read's delay. */
+void ava1_test_rb_pace(uint64_t bytes, uint32_t stuck_ms, uint32_t delay_ms) {
+    __atomic_store_n(&ava1_apply_rb_pace_bytes, bytes, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&ava1_apply_rb_pace_stuck_ms, stuck_ms, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_rb_delay_ms, delay_ms, __ATOMIC_SEQ_CST);
+    if (delay_ms) ava1_apply_rb_hook = t_rb_hook; /* a data server installs none of its own */
+}
+uint64_t ava1_test_rb_pace_holds_all(void) { return __atomic_load_n(&ava1_apply_rb_pace_holds_all, __ATOMIC_SEQ_CST); }
+/* out: [0] paced now, [1] holds taken, [2] ms held, [3] holds let go with no read finishing, [4] the largest lag
+ * seen, [5] credit freed and held back now, [6] Credit bytes sent so far. */
+void ava1_test_rb_pace_stats(uint64_t out[7]) {
+    memset(out, 0, 7 * sizeof out[0]);
+    out[6] = __atomic_load_n(&g_credit_sent, __ATOMIC_SEQ_CST);
+    if (!g_job) return;
+    pthread_mutex_lock(&g_job->mu);
+    out[0] = (uint64_t)g_job->rb_pacing;
+    out[5] = g_job->credit_back;
+    pthread_mutex_unlock(&g_job->mu);
+    out[1] = __atomic_load_n(&g_job->rb_pace_holds, __ATOMIC_SEQ_CST);
+    out[2] = __atomic_load_n(&g_job->rb_pace_ms, __ATOMIC_SEQ_CST);
+    out[3] = __atomic_load_n(&g_job->rb_pace_letgo, __ATOMIC_SEQ_CST);
+    out[4] = __atomic_load_n(&g_job->rb_lag_max, __ATOMIC_SEQ_CST);
+}
 static void rb_knobs_reset(void) {
+    ava1_test_rb_pace(0, 0, 0);
+    __atomic_store_n(&g_credit_sent, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&ava1_test_chunk_delay_ms, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_rbc_n, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_rb_hold, 0, __ATOMIC_SEQ_CST);
@@ -1626,6 +1656,11 @@ static void rec_emit(ava1_job_t *j, uint8_t type, uint8_t flags, const uint8_t *
     char line[256];
     (void)j;
     (void)flags;
+    if (type == AVA1_TYPE_CREDIT) {
+        ava1_credit_t c;
+        if (ava1_credit_decode(body, len, &c) == 0) __atomic_add_fetch(&g_credit_sent, c.bytes, __ATOMIC_SEQ_CST);
+        return;
+    }
     if (type == AVA1_TYPE_DURABLE) {
         ava1_durable_t d;
         ava1_r_t it;

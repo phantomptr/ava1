@@ -32,6 +32,16 @@ extern "C" {
     fn ava1_test_apply_hold(on: i32);
     fn ava1_test_recv_cancel();
     fn ava1_test_status_readback_left() -> u64;
+    fn ava1_test_rb_pace(bytes: u64, stuck_ms: u32, delay_ms: u32);
+    fn ava1_test_rb_pace_stats(out: *mut u64);
+}
+
+/// [0] paced now, [1] holds taken, [2] ms held, [3] holds let go with no read finishing, [4] the largest
+/// lag seen, [5] credit freed and held back now, [6] Credit bytes sent so far.
+fn pace_stats() -> [u64; 7] {
+    let mut o = [0u64; 7];
+    unsafe { ava1_test_rb_pace_stats(o.as_mut_ptr()) };
+    o
 }
 
 const G: usize = GROUP as usize;
@@ -145,6 +155,7 @@ impl Drop for Knobs {
             ava1_test_set_pwrite_max(0);
             ava1_test_hold_batch_synced(0);
             ava1_test_apply_hold(0);
+            ava1_test_rb_pace(0, 0, 0);
         }
     }
 }
@@ -1016,4 +1027,147 @@ async fn a_file_past_4_gib_resumes_after_a_restart_and_reads_back_whole() {
         off += n as u64;
     }
     drop(srv);
+}
+
+/// #986: a read-back that falls more than its pacing lag behind the writes holds the sender's credit back,
+/// so the data waits for it instead of piling up for after the last byte; once it is half that close
+/// again the credit goes back. What is read back, and the file, are as without the pacing.
+#[test]
+fn the_data_waits_for_a_read_back_that_falls_behind_and_goes_on_once_it_catches_up() {
+    let _k = Knobs;
+    let t = tmp("pace");
+    let root = t.join("dest");
+    std::fs::create_dir_all(&root).unwrap();
+    let d = data(16 * G + 77, 21);
+    let m = Manifest {
+        entries: vec![file("big.bin", d.len() as u64)],
+    };
+    let job = CApplyJob::begin(&t.join("jobs"), &root, gen::JF_READBACK, &m, 0);
+    unsafe {
+        ava1_test_rb_pace(4 * GROUP, 60_000, 0);
+        ava1_test_rb_hold(1); // the live reads take their groups and wait: the read-back falls behind
+    }
+    send_groups(&job, 0, &d, &(0..8).collect::<Vec<_>>());
+    wait_until("the hold", 10_000, || pace_stats()[0] == 1);
+    let sent = pace_stats()[6];
+    send_groups(&job, 0, &d, &(8..10).collect::<Vec<_>>()); // what was in flight still lands
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let p = pace_stats();
+    assert_eq!(p[0], 1, "still held: {p:?}");
+    assert_eq!(p[6], sent, "no credit went back while held: {p:?}");
+    assert!(p[5] >= 2 * GROUP, "the credit freed is kept: {p:?}");
+    assert!(p[4] > 4 * GROUP, "{p:?}");
+    unsafe { ava1_test_rb_hold(0) };
+    wait_until("the hold let go", 10_000, || pace_stats()[0] == 0);
+    wait_until("the credit back", 10_000, || pace_stats()[6] > sent);
+    send_groups(&job, 0, &d, &(10..17).collect::<Vec<_>>());
+    job.root(0, *blake3::hash(&d).as_bytes());
+    assert_eq!(job.wait(10_000), 0, "{}", job.events());
+    assert_eq!(std::fs::read(root.join("big.bin")).unwrap(), d);
+    let st = rb_stats();
+    assert_eq!(
+        st[0] + st[1],
+        d.len() as u64,
+        "every byte read back once: {st:?}"
+    );
+    assert_eq!(st[3], 0, "{st:?}");
+    let p = pace_stats();
+    assert!(p[1] >= 1 && p[3] == 0, "{p:?}");
+    let line = summary();
+    assert!(
+        line.contains("behind the writes, data held for it"),
+        "{line}"
+    );
+}
+
+/// A byte that changes on the drive while the data waits for the read-back is still found, and the file
+/// is sent again: the pacing changes when the sender may send, not what is checked.
+#[test]
+fn a_byte_changed_on_the_drive_while_the_data_waits_is_still_found() {
+    let _k = Knobs;
+    let t = tmp("pace-bad");
+    let root = t.join("dest");
+    std::fs::create_dir_all(&root).unwrap();
+    let d = data(12 * G + 5, 22);
+    let m = Manifest {
+        entries: vec![file("big.bin", d.len() as u64)],
+    };
+    let job = CApplyJob::begin(&t.join("jobs"), &root, gen::JF_READBACK, &m, 0);
+    unsafe {
+        ava1_test_rb_pace(2 * GROUP, 60_000, 0);
+        ava1_test_rb_hold(1);
+        ava1_test_rb_corrupt(1, 3 * GROUP + 17);
+    }
+    send_groups(&job, 0, &d, &(0..8).collect::<Vec<_>>());
+    wait_until("the hold", 10_000, || pace_stats()[0] == 1);
+    unsafe { ava1_test_rb_hold(0) };
+    wait_until("the changed byte read back", 10_000, || unsafe {
+        ava1_test_rb_corrupt_left() == 0
+    });
+    send_groups(&job, 0, &d, &(8..13).collect::<Vec<_>>());
+    job.root(0, *blake3::hash(&d).as_bytes());
+    job.wait_event("retry 0 1", 10_000);
+    assert_eq!(rb_stats()[3], 1);
+    assert!(!root.join("big.bin").exists(), "nothing was committed");
+    send_large(&job, 0, &d);
+    assert_eq!(job.wait(10_000), 0, "{}", job.events());
+    assert_eq!(std::fs::read(root.join("big.bin")).unwrap(), d);
+    assert!(pace_stats()[1] >= 1, "{:?}", pace_stats());
+}
+
+/// A hold during which no read-back read finishes is let go: the data goes on, the commit reads back
+/// what the live read-back did not, and the job ends as it would have without the pacing.
+#[test]
+fn a_hold_with_no_read_finishing_is_let_go_and_the_commit_reads_the_rest() {
+    let _k = Knobs;
+    let t = tmp("pace-stuck");
+    let root = t.join("dest");
+    std::fs::create_dir_all(&root).unwrap();
+    let d = data(14 * G + 1, 23);
+    let m = Manifest {
+        entries: vec![file("big.bin", d.len() as u64)],
+    };
+    let job = CApplyJob::begin(&t.join("jobs"), &root, gen::JF_READBACK, &m, 0);
+    unsafe {
+        ava1_test_rb_pace(2 * GROUP, 300, 0);
+        ava1_test_rb_hold(1); // the live reads never finish while this is set
+    }
+    send_groups(&job, 0, &d, &(0..8).collect::<Vec<_>>());
+    wait_until("the hold", 10_000, || pace_stats()[0] == 1);
+    let sent = pace_stats()[6];
+    send_groups(&job, 0, &d, &(8..10).collect::<Vec<_>>()); // their credit is held
+    wait_until("the hold let go", 10_000, || pace_stats()[3] == 1);
+    wait_until("the credit back", 10_000, || pace_stats()[6] > sent);
+    send_groups(&job, 0, &d, &(10..15).collect::<Vec<_>>());
+    unsafe { ava1_test_rb_hold(0) };
+    job.root(0, *blake3::hash(&d).as_bytes());
+    assert_eq!(job.wait(10_000), 0, "{}", job.events());
+    assert_eq!(std::fs::read(root.join("big.bin")).unwrap(), d);
+    let st = rb_stats();
+    assert_eq!(
+        st[0] + st[1],
+        d.len() as u64,
+        "every byte read back once: {st:?}"
+    );
+    let line = summary();
+    assert!(line.contains("let go with no read finishing"), "{line}");
+}
+
+/// A read-back that keeps up never holds the data.
+#[test]
+fn a_read_back_that_keeps_up_never_holds_the_data() {
+    let _k = Knobs;
+    let t = tmp("pace-none");
+    let root = t.join("dest");
+    std::fs::create_dir_all(&root).unwrap();
+    let d = data(40 * G + 3, 24);
+    let m = Manifest {
+        entries: vec![file("big.bin", d.len() as u64)],
+    };
+    let job = CApplyJob::begin(&t.join("jobs"), &root, gen::JF_READBACK, &m, 0);
+    send_large_paced(&job, 0, &d);
+    assert_eq!(job.wait(10_000), 0, "{}", job.events());
+    assert_eq!(std::fs::read(root.join("big.bin")).unwrap(), d);
+    let p = pace_stats();
+    assert_eq!((p[1], p[2]), (0, 0), "{p:?}");
 }

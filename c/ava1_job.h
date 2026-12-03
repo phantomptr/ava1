@@ -238,6 +238,7 @@ struct ava1_job {
     uint32_t rb_th_n;
     pthread_cond_t rb_cv;
     uint32_t rb_live_run;            /* live reads in flight (under mu): ava1_apply_quiesce waits for none */
+    uint64_t rb_live_inflight;       /* ... and their bytes (under mu): part of the read-back's lag (pacing) */
     uint64_t rb_todo_ranges, rb_live_reads, rb_live_crowded; /* atomics, for the end-of-job line: ranges batches (and a
                                                               * resume) handed over, live reads done, of those with chunks waiting */
     /* Reading from the drive, not the page cache (atomics): reads whose pages were dropped from the cache
@@ -245,6 +246,12 @@ struct ava1_job {
     uint64_t rb_drops, rb_drops_ok, rb_direct_reads;
     int rb_how_logged, rb_direct_err; /* ... and why O_DIRECT was refused, the last time it was */
     uint32_t rb_bufs;                /* read-back buffers in use, live and at commit (under mu; at most READBACK_STRIPES) */
+    /* Pacing (ava1_apply.c, "pacing"): the job thread holds the sender's credit back while the live read-back
+     * lags too far behind the batches. rb_pacing under mu (give_back reads it); the rest is the job thread's,
+     * the totals atomics for the end-of-job line. */
+    int rb_pacing;
+    uint64_t rb_pace_since_ms, rb_pace_check_ms, rb_pace_check_read, rb_pace_off_until_ms;
+    uint64_t rb_pace_holds, rb_pace_ms, rb_pace_letgo, rb_lag_max;
     int rb_keep_looked;              /* the read-back this process kept of the job's files was looked up (job thread) */
     int resumed;                    /* decided at open (journal replay) or at an attach that finds durable work; never per re-arm */
     uint64_t prog_gen;              /* the attach generation `resumed` was last decided under */

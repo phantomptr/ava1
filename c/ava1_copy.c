@@ -54,10 +54,11 @@ int ava1_copy_walk(const ava1_job_copy_t *c, ava1_mstore_t *out) {
     return rc == 0 ? AVA1_STATUS_OK : AVA1_ERR_IO;
 }
 
-/* The in-process "network": apply the reader's message, waiting for credit. */
+/* The in-process "network": apply the reader's message, waiting for credit, and while the job holds the
+ * data back for its read-back (JF_READBACK pacing, ava1_apply.c), as a sender waits for the credit it holds. */
 int ava1_copy_put(void *ctx, uint8_t type, uint8_t *msg, size_t len) {
     ava1_job_t *j = ctx;
-    while (ava1_apply_reserve(j, len) != 0) {
+    while (ava1_apply_paced(j) || ava1_apply_reserve(j, len) != 0) {
         int ending;
         pthread_mutex_lock(&j->mu);
         ending = C_(j)->stop || j->stopping || j->finished;
