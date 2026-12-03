@@ -136,5 +136,21 @@ extern int (*ava1_apply_fault)(ava1_job_t *j, int point, uint32_t id);
 extern void (*ava1_apply_rb_hook)(ava1_job_t *j, uint32_t id, uint64_t off, uint64_t len, int fd, int live);
 /* Tests only (0 in the payload): while nonzero, the job thread starts no sync batch. */
 extern int ava1_apply_hold_batches;
+/* JF_READBACK pacing (ava1_apply.c, "pacing"): a receiver whose read-back falls more than this many bytes
+ * behind what it has made durable holds back the sender's credit until the read-back is half that close
+ * again. 0 (the default) = AVA1_READBACK_PACE_BYTES. Tests set it low. */
+#define AVA1_READBACK_PACE_BYTES (1ull << 30)
+extern uint64_t ava1_apply_rb_pace_bytes;
+/* How long a hold lasts with no read-back read finishing before it is let go (and not taken again for twice
+ * as long). 0 (the default) = AVA1_READBACK_PACE_STUCK_MS. */
+#define AVA1_READBACK_PACE_STUCK_MS 5000u
+extern uint32_t ava1_apply_rb_pace_stuck_ms;
+/* Holds taken by every job of this process (tests; atomic). */
+extern uint64_t ava1_apply_rb_pace_holds_all;
+/* The longest one hold lasts: then the credit held is returned at once, so a sender never waits long on
+ * a read-back that is slow but moving (a hold may be taken again on the next tick). */
+#define AVA1_READBACK_PACE_MAX_MS 8000u
+/* Nonzero while the job holds back data for its read-back (a local copy's reader waits on it). */
+int ava1_apply_paced(ava1_job_t *j);
 
 #endif

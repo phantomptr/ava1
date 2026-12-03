@@ -900,7 +900,11 @@ no sender to resend: there the first mismatch ends the copy with `ERR_VERIFY` ("
 verify", as any copy retry does) and a re-issued copy goes on from its journal. A read that fails ends the
 job with `ERR_IO`. The early reads run on a few threads of the receiver's own, apart from the ones that
 write the data, and read no more than the batches have made durable; while the data waits for a writer
-the C node keeps one early read in flight. The commit's reads run on its worker, before the rename, and a
+the C node keeps one early read in flight. A receiver whose early reads fall behind the writes may hold back
+the credit it frees (§12) until they catch up, so the data waits for the read-back instead of the read-back
+running alone after the last byte: the C node does so past 1 GiB of durable bytes not yet read back, down to
+half that, never for longer than 8 s at a time, and lets go of a hold during which no read finishes for 5 s.
+That decides only when the sender may send more, never what is read back. The commit's reads run on its worker, before the rename, and a
 big remainder may be read in stripes on several threads. What the read-back proves is what the drive held
 once each group was durable: a byte that changes after its group was read back, while later groups still
 arrive, is not found (no more than one that changes after the commit). Read right after its batch, a

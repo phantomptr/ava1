@@ -7,6 +7,16 @@ see [README](README.md#versions).
 
 C library:
 
+- Read-back pacing (ps5upload issue #986). Where a drive cannot write and read back at the data's rate,
+  the read-back fell behind and the rest was read after the last byte, alone, which on a PS5 M.2 was
+  slower than the drive does both together: a 64 GB file arrived in 182 s and then read back 31 GB for
+  126 s more. A job with `JF_READBACK` now holds back the credit it frees once its read-back is more
+  than 1 GiB behind what it has made durable, until it is half that close again, so the job ends at
+  about the time the slower of the writes and the reads would. No hold lasts more than 8 s, and one
+  during which no read-back read finishes for 5 s is let go (the commit reads the rest, as before). A
+  local copy's reader waits the same way. What is read back, and when, is unchanged. The end-of-job line
+  says how far behind the read-back got and how long the data waited; tests can lower the limits
+  (`ava1_apply_rb_pace_bytes`, `ava1_apply_rb_pace_stuck_ms`). Nothing changes on the wire.
 - PS5: large files written to an exFAT drive keep their speed. On the PS5's exFAT, a file written
   through the descriptor that preallocated it slowed down more and more (a 96 GB copy to a USB
   drive fell from about 300 to 23 MB/s, ps5upload issue #1049). A new part file of 1 GiB or more
