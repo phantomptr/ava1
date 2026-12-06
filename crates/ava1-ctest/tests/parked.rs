@@ -356,3 +356,73 @@ async fn the_journal_names_its_opener_and_an_old_journal_is_not_listed() {
         "a finished upload is not listed"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_taken_over_by_another_device_is_listed_to_the_new_one_alone() {
+    // Device A stops an upload; device B takes it up (#444) and stops too. The journal names B from
+    // then on: A neither sees the job nor can discard B's progress.
+    let d = dir("parked-takeover");
+    let src = d.join("src");
+    tree(&src);
+    let peers = d.join("peers");
+    let (a, a_peers) = paired_client(&peers);
+    let (b, b_peers) = second_client(&peers);
+    let srv = CServer::start_data(SECRET, &peers, &d.join("jobs"), 200, 2000, 2000, 1500);
+    let root_s = d.join("dest").to_str().unwrap().to_string();
+    let job = [0x33; 16];
+    {
+        let s = session(&srv.addr(), a.clone(), a_peers.clone()).await;
+        let r = root_s.clone();
+        let (r, _) = send_once(
+            &s,
+            job,
+            walk(&src),
+            &src,
+            |o| o.root = r,
+            Some(8 * MIB as u64),
+        )
+        .await;
+        assert!(matches!(r, Err(SendError::Cancelled)));
+        s.close().await;
+    }
+    let sb = session(&srv.addr(), b.clone(), b_peers.clone()).await;
+    {
+        let mut tries = 0;
+        loop {
+            let r = root_s.clone();
+            let (r, _) = send_once(
+                &sb,
+                job,
+                walk(&src),
+                &src,
+                |o| o.root = r,
+                Some(40 * MIB as u64),
+            )
+            .await;
+            match r {
+                Err(SendError::Cancelled) => break,
+                Err(SendError::Refused { status, .. })
+                    if status == gen::ERR_BUSY && tries < 100 =>
+                {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                other => panic!("the takeover: {:?}", other.map(|r| r.status)),
+            }
+        }
+    }
+    let list = parked(&sb).await;
+    assert_eq!(list.len(), 1, "the new device sees the job it took over");
+    assert_eq!(list[0].job_id, job);
+
+    let sa = session(&srv.addr(), a, a_peers).await;
+    assert!(
+        parked(&sa).await.is_empty(),
+        "the former device no longer sees it"
+    );
+    match ava1::parked::discard(&sa, job).await {
+        Err(ava1::Ava1Error::Refused { code, .. }) => assert_eq!(code, gen::ERR_UNKNOWN_JOB),
+        other => panic!("the former device's discard: {other:?}"),
+    }
+    assert_eq!(parked(&sb).await.len(), 1, "the job is still there");
+}

@@ -712,6 +712,10 @@ ava1_job_t *ava1_recv_open(const ava1_recv_spec_t *s, ava1_job_open_ack_t *ack, 
         ava1_job_put(j);
         return refuse(ack, AVA1_ERR_INTERNAL, msg, cap, "cannot start the job's threads");
     }
+    /* Taken over from another device (#444): the journal names this one from now on, or the former
+     * owner would still see the job in job.parked and could discard this device's progress. */
+    if (j->has_jnl_owner && !owner_is_recovery(s->owner) && memcmp(j->jnl_owner, s->owner, 32) != 0)
+        (void)ava1_apply_compact(j);
     ack->credit = j->credit;
     ack->staged = (uint8_t)j->staged;
     ack->workers = j->want_workers;
@@ -831,6 +835,9 @@ static int remap(ava1_job_t *j, ava1_mstore_t *in, ava1_bits_t *changed) {
                     nlf[i] = j->lf[o - 1];
                     j->lf[o - 1] = NULL;
                     ava1_rset_clear(&nlf[i]->written); /* never synced: not in the map, sent again */
+                    /* The old source's root is not this one's: the commit waits for the new FileRoot,
+                     * else a part file whose every byte was durable would commit against the old root. */
+                    if (j->reverify) nlf[i]->has_root = nlf[i]->root_journaled = 0;
                     snprintf(a, sizeof a, "%s/%u.ob", j->dir, o - 1);
                     snprintf(b, sizeof b, "%s/%u.ob.m", j->dir, i);
                     (void)rename(a, b); /* same directory */
