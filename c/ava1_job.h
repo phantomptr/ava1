@@ -229,6 +229,15 @@ struct ava1_job {
      * from the latest JobOpen (not part of the job's identity, never journaled); a job.copy sets it from
      * its own flags. Totals for the end-of-job line (atomics): files, bytes, microseconds, mismatches. */
     int readback;
+    /* JF_REVERIFY (SPEC.md §11.5): taken from the latest JobOpen like readback. A resume under it keeps a
+     * stored file by path and size whatever its mtime; the finished ones it kept are in `recheck` until
+     * prepare hashes them against the new manifest's roots (only a match stays done). */
+    int reverify;
+    ava1_bits_t recheck;
+    /* The key JnlOpen names as the job's opener (ext `owner`), kept so a compaction writes it again even
+     * for a job recovery reopened under its all-zero key. */
+    int has_jnl_owner;
+    uint8_t jnl_owner[32];
     uint64_t rb_files, rb_bytes, rb_us, rb_mismatches;
     uint64_t rb_read_us, rb_hash_us; /* summed over read-back threads: where the time went */
     uint64_t rb_live_bytes, rb_after_bytes; /* read back while files arrived / after their last byte (rb_us is the latter's wall time) */

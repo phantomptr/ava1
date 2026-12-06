@@ -3,6 +3,24 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## Unreleased
+
+Unfinished uploads (ps5upload issue #1120):
+
+- `job.parked` (method 24) lists the caller's unfinished uploads from the node's job directories:
+  root, flags, files and bytes done of the stored manifest, last write, whether a session runs it,
+  and the manifest's `shape` (paths and sizes only). `job.discard` (method 25) deletes one with the
+  partial files it wrote. Both answer only the device that opened the job (`JnlOpen` ext `owner`,
+  written at the journal's creation and at each compaction; older journals name nobody and are not
+  listed), and run only when a client calls them. A node advertises them with `CAP_JOB_RECOVERY`
+  (16); the C data layer serves them.
+- `JF_REVERIFY` (64), an upload `JobOpen` flag under `POLICY_VERIFY`: a resume keeps a stored
+  file's progress by path and size whatever its mtime, so a job can be taken up from another copy
+  of its source. A finished file counts again only when it hashes to the new root; a part-written
+  one keeps its durable ranges and is checked by its root at the commit (sent again whole on a
+  mismatch). Not part of the job's identity, like `JF_READBACK`.
+- Rust: `ava1::parked::{list, discard, supported}` and `Manifest::shape`.
+
 ## 1.0.14
 
 C library:

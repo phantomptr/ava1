@@ -192,6 +192,9 @@ is derived from them any more.
    Bit 3 is `CAP_READBACK` (8): the node understands the job flag `JF_READBACK` (§11.8, §13.5); only
    a node with the data plane advertises it. A client sets the flag only for a node that advertises
    the bit (a receiver refuses a flag it does not know, §11.8).
+   Bit 4 is `CAP_JOB_RECOVERY` (16): the node serves `job.parked` and `job.discard` (§7.1.2) and
+   understands the job flag `JF_REVERIFY` (§11.5, §11.8); only a node with the data plane advertises
+   it. A client sends those methods and that flag only to a node that advertises the bit.
 3. Client → `Hs3{noise}`: message 3, payload `ClientInfo` (nonce_c (§4.6), name). Both sides
    now key lane 0 (§4.3) and every further frame is sealed. A client that expects
    a particular device (it knows the key it paired with at this address) compares
@@ -342,7 +345,12 @@ delays liveness.
 | 21 | `job.list` | empty | `JobListResult` (§7.1.1) |
 | 22 | `c2c.allow` | `C2cAllow{job_id, key, root}` | `C2cTicket{token}` (§18) |
 | 23 | `c2c.send` | `C2cSend{job_id, host, port, key, token, src, dest, flags}` | `Status`, ext `state` (§18) |
+| 24 | `job.parked` | `JobParkedList{offset, limit}` | `JobParkedResult{jobs, total}` (§7.1.2) |
+| 25 | `job.discard` | `JobRef{job_id}` | empty (§7.1.2) |
 | 4–15, 32–65534 | application methods | defined by the application (§7.3) | §7.3 |
+
+Methods 24 and 25 exist only on a node that advertises `CAP_JOB_RECOVERY` (§5 step 2); another node
+answers them `ERR_UNKNOWN_METHOD`.
 
 `Status.state` is 0 while the job runs, 1 when it finished OK and 2 when it failed (the cause is
 in ext `current`, the `ERR_*` code in ext `code`; a finished `job.run` job's output is in ext `result`). Methods 16–19 are the version 1 data-plane RPCs and exist only on a node that
@@ -389,6 +397,40 @@ is `ERR_PROTOCOL` (`unknown_op`).
 
 An example application's operations are listed in the profile named at the end of §7.3.
 
+7.1.2 `job.parked` and `job.discard` (unfinished uploads). An upload that stopped and whose sender
+lost track of it (its queue entry is gone) is still on the receiver: its job directory (§14.3) holds
+the journal, the manifest and the outboards for 7 days. These two methods let the device that opened
+it find it and take it up again, or delete it. A node reads its job directories only when one of
+them is called: no transfer does any of this work.
+* Ownership. A receiver writes the opener's static key into the job's `JnlOpen` (ext `owner`, §14.1)
+  when it creates the journal and again at every compaction (a job recovery reopened under no key keeps
+  the key its journal named). Both methods answer for an upload whose `JnlOpen.owner` is the caller's
+  key and for nothing else, whatever `CAP_SHARED_JOBS` says: another device is not told the job exists
+  (`ERR_UNKNOWN_JOB`, as for a job nobody has). A journal written before the extension existed names
+  no owner and is never listed.
+* `job.parked{offset, limit}` answers the caller's unfinished uploads, newest first by last write (the
+  later of the job directory's and the journal's mtime), `limit` of them (at most 64; 0 means 64)
+  after skipping `offset`; `total` is how many there are in all, so a client pages until it has
+  `total`. Unfinished means the journal's last record is not a `JnlDone` whose status ends the job for
+  good (OK, `ERR_EXISTS`, `ERR_CROSS_DEVICE`). Each `ParkedJob` carries the job's id, root, flags and
+  staging bits as journaled, the file and byte totals of its stored manifest, what of it is done
+  (finished files, plus the durable ranges of the others, replayed from the journal without changing
+  it: a torn tail is skipped, never truncated), `running` (1 while the job is in the node's table with a
+  session attached), and `shape`: BLAKE3 over, for every entry of the stored manifest in order,
+  `kind (u8) ‖ size (u64le) ‖ u16le(path length) ‖ path`. Mtimes, modes and roots are left out, so the
+  same tree read from another place (another folder, another drive of the same device) has the same
+  shape; a sender compares it with its own manifest's before it takes the job up from there, and
+  refuses when they differ. A job whose manifest the journal was not written for (a crash between the
+  two writes) reads as nothing done, as a resume would take it.
+* `job.discard{job_id}` deletes one of the caller's unfinished uploads: a staged job's `<root>.ava-part`
+  tree (unless another job directory writes into the same one) and its empty `<root>` lock folder, a
+  single-file job's `<root>.ava-part`, a merge job's `<path>.ava-part` part files, then the job
+  directory. A job in the table with a session attached is refused `ERR_BUSY`; a parked one leaves the
+  table first.
+* Taking one up again. The device sends an upload `JobOpen` with the listed `job_id`, root and flags
+  (§11.5). To take it up from another copy of the source, it opens it under `POLICY_VERIFY` with
+  `JF_REVERIFY`, so the receiver keeps only the progress the new source matches (§11.5).
+
 7.2 Error codes. The numbers below are generated from `schema/ava1.toml`, whose constants are the
 normative table; the second column names the constant in the generated code.
 
@@ -415,7 +457,7 @@ normative table; the second column names the constant in the generated code.
 | 19 | `ERR_PAIRING_CODE` | a client-side refusal of the pairing: the node refused the typed code, or could not prove it knows it (§5.5) |
 
 
-7.3 Application methods. Method numbers 1–3 and 16–31 are the protocol's (24–31 are unassigned and
+7.3 Application methods. Method numbers 1–3 and 16–31 are the protocol's (26–31 are unassigned and
 reserved for it). Numbers 4–15 and 32–65534 are the application's. An application defines its
 methods, their numbers and their bodies in its own extension schema: a file in the format of
 `schema/ava1.toml`, generated for each language with `ava1-gen --ext <name>` (`crates/ava1-gen`),
@@ -641,6 +683,14 @@ A directory's mtime is the source's own (0 when unknown) and is ignored by both 
 11.5 A `JobOpen` for a job the receiver already knows is a resume: the receiver matches
 the new manifest against its stored one by path, keeps the progress of entries whose
 size and mtime are unchanged, and restarts the others (never splicing old and new bytes).
+With `JF_REVERIFY` (an upload under `POLICY_VERIFY` only; else `ERR_PROTOCOL`) the mtime is
+not compared: an entry keeps its progress when its kind and size are unchanged. A file that was not
+done keeps its durable ranges, whose bytes the commit then checks against the sender's root (§13.3:
+a mismatch resets the file and asks for it again, so old and new bytes never land spliced). A file
+that was done stays on the drive but counts as done only once the receiver has hashed it to the new
+manifest's `ext root` before it answers the map (staged or not, since the files are the job's own);
+one that does not match is sent again. `JF_REVERIFY` is a request for this attempt, like
+`JF_READBACK`: it is not part of the job's identity and is not journaled.
 `Resume{job_id, manifest_hash}` is the fast path when the sender still holds the same
 manifest: the receiver answers `JobMap`, or `JobMap{status = ERR_UNKNOWN_JOB}` and the
 sender falls back to `JobOpen`. A map larger than one control frame is sent as several
@@ -710,6 +760,7 @@ any other frame) sends `JobCancel{ERR_STALLED}` and fails the job; that also bou
 | `JF_MOVE` | 8 | `job.copy`: delete each source file after its destination is durable (§12.6, §15.5) |
 | `JF_OVERWRITE` | 16 | `job.copy`: replace destination files that already exist; unset, an existing destination root is refused with `ERR_EXISTS`. Not valid on `JobOpen` |
 | `JF_READBACK` | 32 | upload `JobOpen` and `job.copy`: the receiver reads each large file back from its drive before it commits it (§13.5). A request for this attempt, not part of the job: a resume or a re-issued copy may turn it on or off, the receiver compares and journals the other flags only, and the latest `JobOpen` decides. Sent only to a node that advertises `CAP_READBACK` |
+| `JF_REVERIFY` | 64 | upload `JobOpen` under `POLICY_VERIFY`: a resume keeps a stored file's progress by path and size whatever its mtime, and a finished file only when it hashes to the new root (§11.5). A request for this attempt like `JF_READBACK`, not part of the job's identity. Sent only to a node that advertises `CAP_JOB_RECOVERY` |
 
 11.9 Messages. All are data-plane messages (§11.1). "Sender" and "receiver" are the roles of the two
 peers for the job (§11.3), not who opened it.
@@ -929,7 +980,8 @@ generated structs). Replay stops at the first record whose length runs past the 
 that the visitor refuses; the file is truncated there before the next append. Every append is
 followed by `fsync`. When the file passes 1 MiB it is compacted: `journal.tmp` =
 magic + `JnlOpen` + `JnlSnapshot(current state)`, `fsync`, `rename` over `journal` (same
-directory), `fsync` of the directory. The job's manifest is stored once as `<job dir>/manifest`:
+directory), `fsync` of the directory. `JnlOpen` carries the opener's static key in ext `owner` (§7.1.2); a
+reader that does not know the extension skips it (§3). The job's manifest is stored once as `<job dir>/manifest`:
 exactly the content of a `records(ManifestEntry)` field (written as `manifest.tmp` → `fsync` →
 rename).
 

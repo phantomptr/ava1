@@ -44,6 +44,8 @@ pub const CAP_MGMT: u64 = 2;
 pub const CAP_SHARED_JOBS: u64 = 4;
 /// `ServerInfo.caps` bit: the node understands `JF_READBACK` (SPEC.md §13.5).
 pub const CAP_READBACK: u64 = 8;
+/// `ServerInfo.caps` bit: the node lists and discards the caller's unfinished uploads from its job directories (`job.parked`, `job.discard`) and understands `JF_REVERIFY` (SPEC.md §7.1.2, §11.5).
+pub const CAP_JOB_RECOVERY: u64 = 16;
 /// RPC `job.copy`: `JobCopy` request, `Status` reply; a copy or move on the node itself (SPEC.md §7.1, §15.5).
 pub const METHOD_JOB_COPY: u16 = 16;
 /// RPC `job.status`: `JobRef` request, `Status` reply (SPEC.md §7.1).
@@ -56,6 +58,10 @@ pub const METHOD_DISK_CALIBRATE: u16 = 19;
 pub const METHOD_C2C_ALLOW: u16 = 22;
 /// RPC `c2c.send`, on the sending node: `C2cSend` request, `Status` reply; sends to another node directly (SPEC.md §18.2).
 pub const METHOD_C2C_SEND: u16 = 23;
+/// RPC `job.parked`: `JobParkedList` request, `JobParkedResult` reply; the caller's unfinished uploads, read from the node's job directories (SPEC.md §7.1.2).
+pub const METHOD_JOB_PARKED: u16 = 24;
+/// RPC `job.discard`: `JobRef` request, empty reply; deletes one of the caller's unfinished uploads and the partial files it wrote (SPEC.md §7.1.2).
+pub const METHOD_JOB_DISCARD: u16 = 25;
 /// A path that breaks SPEC.md §11.2, a root the node's policy refuses, or a source or staging parent that cannot be used (SPEC.md §7.2).
 pub const ERR_PATH: u16 = 9;
 /// The destination drive is full (SPEC.md §7.2).
@@ -102,6 +108,8 @@ pub const JF_MOVE: u32 = 8;
 pub const JF_OVERWRITE: u32 = 16;
 /// Job flag: the receiver reads each large file back from its drive after the final sync and checks it against the root before it counts it done; a mismatch resends the file. Sent only to a node that advertises `CAP_READBACK`, and not part of a job's identity (SPEC.md §11.8, §13.5).
 pub const JF_READBACK: u32 = 32;
+/// Job flag, upload `JobOpen` under `POLICY_VERIFY` only: a resume keeps a stored file's progress by path and size whatever its mtime, and keeps a finished file only when it hashes to the new manifest's root. Sent only to a node that advertises `CAP_JOB_RECOVERY`, and not part of a job's identity (SPEC.md §11.5, §11.8).
+pub const JF_REVERIFY: u32 = 64;
 /// `ManifestEntry.kind`: a file (SPEC.md §11.3).
 pub const ENTRY_FILE: u8 = 0;
 /// `ManifestEntry.kind`: a directory (SPEC.md §11.3).
@@ -2331,6 +2339,150 @@ impl Message for JobRef {
     }
 }
 
+/// The `job.parked` request: one page of the caller's unfinished uploads, newest first (SPEC.md §7.1.2).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct JobParkedList {
+    /// How many to skip.
+    pub offset: u32,
+    /// At most this many (the node answers at most 64).
+    pub limit: u32,
+}
+
+impl Message for JobParkedList {
+    const NAME: &'static str = "JobParkedList";
+
+    fn encode_into(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        w.u32(self.offset);
+        w.u32(self.limit);
+        w.u16(0);
+        Ok(())
+    }
+
+    fn decode(b: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(b);
+        let mut m = Self::default();
+        m.offset = r.u32()?;
+        m.limit = r.u32()?;
+        let ext_n = r.u16()?;
+        for _ in 0..ext_n {
+            let tag = r.u16()?;
+            let len = r.u32()? as usize;
+            let v = r.take(len)?;
+            let _ = (tag, v);
+        }
+        r.finish()?;
+        Ok(m)
+    }
+}
+
+/// One unfinished upload in a `job.parked` reply, read from its job directory (SPEC.md §7.1.2).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParkedJob {
+    /// The job.
+    pub job_id: [u8; 16],
+    /// The job's `JF_*` flags as journaled (its identity: a resume passes them again).
+    pub flags: u32,
+    /// `JnlOpen.staged`: bit 0, the tree is written under `<root>.ava-part`.
+    pub staged: u8,
+    /// 1 while the job is in the node's job table with a session attached.
+    pub running: u8,
+    /// Files finished.
+    pub files_done: u32,
+    /// Files in the stored manifest.
+    pub files_total: u32,
+    /// Bytes durable: finished files plus durable ranges of the others.
+    pub bytes_done: u64,
+    /// Bytes in the stored manifest.
+    pub bytes_total: u64,
+    /// The job's last write (journal or directory mtime), Unix seconds.
+    pub mtime: u64,
+    /// The stored manifest's hash with every entry's mtime and extensions left out: a sender compares it with its own source's before it resumes the job from there.
+    pub shape: [u8; 32],
+    /// The destination root.
+    pub root: String,
+}
+
+impl Message for ParkedJob {
+    const NAME: &'static str = "ParkedJob";
+
+    fn encode_into(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        w.fixed(&self.job_id);
+        w.u32(self.flags);
+        w.u8(self.staged);
+        w.u8(self.running);
+        w.u32(self.files_done);
+        w.u32(self.files_total);
+        w.u64(self.bytes_done);
+        w.u64(self.bytes_total);
+        w.u64(self.mtime);
+        w.fixed(&self.shape);
+        w.str(&self.root)?;
+        w.u16(0);
+        Ok(())
+    }
+
+    fn decode(b: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(b);
+        let mut m = Self::default();
+        m.job_id = r.fixed::<16>()?;
+        m.flags = r.u32()?;
+        m.staged = r.u8()?;
+        m.running = r.u8()?;
+        m.files_done = r.u32()?;
+        m.files_total = r.u32()?;
+        m.bytes_done = r.u64()?;
+        m.bytes_total = r.u64()?;
+        m.mtime = r.u64()?;
+        m.shape = r.fixed::<32>()?;
+        m.root = r.str()?;
+        let ext_n = r.u16()?;
+        for _ in 0..ext_n {
+            let tag = r.u16()?;
+            let len = r.u32()? as usize;
+            let v = r.take(len)?;
+            let _ = (tag, v);
+        }
+        r.finish()?;
+        Ok(m)
+    }
+}
+
+/// The `job.parked` reply (SPEC.md §7.1.2).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct JobParkedResult {
+    /// This page, newest first.
+    pub jobs: Vec<ParkedJob>,
+    /// How many the caller has in all.
+    pub total: u32,
+}
+
+impl Message for JobParkedResult {
+    const NAME: &'static str = "JobParkedResult";
+
+    fn encode_into(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        w.records(&self.jobs)?;
+        w.u32(self.total);
+        w.u16(0);
+        Ok(())
+    }
+
+    fn decode(b: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(b);
+        let mut m = Self::default();
+        m.jobs = r.records::<ParkedJob>()?;
+        m.total = r.u32()?;
+        let ext_n = r.u16()?;
+        for _ in 0..ext_n {
+            let tag = r.u16()?;
+            let len = r.u32()? as usize;
+            let v = r.take(len)?;
+            let _ = (tag, v);
+        }
+        r.finish()?;
+        Ok(m)
+    }
+}
+
 /// The `disk.calibrate` request (SPEC.md §16.10).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DiskCalibrate {
@@ -2767,6 +2919,8 @@ pub struct JnlOpen {
     pub staged: u8,
     /// The destination root.
     pub root: String,
+    /// The static key of the peer that opened the job, so `job.parked` lists it to that peer alone (SPEC.md §7.1.2, §14.1); absent in journals written before it existed.
+    pub owner: Option<[u8; 32]>,
 }
 
 impl Message for JnlOpen {
@@ -2779,7 +2933,10 @@ impl Message for JnlOpen {
         w.u32(self.flags);
         w.u8(self.staged);
         w.str(&self.root)?;
-        w.u16(0);
+        let mut ext_n: u16 = 0;
+        if self.owner.is_some() { ext_n += 1; }
+        w.u16(ext_n);
+        if let Some(v) = &self.owner { w.ext(1, |w| { w.fixed(v); Ok(()) })?; }
         Ok(())
     }
 
@@ -2797,7 +2954,15 @@ impl Message for JnlOpen {
             let tag = r.u16()?;
             let len = r.u32()? as usize;
             let v = r.take(len)?;
-            let _ = (tag, v);
+            match tag {
+                1 => {
+                    if m.owner.is_some() { return Err(DecodeError::DupExt(1)); }
+                    let mut vr = Reader::new(v);
+                    m.owner = Some(vr.fixed::<32>()?);
+                    vr.finish()?;
+                }
+                _ => {}
+            }
         }
         r.finish()?;
         Ok(m)
@@ -3085,7 +3250,7 @@ impl Message for JnlDone {
 }
 
 /// Every message and struct, by name (conformance tests).
-pub const ALL: &[&str] = &["Hs1", "Hs2", "Hs3", "Welcome", "PairPakeClient", "PairPakeServer", "PairConfirm", "PairResult", "Join", "JoinAck", "Ping", "Pong", "Error", "Bye", "RpcRequest", "RpcResponse", "JobOpen", "JobOpenAck", "ManifestPage", "ManifestEnd", "JobMap", "Resume", "Chunk", "Bundle", "Received", "Credit", "Durable", "FileRoot", "FileRetry", "Status", "JobDone", "JobCancel", "SkipProgress", "NodeInfo", "HelloInfo", "ServerInfo", "ClientInfo", "PairingOpen", "CryptoBench", "CryptoBenchResult", "ManifestEntry", "FileRun", "FileRange", "BundleRecord", "RootItem", "JobCopy", "JobRef", "DiskCalibrate", "CalPoint", "DiskCalibrateResult", "C2cAllow", "C2cTicket", "C2cSend", "MgmtText", "JobRun", "JobEntry", "JobListResult", "JnlOpen", "JnlBatch", "PackRef", "JnlSweep", "JnlReset", "JnlSnapshot", "JnlDone", ];
+pub const ALL: &[&str] = &["Hs1", "Hs2", "Hs3", "Welcome", "PairPakeClient", "PairPakeServer", "PairConfirm", "PairResult", "Join", "JoinAck", "Ping", "Pong", "Error", "Bye", "RpcRequest", "RpcResponse", "JobOpen", "JobOpenAck", "ManifestPage", "ManifestEnd", "JobMap", "Resume", "Chunk", "Bundle", "Received", "Credit", "Durable", "FileRoot", "FileRetry", "Status", "JobDone", "JobCancel", "SkipProgress", "NodeInfo", "HelloInfo", "ServerInfo", "ClientInfo", "PairingOpen", "CryptoBench", "CryptoBenchResult", "ManifestEntry", "FileRun", "FileRange", "BundleRecord", "RootItem", "JobCopy", "JobRef", "JobParkedList", "ParkedJob", "JobParkedResult", "DiskCalibrate", "CalPoint", "DiskCalibrateResult", "C2cAllow", "C2cTicket", "C2cSend", "MgmtText", "JobRun", "JobEntry", "JobListResult", "JnlOpen", "JnlBatch", "PackRef", "JnlSweep", "JnlReset", "JnlSnapshot", "JnlDone", ];
 
 #[doc(hidden)]
 pub fn sample(name: &str, rng: &mut SplitMix) -> Option<Vec<u8>> {
@@ -3137,6 +3302,9 @@ pub fn sample(name: &str, rng: &mut SplitMix) -> Option<Vec<u8>> {
         "RootItem" => RootItem { file_id: rng.next_u64() as u32, root: { let mut a = [0u8; 32]; rng.fill(&mut a); a }, }.to_bytes().ok(),
         "JobCopy" => JobCopy { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, src: rng.ascii(20), dest: rng.ascii(20), flags: rng.next_u64() as u32, }.to_bytes().ok(),
         "JobRef" => JobRef { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, }.to_bytes().ok(),
+        "JobParkedList" => JobParkedList { offset: rng.next_u64() as u32, limit: rng.next_u64() as u32, }.to_bytes().ok(),
+        "ParkedJob" => ParkedJob { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, flags: rng.next_u64() as u32, staged: rng.next_u64() as u8, running: rng.next_u64() as u8, files_done: rng.next_u64() as u32, files_total: rng.next_u64() as u32, bytes_done: rng.next_u64(), bytes_total: rng.next_u64(), mtime: rng.next_u64(), shape: { let mut a = [0u8; 32]; rng.fill(&mut a); a }, root: rng.ascii(20), }.to_bytes().ok(),
+        "JobParkedResult" => JobParkedResult { jobs: vec![ParkedJob::default(); rng.below(3) as usize], total: rng.next_u64() as u32, }.to_bytes().ok(),
         "DiskCalibrate" => DiskCalibrate { dir: rng.ascii(20), files: rng.next_u64() as u32, size: rng.next_u64() as u32, }.to_bytes().ok(),
         "CalPoint" => CalPoint { workers: rng.next_u64() as u8, files_per_s: rng.next_u64() as u32, create_us: rng.next_u64() as u32, fsync_us: rng.next_u64() as u32, }.to_bytes().ok(),
         "DiskCalibrateResult" => DiskCalibrateResult { points: vec![CalPoint::default(); rng.below(3) as usize], }.to_bytes().ok(),
@@ -3147,7 +3315,7 @@ pub fn sample(name: &str, rng: &mut SplitMix) -> Option<Vec<u8>> {
         "JobRun" => JobRun { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, op: rng.next_u64() as u8, args: { let n = rng.below(41) as usize; let mut v = vec![0u8; n]; rng.fill(&mut v); v }, }.to_bytes().ok(),
         "JobEntry" => JobEntry { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, kind: rng.next_u64() as u8, state: rng.next_u64() as u8, files_done: rng.next_u64() as u32, files_total: rng.next_u64() as u32, bytes_done: rng.next_u64(), bytes_total: rng.next_u64(), }.to_bytes().ok(),
         "JobListResult" => JobListResult { jobs: vec![JobEntry::default(); rng.below(3) as usize], }.to_bytes().ok(),
-        "JnlOpen" => JnlOpen { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, manifest_hash: { let mut a = [0u8; 32]; rng.fill(&mut a); a }, kind: rng.next_u64() as u8, flags: rng.next_u64() as u32, staged: rng.next_u64() as u8, root: rng.ascii(20), }.to_bytes().ok(),
+        "JnlOpen" => JnlOpen { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, manifest_hash: { let mut a = [0u8; 32]; rng.fill(&mut a); a }, kind: rng.next_u64() as u8, flags: rng.next_u64() as u32, staged: rng.next_u64() as u8, root: rng.ascii(20), owner: if rng.below(2) == 1 { Some({ let mut a = [0u8; 32]; rng.fill(&mut a); a }) } else { None }, }.to_bytes().ok(),
         "JnlBatch" => JnlBatch { files: vec![FileRun::default(); rng.below(3) as usize], ranges: vec![FileRange::default(); rng.below(3) as usize], roots: vec![RootItem::default(); rng.below(3) as usize], pack_segment: if rng.below(2) == 1 { Some(rng.next_u64() as u32) } else { None }, pack_offset: if rng.below(2) == 1 { Some(rng.next_u64()) } else { None }, pack_len: if rng.below(2) == 1 { Some(rng.next_u64()) } else { None }, }.to_bytes().ok(),
         "PackRef" => PackRef { segment: rng.next_u64() as u32, offset: rng.next_u64(), len: rng.next_u64(), first_file: rng.next_u64() as u32, count: rng.next_u64() as u32, }.to_bytes().ok(),
         "JnlSweep" => JnlSweep { files: vec![FileRun::default(); rng.below(3) as usize], }.to_bytes().ok(),
@@ -3211,6 +3379,9 @@ pub fn roundtrip(name: &str, bytes: &[u8]) -> Option<Result<Vec<u8>, String>> {
         "RootItem" => rt::<RootItem>(bytes),
         "JobCopy" => rt::<JobCopy>(bytes),
         "JobRef" => rt::<JobRef>(bytes),
+        "JobParkedList" => rt::<JobParkedList>(bytes),
+        "ParkedJob" => rt::<ParkedJob>(bytes),
+        "JobParkedResult" => rt::<JobParkedResult>(bytes),
         "DiskCalibrate" => rt::<DiskCalibrate>(bytes),
         "CalPoint" => rt::<CalPoint>(bytes),
         "DiskCalibrateResult" => rt::<DiskCalibrateResult>(bytes),

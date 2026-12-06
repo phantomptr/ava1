@@ -14,6 +14,7 @@
 #include "ava1_apply.h"
 #include "ava1_copy.h"
 #include "ava1_op.h"
+#include "ava1_parked.h"
 #include "ava1_events.h"
 #include "ava1_frame.h"
 #include "ava1_job.h"
@@ -1541,6 +1542,10 @@ int ava1_data_rpc(uint16_t method, const uint8_t *body, uint32_t len, uint8_t *o
     }
     case AVA1_METHOD_C2C_SEND:
         return c2c_send(body, len, peer, out, cap, out_len);
+    case AVA1_METHOD_JOB_PARKED:
+        return ava1_parked_list(peer, body, len, out, cap, out_len);
+    case AVA1_METHOD_JOB_DISCARD:
+        return ava1_parked_discard(peer, body, len, out, cap, out_len);
     default:
         return -1; /* not ours: the embedder's handler runs (ava1_glue.c) */
     }

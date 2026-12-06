@@ -46,6 +46,8 @@
 #define AVA1_CAP_SHARED_JOBS 4ULL
 /* `ServerInfo.caps` bit: the node understands `JF_READBACK` (SPEC.md §13.5). */
 #define AVA1_CAP_READBACK 8ULL
+/* `ServerInfo.caps` bit: the node lists and discards the caller's unfinished uploads from its job directories (`job.parked`, `job.discard`) and understands `JF_REVERIFY` (SPEC.md §7.1.2, §11.5). */
+#define AVA1_CAP_JOB_RECOVERY 16ULL
 /* RPC `job.copy`: `JobCopy` request, `Status` reply; a copy or move on the node itself (SPEC.md §7.1, §15.5). */
 #define AVA1_METHOD_JOB_COPY 16ULL
 /* RPC `job.status`: `JobRef` request, `Status` reply (SPEC.md §7.1). */
@@ -58,6 +60,10 @@
 #define AVA1_METHOD_C2C_ALLOW 22ULL
 /* RPC `c2c.send`, on the sending node: `C2cSend` request, `Status` reply; sends to another node directly (SPEC.md §18.2). */
 #define AVA1_METHOD_C2C_SEND 23ULL
+/* RPC `job.parked`: `JobParkedList` request, `JobParkedResult` reply; the caller's unfinished uploads, read from the node's job directories (SPEC.md §7.1.2). */
+#define AVA1_METHOD_JOB_PARKED 24ULL
+/* RPC `job.discard`: `JobRef` request, empty reply; deletes one of the caller's unfinished uploads and the partial files it wrote (SPEC.md §7.1.2). */
+#define AVA1_METHOD_JOB_DISCARD 25ULL
 /* A path that breaks SPEC.md §11.2, a root the node's policy refuses, or a source or staging parent that cannot be used (SPEC.md §7.2). */
 #define AVA1_ERR_PATH 9ULL
 /* The destination drive is full (SPEC.md §7.2). */
@@ -104,6 +110,8 @@
 #define AVA1_JF_OVERWRITE 16ULL
 /* Job flag: the receiver reads each large file back from its drive after the final sync and checks it against the root before it counts it done; a mismatch resends the file. Sent only to a node that advertises `CAP_READBACK`, and not part of a job's identity (SPEC.md §11.8, §13.5). */
 #define AVA1_JF_READBACK 32ULL
+/* Job flag, upload `JobOpen` under `POLICY_VERIFY` only: a resume keeps a stored file's progress by path and size whatever its mtime, and keeps a finished file only when it hashes to the new manifest's root. Sent only to a node that advertises `CAP_JOB_RECOVERY`, and not part of a job's identity (SPEC.md §11.5, §11.8). */
+#define AVA1_JF_REVERIFY 64ULL
 /* `ManifestEntry.kind`: a file (SPEC.md §11.3). */
 #define AVA1_ENTRY_FILE 0ULL
 /* `ManifestEntry.kind`: a directory (SPEC.md §11.3). */
@@ -430,6 +438,72 @@ int ava1_job_ref_append(ava1_w_t *blob, const ava1_job_ref_t *m);
 int ava1_job_ref_next(ava1_r_t *it, ava1_job_ref_t *out);
 int ava1_job_ref_count(const uint8_t *p, uint32_t len, uint32_t *count);
 
+/* The `job.parked` request: one page of the caller's unfinished uploads, newest first (SPEC.md §7.1.2). */
+typedef struct {
+    /* How many to skip. */
+    uint32_t offset;
+    /* At most this many (the node answers at most 64). */
+    uint32_t limit;
+} ava1_job_parked_list_t;
+
+int ava1_job_parked_list_encode(const ava1_job_parked_list_t *m, ava1_w_t *w);
+int ava1_job_parked_list_decode(const uint8_t *buf, size_t len, ava1_job_parked_list_t *m);
+
+int ava1_job_parked_list_append(ava1_w_t *blob, const ava1_job_parked_list_t *m);
+int ava1_job_parked_list_next(ava1_r_t *it, ava1_job_parked_list_t *out);
+int ava1_job_parked_list_count(const uint8_t *p, uint32_t len, uint32_t *count);
+
+/* One unfinished upload in a `job.parked` reply, read from its job directory (SPEC.md §7.1.2). */
+typedef struct {
+    /* The job. */
+    uint8_t job_id[16];
+    /* The job's `JF_*` flags as journaled (its identity: a resume passes them again). */
+    uint32_t flags;
+    /* `JnlOpen.staged`: bit 0, the tree is written under `<root>.ava-part`. */
+    uint8_t staged;
+    /* 1 while the job is in the node's job table with a session attached. */
+    uint8_t running;
+    /* Files finished. */
+    uint32_t files_done;
+    /* Files in the stored manifest. */
+    uint32_t files_total;
+    /* Bytes durable: finished files plus durable ranges of the others. */
+    uint64_t bytes_done;
+    /* Bytes in the stored manifest. */
+    uint64_t bytes_total;
+    /* The job's last write (journal or directory mtime), Unix seconds. */
+    uint64_t mtime;
+    /* The stored manifest's hash with every entry's mtime and extensions left out: a sender compares it with its own source's before it resumes the job from there. */
+    uint8_t shape[32];
+    /* The destination root. */
+    const uint8_t *root;
+    uint16_t root_len;
+} ava1_parked_job_t;
+
+int ava1_parked_job_encode(const ava1_parked_job_t *m, ava1_w_t *w);
+int ava1_parked_job_decode(const uint8_t *buf, size_t len, ava1_parked_job_t *m);
+
+int ava1_parked_job_append(ava1_w_t *blob, const ava1_parked_job_t *m);
+int ava1_parked_job_next(ava1_r_t *it, ava1_parked_job_t *out);
+int ava1_parked_job_count(const uint8_t *p, uint32_t len, uint32_t *count);
+
+/* The `job.parked` reply (SPEC.md §7.1.2). */
+typedef struct {
+    /* This page, newest first. */
+    const uint8_t *jobs;
+    uint32_t jobs_len;
+    uint32_t jobs_count;
+    /* How many the caller has in all. */
+    uint32_t total;
+} ava1_job_parked_result_t;
+
+int ava1_job_parked_result_encode(const ava1_job_parked_result_t *m, ava1_w_t *w);
+int ava1_job_parked_result_decode(const uint8_t *buf, size_t len, ava1_job_parked_result_t *m);
+
+int ava1_job_parked_result_append(ava1_w_t *blob, const ava1_job_parked_result_t *m);
+int ava1_job_parked_result_next(ava1_r_t *it, ava1_job_parked_result_t *out);
+int ava1_job_parked_result_count(const uint8_t *p, uint32_t len, uint32_t *count);
+
 /* The `disk.calibrate` request (SPEC.md §16.10). */
 typedef struct {
     /* Where to write the test files; must pass the node's write policy. */
@@ -633,6 +707,9 @@ typedef struct {
     /* The destination root. */
     const uint8_t *root;
     uint16_t root_len;
+    /* The static key of the peer that opened the job, so `job.parked` lists it to that peer alone (SPEC.md §7.1.2, §14.1); absent in journals written before it existed. */
+    int has_owner;
+    uint8_t owner[32];
 } ava1_jnl_open_t;
 
 int ava1_jnl_open_encode(const ava1_jnl_open_t *m, ava1_w_t *w);

@@ -377,7 +377,7 @@ void ava1_job_dir(const char *jobs_dir, const uint8_t job_id[16], char *out, siz
 /* = AVA1_PATH_CAP (ava1_internal.h) plus a name */
 #define RM_PATH_CAP (2 * AVA1_MAX_PATH + 64 + 256)
 
-static int rm_tree(const char *p) {
+int ava1_rm_tree(const char *p) {
     DIR *d;
     struct dirent *e;
     struct stat st;
@@ -401,7 +401,7 @@ static int rm_tree(const char *p) {
         if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
         w = snprintf(q, RM_PATH_CAP, "%s/%s", p, e->d_name);
         if (w < 0 || w >= RM_PATH_CAP) continue; /* a cut path names something else (or p itself) */
-        (void)rm_tree(q);
+        (void)ava1_rm_tree(q);
     }
     closedir(d);
     free(q);
@@ -497,7 +497,7 @@ static int gc_strike(const char *dir, const struct stat *st, int64_t now_unix) {
 
 /* The staged destination an upload job writes into (`<root>.ava-part`), or 0 when the job is not a
  * staged upload or its journal cannot be read. */
-static int staged_part_of(const char *job_dir, char *out, size_t cap) {
+int ava1_staged_part_of(const char *job_dir, char *out, size_t cap) {
     uint8_t buf[AVA1_MAX_PATH + 256];
     ava1_jnl_open_t o;
     if (ava1_jnl_peek_open(job_dir, buf, sizeof buf, &o) != 0) return 0;
@@ -510,7 +510,7 @@ static int staged_part_of(const char *job_dir, char *out, size_t cap) {
 
 /* True when a job directory other than `self` in jobs_dir writes into the same staged `part`: that
  * job may still resume into it, so it is not this job's to delete. */
-static int part_shared(const char *jobs_dir, const char *self, const char *part) {
+int ava1_part_shared(const char *jobs_dir, const char *self, const char *part) {
     DIR *d = opendir(jobs_dir);
     struct dirent *e;
     char p[700], other[AVA1_MAX_PATH + 16];
@@ -518,7 +518,7 @@ static int part_shared(const char *jobs_dir, const char *self, const char *part)
     while (d && !shared && (e = readdir(d)) != NULL) {
         if (e->d_name[0] == '.' || strcmp(e->d_name, self) == 0) continue;
         snprintf(p, sizeof p, "%s/%s", jobs_dir, e->d_name);
-        shared = staged_part_of(p, other, sizeof other) && strcmp(other, part) == 0;
+        shared = ava1_staged_part_of(p, other, sizeof other) && strcmp(other, part) == 0;
     }
     if (d) closedir(d);
     return shared;
@@ -570,11 +570,11 @@ int ava1_jobs_gc(const char *jobs_dir, int64_t now_unix, int64_t max_age_s) {
                  * holds storage for good (the PS5 counts it as "Other"). A finished job renamed it away,
                  * so this only finds leftovers. */
                 char part[AVA1_MAX_PATH + 16];
-                if (staged_part_of(p, part, sizeof part) && !part_shared(jobs_dir, e->d_name, part) &&
-                    rm_tree(part) == 0)
+                if (ava1_staged_part_of(p, part, sizeof part) && !ava1_part_shared(jobs_dir, e->d_name, part) &&
+                    ava1_rm_tree(part) == 0)
                     fprintf(stderr, "[ava1] gc: removed the abandoned upload copy %s\n", part);
             }
-            if (rm_tree(p) == 0) n++;
+            if (ava1_rm_tree(p) == 0) n++;
         }
     }
     closedir(d);

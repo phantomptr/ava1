@@ -1750,6 +1750,7 @@ async fn run_loop(
         flags: o.flags,
         staged: u8::from(staged),
         root: dest_root.clone(),
+        owner: None,
     };
     // What the sink refuses of the manifest is refused before its journal and its stored copy
     // are written: a refused job leaves nothing on disk.
@@ -3762,6 +3763,7 @@ mod tests {
             flags: 0,
             staged: 1,
             root: "x".into(),
+            owner: None,
         };
         let mut jnl = Journal::create(&jd, &open).unwrap();
         let mut st = State::default();
@@ -3936,6 +3938,7 @@ mod tests {
             flags: 0,
             staged: 0,
             root: "/dest".into(),
+            owner: None,
         };
         let mut jnl = Journal::create(&dir, &open).unwrap();
         let mut st = State::default();
@@ -4301,6 +4304,7 @@ mod tests {
             flags: 0,
             staged: 0,
             root: format!("/{tag}"),
+            owner: None,
         };
         let jnl = Journal::create(dir, &open).unwrap();
         let mut st = State::default();
@@ -5136,6 +5140,7 @@ mod tests {
             flags: 0,
             staged: 0,
             root: root.to_string_lossy().into_owned(),
+            owner: None,
         };
         journal::write_manifest(&dir, &m).unwrap();
         let mut j = Journal::create(&dir, &open).unwrap();

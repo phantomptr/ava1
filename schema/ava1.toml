@@ -303,6 +303,11 @@ ty = "u64"
 value = 8
 doc = "`ServerInfo.caps` bit: the node understands `JF_READBACK` (SPEC.md §13.5)."
 [[const]]
+name = "CAP_JOB_RECOVERY"
+ty = "u64"
+value = 16
+doc = "`ServerInfo.caps` bit: the node lists and discards the caller's unfinished uploads from its job directories (`job.parked`, `job.discard`) and understands `JF_REVERIFY` (SPEC.md §7.1.2, §11.5)."
+[[const]]
 name = "METHOD_JOB_COPY"
 ty = "u16"
 value = 16
@@ -332,6 +337,16 @@ name = "METHOD_C2C_SEND"
 ty = "u16"
 value = 23
 doc = "RPC `c2c.send`, on the sending node: `C2cSend` request, `Status` reply; sends to another node directly (SPEC.md §18.2)."
+[[const]]
+name = "METHOD_JOB_PARKED"
+ty = "u16"
+value = 24
+doc = "RPC `job.parked`: `JobParkedList` request, `JobParkedResult` reply; the caller's unfinished uploads, read from the node's job directories (SPEC.md §7.1.2)."
+[[const]]
+name = "METHOD_JOB_DISCARD"
+ty = "u16"
+value = 25
+doc = "RPC `job.discard`: `JobRef` request, empty reply; deletes one of the caller's unfinished uploads and the partial files it wrote (SPEC.md §7.1.2)."
 [[const]]
 name = "ERR_PATH"
 ty = "u16"
@@ -448,6 +463,11 @@ name = "JF_READBACK"
 ty = "u32"
 value = 32
 doc = "Job flag: the receiver reads each large file back from its drive after the final sync and checks it against the root before it counts it done; a mismatch resends the file. Sent only to a node that advertises `CAP_READBACK`, and not part of a job's identity (SPEC.md §11.8, §13.5)."
+[[const]]
+name = "JF_REVERIFY"
+ty = "u32"
+value = 64
+doc = "Job flag, upload `JobOpen` under `POLICY_VERIFY` only: a resume keeps a stored file's progress by path and size whatever its mtime, and keeps a finished file only when it hashes to the new manifest's root. Sent only to a node that advertises `CAP_JOB_RECOVERY`, and not part of a job's identity (SPEC.md §11.5, §11.8)."
 [[const]]
 name = "ENTRY_FILE"
 ty = "u8"
@@ -788,6 +808,39 @@ doc = "The `job.status` and `job.cancel` request (SPEC.md §7.1)."
 fields = [{ name = "job_id", ty = "b16", doc = "The job." }]
 
 [[struct]]
+name = "JobParkedList"
+doc = "The `job.parked` request: one page of the caller's unfinished uploads, newest first (SPEC.md §7.1.2)."
+fields = [
+  { name = "offset", ty = "u32", doc = "How many to skip." },
+  { name = "limit", ty = "u32", doc = "At most this many (the node answers at most 64)." },
+]
+
+[[struct]]
+name = "ParkedJob"
+doc = "One unfinished upload in a `job.parked` reply, read from its job directory (SPEC.md §7.1.2)."
+fields = [
+  { name = "job_id", ty = "b16", doc = "The job." },
+  { name = "flags", ty = "u32", doc = "The job's `JF_*` flags as journaled (its identity: a resume passes them again)." },
+  { name = "staged", ty = "u8", doc = "`JnlOpen.staged`: bit 0, the tree is written under `<root>.ava-part`." },
+  { name = "running", ty = "u8", doc = "1 while the job is in the node's job table with a session attached." },
+  { name = "files_done", ty = "u32", doc = "Files finished." },
+  { name = "files_total", ty = "u32", doc = "Files in the stored manifest." },
+  { name = "bytes_done", ty = "u64", doc = "Bytes durable: finished files plus durable ranges of the others." },
+  { name = "bytes_total", ty = "u64", doc = "Bytes in the stored manifest." },
+  { name = "mtime", ty = "u64", doc = "The job's last write (journal or directory mtime), Unix seconds." },
+  { name = "shape", ty = "b32", doc = "The stored manifest's hash with every entry's mtime and extensions left out: a sender compares it with its own source's before it resumes the job from there." },
+  { name = "root", ty = "str", doc = "The destination root." },
+]
+
+[[struct]]
+name = "JobParkedResult"
+doc = "The `job.parked` reply (SPEC.md §7.1.2)."
+fields = [
+  { name = "jobs", ty = "records", of = "ParkedJob", doc = "This page, newest first." },
+  { name = "total", ty = "u32", doc = "How many the caller has in all." },
+]
+
+[[struct]]
 name = "DiskCalibrate"
 doc = "The `disk.calibrate` request (SPEC.md §16.10)."
 fields = [
@@ -902,6 +955,7 @@ fields = [
   { name = "staged", ty = "u8", doc = "Bit 0: the tree is written under `<root>.ava-part`; bit 1: the receiver took `<root>` with `mkdir` (SPEC.md §11.6)." },
   { name = "root", ty = "str", doc = "The destination root." },
 ]
+ext = [{ tag = 1, name = "owner", ty = "b32", doc = "The static key of the peer that opened the job, so `job.parked` lists it to that peer alone (SPEC.md §7.1.2, §14.1); absent in journals written before it existed." }]
 
 [[struct]]
 name = "JnlBatch"

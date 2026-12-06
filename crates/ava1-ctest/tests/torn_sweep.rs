@@ -59,6 +59,7 @@ fn journal_fixture(tag: &str) -> (Vec<u8>, Vec<Record>) {
         flags: 0,
         staged: 0,
         root: "/data/t".into(),
+        owner: None,
     };
     let mut j = Journal::create(&d, &o).unwrap();
     let mut recs = vec![Record::Open(o)];

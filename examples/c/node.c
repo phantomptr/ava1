@@ -113,7 +113,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     cfg.data = ava1_data_hooks();
-    cfg.caps = AVA1_CAP_DATA_PLANE;
+    cfg.caps = AVA1_CAP_DATA_PLANE | AVA1_CAP_JOB_RECOVERY;
 
     if ((rc = ava1_server_start(&cfg)) != 0) {
         fprintf(stderr, "server: %s\n", strerror(-rc));

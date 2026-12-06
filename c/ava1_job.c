@@ -310,6 +310,7 @@ static void job_destroy(ava1_job_t *j) {
     free(j->lfo);
     ava1_jnl_close(&j->jnl);
     ava1_bits_free(&j->done);
+    ava1_bits_free(&j->recheck);
     ava1_mstore_free(&j->m);
     if (j->credit) ava1_budget_give(j->credit);
     free_frames(j->held_head);

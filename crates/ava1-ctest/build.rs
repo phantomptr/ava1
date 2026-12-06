@@ -83,6 +83,7 @@ fn main() {
             c.join("ava1_copy.c"),
             c.join("ava1_calibrate.c"),
             c.join("ava1_op.c"),
+            c.join("ava1_parked.c"),
             c.join("ava1_events.c"),
             c.join("ava1_b3.c"),
             c.join("platform_posix.c"),

@@ -2220,7 +2220,7 @@ int ava1_test_server_start_data(const uint8_t secret[32], const char *peers_path
     cfg.rpc = data_rpc; /* the data plane's methods, then node.info */
     cfg.data = ava1_data_hooks();
     cfg.on_end = on_end;
-    cfg.caps = AVA1_CAP_DATA_PLANE | AVA1_CAP_SHARED_JOBS; /* what an application embedding the node does */
+    cfg.caps = AVA1_CAP_DATA_PLANE | AVA1_CAP_SHARED_JOBS | AVA1_CAP_JOB_RECOVERY; /* what an application embedding the node does */
     rc = ava1_server_start(&cfg);
     if (rc != 0) {
         ava1_data_stop();
