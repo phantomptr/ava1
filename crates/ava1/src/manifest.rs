@@ -182,6 +182,20 @@ impl Manifest {
         *h.finalize().as_bytes()
     }
 
+    /// The manifest's shape (SPEC.md §7.1.2, `ParkedJob.shape`): BLAKE3 over, for every entry in
+    /// order, `kind (u8) ‖ size (u64le) ‖ path length (u16le) ‖ path`. Mtimes, modes and roots are
+    /// left out, so the same tree read from another place has the same shape.
+    pub fn shape(&self) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        for e in &self.entries {
+            h.update(&[e.kind]);
+            h.update(&e.size.to_le_bytes());
+            h.update(&(e.path.len() as u16).to_le_bytes());
+            h.update(e.path.as_bytes());
+        }
+        *h.finalize().as_bytes()
+    }
+
     /// Splits the manifest into `ManifestPage`s for `job_id`, each at most [`PAGE_BYTES`]
     /// encoded, carrying each entry's `root` when set. An empty manifest gives one empty
     /// page.

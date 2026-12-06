@@ -673,6 +673,7 @@ mod tests {
             flags: 0,
             staged: 1,
             root: "/data/x".into(),
+            owner: None,
         }
     }
 

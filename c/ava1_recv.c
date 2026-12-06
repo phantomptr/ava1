@@ -163,6 +163,10 @@ static int replay(void *ctx, uint8_t kind, const uint8_t *body, size_t len) {
             memcmp(o.root, j->root, o.root_len) != 0)
             return 1;
         memcpy(j->manifest_hash, o.manifest_hash, 32);
+        if (o.has_owner) {
+            memcpy(j->jnl_owner, o.owner, 32);
+            j->has_jnl_owner = 1;
+        }
         j->staged = o.staged & 1;
         j->dest_held = (o.staged & AVA1_STAGED_HELD) != 0;
         r->opened = 1;
@@ -556,14 +560,17 @@ static ava1_job_t *refuse(ava1_job_open_ack_t *ack, uint16_t status, char *msg, 
 
 /* What this receiver understands: anything else in a JobOpen is a protocol error. */
 static int known_open(const ava1_recv_spec_t *s) {
-    const uint32_t flags = AVA1_JF_SINGLE_FILE | AVA1_JF_ORDERED | AVA1_JF_UNSAFE_READ | AVA1_JF_MOVE | AVA1_JF_READBACK;
+    const uint32_t flags =
+        AVA1_JF_SINGLE_FILE | AVA1_JF_ORDERED | AVA1_JF_UNSAFE_READ | AVA1_JF_MOVE | AVA1_JF_READBACK | AVA1_JF_REVERIFY;
+    /* JF_REVERIFY only means something to an upload whose manifest carries roots (SPEC.md §11.5). */
+    if ((s->flags & AVA1_JF_REVERIFY) && (s->kind != AVA1_JOB_UPLOAD || s->policy != AVA1_POLICY_VERIFY)) return 0;
     return s->kind >= AVA1_JOB_UPLOAD && s->kind <= AVA1_JOB_COPY && s->policy <= AVA1_POLICY_VERIFY &&
            !(s->flags & ~flags);
 }
 
-/* The flags that make a job what it is: JF_READBACK is a request for this attempt only, so a resume
- * that turned it on or off is the same job (SPEC.md §11.8). */
-static uint32_t ident_flags(uint32_t f) { return f & ~(uint32_t)AVA1_JF_READBACK; }
+/* The flags that make a job what it is: JF_READBACK and JF_REVERIFY are requests for this attempt only,
+ * so a resume that turned them on or off is the same job (SPEC.md §11.8). */
+static uint32_t ident_flags(uint32_t f) { return f & ~(uint32_t)(AVA1_JF_READBACK | AVA1_JF_REVERIFY); }
 
 /* The job a journal's Open describes is this JobOpen's job. */
 static int same_job(const ava1_jnl_open_t *o, const ava1_recv_spec_t *s) {
@@ -632,6 +639,7 @@ ava1_job_t *ava1_recv_open(const ava1_recv_spec_t *s, ava1_job_open_ack_t *ack, 
         j->emit_ctx = s->emit_ctx;
         j->policy = s->policy;
         __atomic_store_n(&j->readback, (s->flags & AVA1_JF_READBACK) != 0, __ATOMIC_RELAXED);
+        j->reverify = (s->flags & AVA1_JF_REVERIFY) != 0;
         ava1_mstore_free(&j->m_in);
         if (s->entries) (void)ava1_mstore_reserve(&j->m_in, s->entries);
         j->ev_end = j->ev_resume = 0;
@@ -666,6 +674,7 @@ ava1_job_t *ava1_recv_open(const ava1_recv_spec_t *s, ava1_job_open_ack_t *ack, 
     j->policy = s->policy;
     j->flags = ident_flags(s->flags); /* what the journal records and a resume compares */
     j->readback = (s->flags & AVA1_JF_READBACK) != 0;
+    j->reverify = (s->flags & AVA1_JF_REVERIFY) != 0;
     j->emit = s->emit;
     j->emit_ctx = s->emit_ctx;
     snprintf(j->root, sizeof j->root, "%s", s->root);
@@ -703,6 +712,10 @@ ava1_job_t *ava1_recv_open(const ava1_recv_spec_t *s, ava1_job_open_ack_t *ack, 
         ava1_job_put(j);
         return refuse(ack, AVA1_ERR_INTERNAL, msg, cap, "cannot start the job's threads");
     }
+    /* Taken over from another device (#444): the journal names this one from now on, or the former
+     * owner would still see the job in job.parked and could discard this device's progress. */
+    if (j->has_jnl_owner && !owner_is_recovery(s->owner) && memcmp(j->jnl_owner, s->owner, 32) != 0)
+        (void)ava1_apply_compact(j);
     ack->credit = j->credit;
     ack->staged = (uint8_t)j->staged;
     ack->workers = j->want_workers;
@@ -779,8 +792,9 @@ static int remap(ava1_job_t *j, ava1_mstore_t *in, ava1_bits_t *changed) {
     nlf = calloc((size_t)in->n + 1, sizeof *nlf);
     memset(&ndone, 0, sizeof ndone);
     memset(&seen, 0, sizeof seen);
+    ava1_bits_free(&j->recheck);
     if (!slot || !o2n || !d || !nlf || ava1_bits_init(&ndone, in->n) != 0 || ava1_bits_init(&seen, j->m.n) != 0 ||
-        ava1_bits_init(changed, in->n) != 0) {
+        ava1_bits_init(changed, in->n) != 0 || (j->reverify && ava1_bits_init(&j->recheck, in->n) != 0)) {
         free(slot);
         free(o2n);
         free(d);
@@ -803,13 +817,27 @@ static int remap(ava1_job_t *j, ava1_mstore_t *in, ava1_bits_t *changed) {
             const ava1_ment_t *oe = &j->m.e[o - 1];
             if (strcmp(ava1_mstore_path(&j->m, o - 1), path) != 0) continue;
             ava1_bits_set(&seen, o - 1);
-            if (oe->kind == ne->kind && oe->size == ne->size && oe->mtime == ne->mtime) {
+            /* JF_REVERIFY: the mtime says nothing (the source moved); the size must still agree. A finished
+             * file stays on the drive but is not done until prepare hashes it to its new root; a partial
+             * one keeps its durable ranges, which the commit checks against the sender's root. */
+            if (oe->kind == ne->kind && oe->size == ne->size && (oe->mtime == ne->mtime || j->reverify)) {
                 o2n[o - 1] = i;
-                if (ava1_bits_get(&j->done, o - 1)) ava1_bits_set(&ndone, i);
+                int recheck = j->reverify && ava1_bits_get(&j->done, o - 1);
+                if (recheck) {
+                    /* Only the file in place goes on: its state starts afresh should it be sent again. */
+                    ava1_bits_set(&j->recheck, i);
+                    free_lf(j, o - 1, j->lf[o - 1]);
+                    j->lf[o - 1] = NULL;
+                } else if (ava1_bits_get(&j->done, o - 1)) {
+                    ava1_bits_set(&ndone, i);
+                }
                 if (j->lf[o - 1]) {
                     nlf[i] = j->lf[o - 1];
                     j->lf[o - 1] = NULL;
                     ava1_rset_clear(&nlf[i]->written); /* never synced: not in the map, sent again */
+                    /* The old source's root is not this one's: the commit waits for the new FileRoot,
+                     * else a part file whose every byte was durable would commit against the old root. */
+                    if (j->reverify) nlf[i]->has_root = nlf[i]->root_journaled = 0;
                     snprintf(a, sizeof a, "%s/%u.ob", j->dir, o - 1);
                     snprintf(b, sizeof b, "%s/%u.ob.m", j->dir, i);
                     (void)rename(a, b); /* same directory */
@@ -1156,6 +1184,52 @@ static uint16_t ancestors_ok(const ava1_job_t *j, const char *rel, char *last, c
 /* The base folder and every directory entry (merge mode refuses one that is a symlink, and one
  * under a symlinked folder), the parents of what was created synced; then the policies and the
  * resume check. */
+/* JF_REVERIFY: one stripe of the finished files a resume carried over (j->recheck). */
+static void recheck_stripe(ava1_job_t *j, void *arg, uint32_t s) {
+    policy_t *p = arg;
+    uint32_t i;
+    for (i = s; i < j->m.n; i += p->stripes) {
+        const uint8_t *want;
+        char path[AVA1_PATH_CAP];
+        struct stat st;
+        if (!ava1_bits_get(&j->recheck, i) || j->m.e[i].kind != AVA1_ENTRY_FILE) continue;
+        if (!(want = ava1_mstore_root(&j->m, i))) continue; /* no root to prove it: sent again */
+        ava1_apply_path(j, i, 0, path, sizeof path);
+        if (!path[0] || lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size != j->m.e[i].size)
+            continue;
+        if (hashes_to(path, want)) {
+            pthread_mutex_lock(&p->mu);
+            ava1_bits_set(&p->hit, i);
+            pthread_mutex_unlock(&p->mu);
+        }
+    }
+}
+
+/* The finished files a JF_REVERIFY resume carried over count again only when they hash to the new
+ * manifest's roots (SPEC.md §11.5); the others are sent again. Staged or in place: they are ours. */
+static uint16_t recheck_carried(ava1_job_t *j) {
+    policy_t pol;
+    uint16_t status = AVA1_STATUS_OK;
+    uint32_t i;
+    memset(&pol, 0, sizeof pol);
+    pol.stripes = j->want_workers ? j->want_workers : 1;
+    if (ava1_bits_init(&pol.hit, j->m.n) != 0) return AVA1_ERR_INTERNAL;
+    pthread_mutex_init(&pol.mu, NULL);
+    if (ava1_apply_parallel(j, recheck_stripe, &pol, pol.stripes) == 0 && ava1_bits_count(&pol.hit)) {
+        if (journal_files(j, &pol.hit) != 0) status = AVA1_ERR_IO;
+        else
+            for (i = 0; i < j->m.n; i++)
+                if (ava1_bits_get(&pol.hit, i)) {
+                    pthread_mutex_lock(&j->mu);
+                    ava1_bits_set(&j->done, i);
+                    pthread_mutex_unlock(&j->mu);
+                }
+    }
+    ava1_bits_free(&pol.hit);
+    pthread_mutex_destroy(&pol.mu);
+    return status;
+}
+
 static uint16_t prepare(ava1_job_t *j, char *msg, size_t cap) {
     uint32_t i, nd = 0;
     char p[AVA1_PATH_CAP], parent[AVA1_PATH_CAP], last[AVA1_PATH_CAP];
@@ -1221,6 +1295,16 @@ static uint16_t prepare(ava1_job_t *j, char *msg, size_t cap) {
         if (ava1_mkdirs(parent, 1) != 0) {
             snprintf(msg, cap, "cannot create the destination's folder");
             return AVA1_ERR_IO;
+        }
+    }
+    /* JF_REVERIFY: the finished files a resume carried over count again only when they hash to the new
+     * manifest's roots (SPEC.md §11.5); the others are sent again. Staged or not: they are ours. */
+    if (j->recheck.n) {
+        status = ava1_bits_count(&j->recheck) ? recheck_carried(j) : AVA1_STATUS_OK;
+        ava1_bits_free(&j->recheck);
+        if (status != AVA1_STATUS_OK) {
+            snprintf(msg, cap, status == AVA1_ERR_IO ? "journal append failed" : "out of memory");
+            return status;
         }
     }
     /* Policies apply where the target can already exist: merge mode or a single file. */
@@ -1376,6 +1460,14 @@ static uint16_t adopt(ava1_job_t *j, ava1_mstore_t *in, const uint8_t hash[32], 
         o.staged = (uint8_t)((j->staged ? 1 : 0) | (j->dest_held ? AVA1_STAGED_HELD : 0));
         o.root = (const uint8_t *)j->root;
         o.root_len = (uint16_t)strlen(j->root);
+        if (!owner_is_recovery(j->owner)) { /* job.parked lists it to this key alone (SPEC.md §7.1.2) */
+            memcpy(j->jnl_owner, j->owner, 32);
+            j->has_jnl_owner = 1;
+        }
+        if (j->has_jnl_owner) {
+            o.has_owner = 1;
+            memcpy(o.owner, j->jnl_owner, 32);
+        }
         if (ava1_jnl_create(&j->jnl, j->dir, &o) != 0) {
             snprintf(msg, cap, "creating the job's journal failed");
             return AVA1_ERR_IO;

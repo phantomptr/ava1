@@ -917,6 +917,193 @@ int ava1_job_ref_count(const uint8_t *p, uint32_t len, uint32_t *count) {
     return rc;
 }
 
+int ava1_job_parked_list_encode(const ava1_job_parked_list_t *m, ava1_w_t *w) {
+    ava1_w_u32(w, m->offset);
+    ava1_w_u32(w, m->limit);
+    ava1_w_u16(w, 0);
+    return w->err;
+}
+
+int ava1_job_parked_list_decode(const uint8_t *buf, size_t len, ava1_job_parked_list_t *m) {
+    ava1_r_t r;
+    uint16_t ext_n, i;
+    memset(m, 0, sizeof(*m));
+    ava1_r_init(&r, buf, len);
+    m->offset = ava1_r_u32(&r);
+    m->limit = ava1_r_u32(&r);
+    ext_n = ava1_r_u16(&r);
+    for (i = 0; i < ext_n && !r.err; i++) {
+        uint32_t vlen;
+        (void)ava1_r_u16(&r);
+        vlen = ava1_r_u32(&r);
+        (void)ava1_r_take(&r, vlen);
+    }
+    return ava1_r_finish(&r);
+}
+
+int ava1_job_parked_list_append(ava1_w_t *blob, const ava1_job_parked_list_t *m) {
+    size_t at = ava1_w_len_begin(blob);
+    int rc = ava1_job_parked_list_encode(m, blob);
+    if (rc != 0) return rc;
+    ava1_w_len_end(blob, at);
+    return blob->err;
+}
+
+int ava1_job_parked_list_next(ava1_r_t *it, ava1_job_parked_list_t *out) {
+    uint32_t n;
+    const uint8_t *p;
+    int rc;
+    if (it->err) return it->err;
+    if (it->pos == it->len) return 0;
+    n = ava1_r_u32(it);
+    p = ava1_r_take(it, n);
+    if (it->err) return it->err;
+    rc = ava1_job_parked_list_decode(p, n, out);
+    return rc != 0 ? rc : 1;
+}
+
+int ava1_job_parked_list_count(const uint8_t *p, uint32_t len, uint32_t *count) {
+    ava1_r_t it;
+    ava1_job_parked_list_t tmp;
+    int rc;
+    *count = 0;
+    ava1_r_init(&it, p, len);
+    while ((rc = ava1_job_parked_list_next(&it, &tmp)) == 1) (*count)++;
+    return rc;
+}
+
+int ava1_parked_job_encode(const ava1_parked_job_t *m, ava1_w_t *w) {
+    ava1_w_fixed(w, m->job_id, 16);
+    ava1_w_u32(w, m->flags);
+    ava1_w_u8(w, m->staged);
+    ava1_w_u8(w, m->running);
+    ava1_w_u32(w, m->files_done);
+    ava1_w_u32(w, m->files_total);
+    ava1_w_u64(w, m->bytes_done);
+    ava1_w_u64(w, m->bytes_total);
+    ava1_w_u64(w, m->mtime);
+    ava1_w_fixed(w, m->shape, 32);
+    ava1_w_str(w, m->root, m->root_len);
+    ava1_w_u16(w, 0);
+    return w->err;
+}
+
+int ava1_parked_job_decode(const uint8_t *buf, size_t len, ava1_parked_job_t *m) {
+    ava1_r_t r;
+    uint16_t ext_n, i;
+    memset(m, 0, sizeof(*m));
+    ava1_r_init(&r, buf, len);
+    ava1_r_fixed(&r, m->job_id, 16);
+    m->flags = ava1_r_u32(&r);
+    m->staged = ava1_r_u8(&r);
+    m->running = ava1_r_u8(&r);
+    m->files_done = ava1_r_u32(&r);
+    m->files_total = ava1_r_u32(&r);
+    m->bytes_done = ava1_r_u64(&r);
+    m->bytes_total = ava1_r_u64(&r);
+    m->mtime = ava1_r_u64(&r);
+    ava1_r_fixed(&r, m->shape, 32);
+    m->root = ava1_r_str(&r, &m->root_len);
+    ext_n = ava1_r_u16(&r);
+    for (i = 0; i < ext_n && !r.err; i++) {
+        uint32_t vlen;
+        (void)ava1_r_u16(&r);
+        vlen = ava1_r_u32(&r);
+        (void)ava1_r_take(&r, vlen);
+    }
+    return ava1_r_finish(&r);
+}
+
+int ava1_parked_job_append(ava1_w_t *blob, const ava1_parked_job_t *m) {
+    size_t at = ava1_w_len_begin(blob);
+    int rc = ava1_parked_job_encode(m, blob);
+    if (rc != 0) return rc;
+    ava1_w_len_end(blob, at);
+    return blob->err;
+}
+
+int ava1_parked_job_next(ava1_r_t *it, ava1_parked_job_t *out) {
+    uint32_t n;
+    const uint8_t *p;
+    int rc;
+    if (it->err) return it->err;
+    if (it->pos == it->len) return 0;
+    n = ava1_r_u32(it);
+    p = ava1_r_take(it, n);
+    if (it->err) return it->err;
+    rc = ava1_parked_job_decode(p, n, out);
+    return rc != 0 ? rc : 1;
+}
+
+int ava1_parked_job_count(const uint8_t *p, uint32_t len, uint32_t *count) {
+    ava1_r_t it;
+    ava1_parked_job_t tmp;
+    int rc;
+    *count = 0;
+    ava1_r_init(&it, p, len);
+    while ((rc = ava1_parked_job_next(&it, &tmp)) == 1) (*count)++;
+    return rc;
+}
+
+int ava1_job_parked_result_encode(const ava1_job_parked_result_t *m, ava1_w_t *w) {
+    ava1_w_bytes(w, m->jobs, m->jobs_len);
+    ava1_w_u32(w, m->total);
+    ava1_w_u16(w, 0);
+    return w->err;
+}
+
+int ava1_job_parked_result_decode(const uint8_t *buf, size_t len, ava1_job_parked_result_t *m) {
+    ava1_r_t r;
+    uint16_t ext_n, i;
+    memset(m, 0, sizeof(*m));
+    ava1_r_init(&r, buf, len);
+    m->jobs = ava1_r_bytes(&r, &m->jobs_len);
+    if (!(&r)->err) {
+        int rc = ava1_parked_job_count(m->jobs, m->jobs_len, &m->jobs_count);
+        if (rc != 0) return rc;
+    }
+    m->total = ava1_r_u32(&r);
+    ext_n = ava1_r_u16(&r);
+    for (i = 0; i < ext_n && !r.err; i++) {
+        uint32_t vlen;
+        (void)ava1_r_u16(&r);
+        vlen = ava1_r_u32(&r);
+        (void)ava1_r_take(&r, vlen);
+    }
+    return ava1_r_finish(&r);
+}
+
+int ava1_job_parked_result_append(ava1_w_t *blob, const ava1_job_parked_result_t *m) {
+    size_t at = ava1_w_len_begin(blob);
+    int rc = ava1_job_parked_result_encode(m, blob);
+    if (rc != 0) return rc;
+    ava1_w_len_end(blob, at);
+    return blob->err;
+}
+
+int ava1_job_parked_result_next(ava1_r_t *it, ava1_job_parked_result_t *out) {
+    uint32_t n;
+    const uint8_t *p;
+    int rc;
+    if (it->err) return it->err;
+    if (it->pos == it->len) return 0;
+    n = ava1_r_u32(it);
+    p = ava1_r_take(it, n);
+    if (it->err) return it->err;
+    rc = ava1_job_parked_result_decode(p, n, out);
+    return rc != 0 ? rc : 1;
+}
+
+int ava1_job_parked_result_count(const uint8_t *p, uint32_t len, uint32_t *count) {
+    ava1_r_t it;
+    ava1_job_parked_result_t tmp;
+    int rc;
+    *count = 0;
+    ava1_r_init(&it, p, len);
+    while ((rc = ava1_job_parked_result_next(&it, &tmp)) == 1) (*count)++;
+    return rc;
+}
+
 int ava1_disk_calibrate_encode(const ava1_disk_calibrate_t *m, ava1_w_t *w) {
     ava1_w_str(w, m->dir, m->dir_len);
     ava1_w_u32(w, m->files);
@@ -1521,13 +1708,20 @@ int ava1_job_list_result_count(const uint8_t *p, uint32_t len, uint32_t *count) 
 }
 
 int ava1_jnl_open_encode(const ava1_jnl_open_t *m, ava1_w_t *w) {
+    uint16_t ext_n = 0;
     ava1_w_fixed(w, m->job_id, 16);
     ava1_w_fixed(w, m->manifest_hash, 32);
     ava1_w_u8(w, m->kind);
     ava1_w_u32(w, m->flags);
     ava1_w_u8(w, m->staged);
     ava1_w_str(w, m->root, m->root_len);
-    ava1_w_u16(w, 0);
+    if (m->has_owner) ext_n++;
+    ava1_w_u16(w, ext_n);
+    if (m->has_owner) {
+        size_t at = ava1_w_ext_begin(w, 1);
+        ava1_w_fixed(w, m->owner, 32);
+        ava1_w_ext_end(w, at);
+    }
     return w->err;
 }
 
@@ -1544,10 +1738,24 @@ int ava1_jnl_open_decode(const uint8_t *buf, size_t len, ava1_jnl_open_t *m) {
     m->root = ava1_r_str(&r, &m->root_len);
     ext_n = ava1_r_u16(&r);
     for (i = 0; i < ext_n && !r.err; i++) {
-        uint32_t vlen;
-        (void)ava1_r_u16(&r);
-        vlen = ava1_r_u32(&r);
-        (void)ava1_r_take(&r, vlen);
+        uint16_t tag = ava1_r_u16(&r);
+        uint32_t vlen = ava1_r_u32(&r);
+        const uint8_t *v = ava1_r_take(&r, vlen);
+        ava1_r_t vr;
+        int rc;
+        if (r.err) break;
+        ava1_r_init(&vr, v, vlen);
+        switch (tag) {
+        case 1:
+            if (m->has_owner) return AVA1_E_DUP_EXT;
+            m->has_owner = 1;
+            ava1_r_fixed(&vr, m->owner, 32);
+            break;
+        default:
+            continue;
+        }
+        rc = ava1_r_finish(&vr);
+        if (rc != 0) return rc;
     }
     return ava1_r_finish(&r);
 }
@@ -3111,6 +3319,9 @@ const char *const ava1_message_names[] = {
     "RootItem",
     "JobCopy",
     "JobRef",
+    "JobParkedList",
+    "ParkedJob",
+    "JobParkedResult",
     "DiskCalibrate",
     "CalPoint",
     "DiskCalibrateResult",
@@ -3162,7 +3373,7 @@ const char *const ava1_message_names[] = {
     "JobCancel",
     "SkipProgress",
 };
-const size_t ava1_message_count = 64;
+const size_t ava1_message_count = 67;
 
 int ava1_roundtrip(const char *name, const uint8_t *in, size_t in_len, uint8_t *out, size_t cap,
                    size_t *out_len) {
@@ -3239,6 +3450,21 @@ int ava1_roundtrip(const char *name, const uint8_t *in, size_t in_len, uint8_t *
         ava1_job_ref_t m;
         rc = ava1_job_ref_decode(in, in_len, &m);
         if (rc == 0) rc = ava1_job_ref_encode(&m, &w);
+    }
+    else if (strcmp(name, "JobParkedList") == 0) {
+        ava1_job_parked_list_t m;
+        rc = ava1_job_parked_list_decode(in, in_len, &m);
+        if (rc == 0) rc = ava1_job_parked_list_encode(&m, &w);
+    }
+    else if (strcmp(name, "ParkedJob") == 0) {
+        ava1_parked_job_t m;
+        rc = ava1_parked_job_decode(in, in_len, &m);
+        if (rc == 0) rc = ava1_parked_job_encode(&m, &w);
+    }
+    else if (strcmp(name, "JobParkedResult") == 0) {
+        ava1_job_parked_result_t m;
+        rc = ava1_job_parked_result_decode(in, in_len, &m);
+        if (rc == 0) rc = ava1_job_parked_result_encode(&m, &w);
     }
     else if (strcmp(name, "DiskCalibrate") == 0) {
         ava1_disk_calibrate_t m;

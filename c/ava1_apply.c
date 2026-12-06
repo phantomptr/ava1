@@ -2882,6 +2882,19 @@ int ava1_apply_compact(ava1_job_t *j) {
     o.staged = (uint8_t)((j->staged ? 1 : 0) | (j->dest_held ? AVA1_STAGED_HELD : 0));
     o.root = (const uint8_t *)j->root;
     o.root_len = (uint16_t)strlen(j->root);
+    {
+        /* The opener's key goes along (job.parked, SPEC.md §7.1.2): the session's, or for a job recovery
+         * reopened under the all-zero key, the one its journal named. */
+        static const uint8_t zero[32];
+        if (memcmp(j->owner, zero, 32) != 0) {
+            memcpy(j->jnl_owner, j->owner, 32);
+            j->has_jnl_owner = 1;
+        }
+        if (j->has_jnl_owner) {
+            o.has_owner = 1;
+            memcpy(o.owner, j->jnl_owner, 32);
+        }
+    }
     ava1_w_init(&ow, ob, sizeof ob);
     if (ava1_jnl_open_encode(&o, &ow) != 0) return -1;
     pthread_mutex_lock(&j->jnl_mu); /* no append races the rewrite; lock order jnl_mu, mu */

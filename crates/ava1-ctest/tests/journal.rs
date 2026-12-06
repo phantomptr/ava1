@@ -38,6 +38,7 @@ fn c_replays_a_rust_journal() {
         flags: 0,
         staged: 0,
         root: "/data/t".into(),
+        owner: None,
     };
     let mut j = Journal::create(&d, &o).unwrap();
     let mut st = State::default();
@@ -85,6 +86,7 @@ fn the_c_compaction_replays_to_the_same_state_in_rust() {
         flags: 0,
         staged: 0,
         root: "/data/t".into(),
+        owner: None,
     };
     let mut j = Journal::create(&d, &o).unwrap();
     let mut st = State::default();
