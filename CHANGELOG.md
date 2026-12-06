@@ -5,6 +5,8 @@ see [README](README.md#versions).
 
 ## Unreleased
 
+## 1.0.15
+
 Unfinished uploads (ps5upload issue #1120):
 
 - `job.parked` (method 24) lists the caller's unfinished uploads from the node's job directories:
@@ -20,6 +22,8 @@ Unfinished uploads (ps5upload issue #1120):
   one keeps its durable ranges and is checked by its root at the commit (sent again whole on a
   mismatch). Not part of the job's identity, like `JF_READBACK`.
 - Rust: `ava1::parked::{list, discard, supported}` and `Manifest::shape`.
+- A job another device takes over (#444) names that device in its journal at once, so the former
+  device neither lists nor discards it.
 
 ## 1.0.14
 
