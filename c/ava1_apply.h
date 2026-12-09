@@ -112,6 +112,8 @@ void ava1_apply_finish_landed(ava1_job_t *j);
 #define AVA1_HOOK_PREALLOC 9        /* a part file is about to be preallocated (job mutex NOT held) */
 #define AVA1_HOOK_PREALLOC_REOPEN 15 /* a preallocated part file was synced and closed, and is about to be
                                        * opened again (job mutex NOT held); ava1_apply_fault may fail it (tests) */
+#define AVA1_HOOK_PREALLOC_REMAKE 16 /* that reopen failed, and the part file is about to be removed and made
+                                       * again (job mutex NOT held); ava1_apply_fault may fail it (tests) */
 #define AVA1_HOOK_READBACK 14       /* JF_READBACK: a large file is about to be read back before its commit
                                      * (what was not already read back while it arrived) */
 /* Read-backs that find a file wrong before the job fails (each one first resends the file). */
@@ -125,6 +127,11 @@ extern uint32_t ava1_test_chunk_delay_ms;
 extern uint64_t ava1_test_prealloc_reopen_min;
 /* How long a part file stays closed before that reopen (AVA1_PREALLOC_REOPEN_WAIT_MS; tests set 0). */
 extern uint32_t ava1_prealloc_reopen_wait_ms;
+/* The off switch of that reopen, for the whole process: 1 (the default) lets the platform decide
+ * (ava1_platform_reopen_after_prealloc), 0 turns it off, whatever the platform or the tests say. The
+ * environment variable AVA1_PREALLOC_REOPEN=0 (or "off", "no") turns it off too, and so does the build's
+ * AVA1_PREALLOC_REOPEN_OFF_FLAG file on the PS5. Read at each new part file of 1 GiB or more. */
+extern int ava1_prealloc_reopen_on;
 extern void (*ava1_apply_hook)(ava1_job_t *j, int point, uint32_t id);
 /* Tests only (NULL in the payload): an errno to inject at a point instead of doing the work.
  * Consulted at AVA1_HOOK_DIR_SYNCED of the staged tree's rename and at AVA1_HOOK_RENAMED of a large

@@ -392,6 +392,10 @@ pub mod ffi {
         pub fn ava1_test_prealloc_reopen(min: u64);
         pub fn ava1_test_prealloc_reopen_fault(id: u32);
         pub fn ava1_test_prealloc_reopen_swap(id: u32);
+        pub fn ava1_test_prealloc_reopen_fault_n(n: i32);
+        pub fn ava1_test_prealloc_remake_fault(id: u32);
+        pub fn ava1_test_prealloc_reopen_touch(id: u32);
+        pub fn ava1_test_prealloc_reopen_on(on: i32);
         pub fn ava1_test_apply_pre_reopens() -> u32;
         pub fn ava1_test_apply_compact() -> c_int;
         pub fn ava1_test_apply_commits_inflight() -> u32;
@@ -1787,6 +1791,26 @@ impl CApplyJob {
     /// Another file of the same size takes file `id`'s part file name while it is closed for the reopen.
     pub fn swap_on_prealloc_reopen(&self, id: u32) {
         unsafe { ffi::ava1_test_prealloc_reopen_swap(id) }
+    }
+
+    /// Only the first `n` of the failing reopens fail (-1: every one, the default).
+    pub fn fault_prealloc_reopen_times(&self, n: i32) {
+        unsafe { ffi::ava1_test_prealloc_reopen_fault_n(n) }
+    }
+
+    /// File `id`'s remake after a failed reopen answers EIO.
+    pub fn fault_prealloc_remake(&self, id: u32) {
+        unsafe { ffi::ava1_test_prealloc_remake_fault(id) }
+    }
+
+    /// File `id`'s part file gets other times while it is closed for the reopen.
+    pub fn touch_on_prealloc_reopen(&self, id: u32) {
+        unsafe { ffi::ava1_test_prealloc_reopen_touch(id) }
+    }
+
+    /// The process-wide switch of the reopen after preallocation (on by default).
+    pub fn prealloc_reopen_switch(&self, on: bool) {
+        unsafe { ffi::ava1_test_prealloc_reopen_on(on as i32) }
     }
 
     /// Part files opened again after their preallocation so far.
