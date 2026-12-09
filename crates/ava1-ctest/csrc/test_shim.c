@@ -1539,8 +1539,16 @@ void ava1_test_rb_pace_stats(uint64_t out[7]) {
     out[3] = __atomic_load_n(&g_job->rb_pace_letgo, __ATOMIC_SEQ_CST);
     out[4] = __atomic_load_n(&g_job->rb_lag_max, __ATOMIC_SEQ_CST);
 }
+/* The live read-back's smallest piece and lag behind the write front, for the jobs whose read-back starts
+ * next (UINT64_MAX: the library's defaults). The tests of what is read back when set both to 0 (every
+ * durable range at once, as before 1.0.17); those of the piece sizes set them. */
+void ava1_test_rb_live(uint64_t min, uint64_t lag) {
+    __atomic_store_n(&ava1_readback_min_bytes, min == UINT64_MAX ? AVA1_READBACK_MIN_BYTES : min, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&ava1_readback_lag_bytes, lag == UINT64_MAX ? AVA1_READBACK_LAG_BYTES : lag, __ATOMIC_SEQ_CST);
+}
 static void rb_knobs_reset(void) {
     ava1_test_rb_pace(0, 0, 0);
+    ava1_test_rb_live(0, 0);
     __atomic_store_n(&g_credit_sent, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&ava1_test_chunk_delay_ms, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_rbc_n, 0, __ATOMIC_SEQ_CST);
@@ -2051,6 +2059,7 @@ int ava1_test_recv_open(const char *jobs_dir, const char *root, uint32_t flags, 
     g_policy = policy;
     g_entries = entries;
     g_trace = 0;
+    ava1_test_rb_live(0, 0); /* a new job: as rb_knobs_reset (a restart keeps what the test set) */
     return recv_start(crash_at);
 }
 

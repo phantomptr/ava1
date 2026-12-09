@@ -157,6 +157,18 @@ extern uint64_t ava1_apply_rb_pace_holds_all;
 /* The longest one hold lasts: then the credit held is returned at once, so a sender never waits long on
  * a read-back that is slow but moving (a hold may be taken again on the next tick). */
 #define AVA1_READBACK_PACE_MAX_MS 8000u
+/* The live read-back's reads (ava1_apply.c, "the live read-back"): a read takes durable bytes of a file only
+ * once at least ava1_readback_min_bytes of them in a row (up to twice that, or AVA1_READBACK_PIECE_MAX when
+ * larger) lie at least ava1_readback_lag_bytes behind the file's write front; what is left once the write
+ * front has reached the file's end is read at once, the rest by its commit. A few large reads cost the drive
+ * far less beside the writes than many small ones (ps5upload issue #986). The environment variables
+ * AVA1_READBACK_MIN_MIB and AVA1_READBACK_LAG_MIB (decimal MiB, 0 allowed) override the variables; both are
+ * read when a job's read-back threads start. 0 and 0 read every durable range at once, as before 1.0.17. */
+#define AVA1_READBACK_MIN_BYTES (32ull << 20)
+#define AVA1_READBACK_LAG_BYTES (256ull << 20)
+#define AVA1_READBACK_PIECE_MAX (64ull << 20)
+extern uint64_t ava1_readback_min_bytes;
+extern uint64_t ava1_readback_lag_bytes;
 /* Nonzero while the job holds back data for its read-back (a local copy's reader waits on it). */
 int ava1_apply_paced(ava1_job_t *j);
 

@@ -37,6 +37,8 @@ int ava1_apply_hold_batches;
 uint64_t ava1_apply_rb_pace_bytes;
 uint32_t ava1_apply_rb_pace_stuck_ms;
 uint64_t ava1_apply_rb_pace_holds_all;
+uint64_t ava1_readback_min_bytes = AVA1_READBACK_MIN_BYTES;
+uint64_t ava1_readback_lag_bytes = AVA1_READBACK_LAG_BYTES;
 #define HOOK(j, point, id) \
     do { \
         if (ava1_apply_hook) ava1_apply_hook((j), (point), (id)); \
@@ -488,16 +490,18 @@ size_t ava1_apply_summary(const ava1_job_t *j, char *out, size_t cap) {
     if ((size_t)n < cap && __atomic_load_n(&j->rb_files, __ATOMIC_RELAXED)) {
         /* rb_us is the commits' read-back time, what the job waits for: the rate is of what they read */
         uint64_t us = __atomic_load_n(&j->rb_us, __ATOMIC_RELAXED), by = __atomic_load_n(&j->rb_bytes, __ATOMIC_RELAXED),
-                 live = __atomic_load_n(&j->rb_live_bytes, __ATOMIC_RELAXED), after = __atomic_load_n(&j->rb_after_bytes, __ATOMIC_RELAXED);
+                 live = __atomic_load_n(&j->rb_live_bytes, __ATOMIC_RELAXED), after = __atomic_load_n(&j->rb_after_bytes, __ATOMIC_RELAXED),
+                 lreads = __atomic_load_n(&j->rb_live_reads, __ATOMIC_RELAXED);
         int m = snprintf(out + n, cap - (size_t)n,
-                         "; read back %llu files, %llu MiB: %llu MiB while they arrived (%llu ranges handed over, %llu reads, %llu "
+                         "; read back %llu files, %llu MiB: %llu MiB while they arrived (%llu ranges handed over, %llu reads of "
+                         "%.1f MiB on average, %llu "
                          "with chunks waiting), %llu MiB after their last byte in %llu ms (%.0f MiB/s; threads spent %llu ms "
                          "reading, %llu ms hashing; %llu of %llu reads with the cache dropped first, %llu with O_DIRECT), "
                          "%llu mismatches",
                          (unsigned long long)__atomic_load_n(&j->rb_files, __ATOMIC_RELAXED),
                          (unsigned long long)(by >> 20), (unsigned long long)(live >> 20),
                          (unsigned long long)__atomic_load_n(&j->rb_todo_ranges, __ATOMIC_RELAXED),
-                         (unsigned long long)__atomic_load_n(&j->rb_live_reads, __ATOMIC_RELAXED),
+                         (unsigned long long)lreads, lreads ? (double)live / 1048576.0 / (double)lreads : 0.0,
                          (unsigned long long)__atomic_load_n(&j->rb_live_crowded, __ATOMIC_RELAXED), (unsigned long long)(after >> 20),
                          (unsigned long long)(us / 1000u), us ? (double)after / 1048576.0 / ((double)us / 1e6) : 0.0,
                          (unsigned long long)(__atomic_load_n(&j->rb_read_us, __ATOMIC_RELAXED) / 1000u),
@@ -3191,12 +3195,17 @@ static int read_root(ava1_job_t *j, uint32_t id, uint8_t root[32]) {
  *
  * - While a file arrives (the live read-back). Each sync batch hands the large-file ranges it has just
  *   made durable (fsynced, outboard included, and journaled) to lf->rb_todo and wakes the job's read-back
- *   threads (AVA1_READBACK_THREADS, each one read of READBACK_GROUPS groups in flight). They take whole
- *   groups from there, read them back and record them in lf->rb_done. They are threads of their own, not
- *   the workers', so a steady stream of chunks never keeps them from reading; while chunks wait for a
- *   worker (the receive path is behind) all but one hold back, so they share the drive with one read in
- *   flight at most. They can never read more than the batches have written. On a drive that
- *   reads faster than the network delivers they keep up with the write front. Lanes write out of order:
+ *   threads (AVA1_READBACK_THREADS). They take whole groups from there in large pieces (rb_live_piece: at
+ *   least rb_min bytes in a row, at least rb_lagb behind the file's write front, all that is left once the
+ *   front has reached the file's end), read them back READBACK_GROUPS at a time and record them in
+ *   lf->rb_done. Beside the writes, a few large reads cost a drive far less than many small ones: with a
+ *   read of each ~3 MiB range as its batch handed it over, six threads slowed a PS5's SSD writes by a
+ *   tenth and more (ps5upload issue #986). The first thread reads whenever a piece is ready; the second
+ *   only while the read-back is more than half its pacing lag behind (rb_pace_hi). They are threads of
+ *   their own, not the workers', so a steady stream of chunks never keeps them from reading; while chunks
+ *   wait for a worker (the receive path is behind) the second holds back, so they share the drive with one
+ *   read in flight at most. They can never read more than the batches have written; what a stalled writer
+ *   leaves behind them waits for the next batch or the commit. Lanes write out of order:
  *   rb_todo is a range set, so any order is fine. A write over durable bytes (a late duplicate) takes its
  *   range out of rb_todo and rb_done and bumps lf->rb_gen, which voids any read-back of the file in flight:
  *   those bytes are read again once their own batch has made them durable (a batch that makes bytes
@@ -3209,9 +3218,9 @@ static int read_root(ava1_job_t *j, uint32_t id, uint8_t root[32]) {
  *   over the same way when the job is prepared (ava1_apply_readback_resumed), so it is read while the rest
  *   of the file arrives.
  *
- * - At the commit, every group the live part did not read (the last batch's, those it had no time for) is
- *   read back as before, in stripes on a few threads of its own: the last file of a job has nothing left
- *   to overlap with.
+ * - At the commit, every group the live part did not read (the last rb_lagb or so of the file, those it had
+ *   no time for) is read back as before, in stripes on a few threads of its own: the last file of a job has
+ *   nothing left to overlap with, and a drive reads alone fast.
  *
  * So every group is read back once after it was last made durable, and a byte that changes on the drive
  * before its group is read back is found. One that changes after its group was read back (while the rest
@@ -3219,7 +3228,9 @@ static int read_root(ava1_job_t *j, uint32_t id, uint8_t root[32]) {
  * nothing touches the file later, which no check before the rename could promise either. */
 #define READBACK_GROUPS 8u                 /* groups per read (8 MiB) */
 #define READBACK_STRIPES 8u                /* buffers (and threads) per job: 64 MiB at most, live reads included */
-#define READBACK_STRIPE_MIN (256ull << 20) /* what is left below two of these is read by the commit's worker alone */
+/* What is left below two of these is read by the commit's worker alone. 64 MiB: the ~256 MiB the live
+ * read-back leaves behind a file's last byte (rb_lagb) is read in four stripes. */
+#define READBACK_STRIPE_MIN (64ull << 20)
 static int pread_full(int fd, uint8_t *p, size_t len, uint64_t off, size_t *have) {
     *have = 0;
     while (*have < len) {
@@ -3379,30 +3390,119 @@ static int rb_live_crowded(const ava1_job_t *j) {
     return j->q_len > idle;
 }
 
-/* Caller holds j->mu, held again on return (released for the read). One live read: up to READBACK_GROUPS
- * durable groups of the first file with any, read back and recorded. 0 = nothing to take now, 1 = one
- * read done (whatever it found). */
+/* The live read-back's piece sizes for a job (ava1_apply.h): an environment variable (decimal MiB) wins
+ * over the variable. Read when the job's read-back threads start. */
+static uint64_t rb_knob(const char *env, const uint64_t *var) {
+    const char *v = getenv(env);
+    char *e = NULL;
+    if (v && *v) {
+        unsigned long long m = strtoull(v, &e, 10);
+        if (e && !*e && m <= (1ull << 24)) return (uint64_t)m << 20;
+    }
+    return __atomic_load_n(var, __ATOMIC_RELAXED);
+}
+
+/* The most one live read takes: twice the smallest, AVA1_READBACK_PIECE_MAX at least, whole groups. */
+static uint64_t rb_piece_max(const ava1_job_t *j) {
+    uint64_t m = j->rb_min > AVA1_READBACK_PIECE_MAX / 2 ? 2 * j->rb_min : AVA1_READBACK_PIECE_MAX;
+    return m / AVA1_GROUP_LEN * AVA1_GROUP_LEN;
+}
+
+/* Caller holds j->mu. The end of what file `id` holds written or durable (its write front), and where the
+ * live read-back may read up to: rb_lagb behind the front, or the file's end once the front is there (no
+ * more bytes come after it: what is left is read now, not by the commit alone). `pace`: rb_lagb behind the
+ * front even then, for the lag that counts (rb_lag_all): what the read-back left behind it on purpose does
+ * not hold the data back at a file's end. */
+static uint64_t rb_cutoff(const ava1_job_t *j, uint32_t id, int pace) {
+    const ava1_lfile_t *lf = j->lf[id];
+    uint64_t size = j->m.e[id].size, front = 0;
+    if (lf->written.n) front = lf->written.v[2 * lf->written.n - 1];
+    if (lf->durable.n && lf->durable.v[2 * lf->durable.n - 1] > front) front = lf->durable.v[2 * lf->durable.n - 1];
+    if (front >= size && !pace) return size;
+    return front > j->rb_lagb ? front - j->rb_lagb : 0;
+}
+
+/* Caller holds j->mu. The piece of file `id` the live read-back may take now: [*from, *to) of whole groups,
+ * out of rb_todo's range starting at *a (what is before *from of it, part of a group, is left to the commit,
+ * as are pieces too small to hold a whole group). A piece is taken when it holds at least rb_min bytes (at
+ * most rb_piece_max), when it lies wholly behind the cutoff (a hole follows it: a lane behind the others),
+ * or when the write front has reached the file's end. 1 = one, 0 = none yet (the next batch moves the front
+ * and wakes the threads; a writer that stalls leaves the rest to the commit). */
+static int rb_live_piece(ava1_job_t *j, uint32_t id, uint64_t *a, uint64_t *from, uint64_t *to) {
+    ava1_lfile_t *lf = j->lf[id];
+    uint64_t size = j->m.e[id].size, cut = rb_cutoff(j, id, 0), max = rb_piece_max(j);
+    size_t r = 0;
+    while (r < lf->rb_todo.n) {
+        uint64_t s = lf->rb_todo.v[2 * r], b = lf->rb_todo.v[2 * r + 1], e = b < cut ? b : cut, f, t;
+        if (s >= cut) break; /* sorted: nothing after it is behind the cutoff either */
+        /* Whole groups only (a range's start is a chunk's, so group-aligned; its end is too, or the
+         * file's). */
+        f = (s + AVA1_GROUP_LEN - 1) / AVA1_GROUP_LEN * AVA1_GROUP_LEN;
+        t = e >= size ? size : e / AVA1_GROUP_LEN * AVA1_GROUP_LEN;
+        if (f >= t) {
+            if (b <= cut) { /* not a whole group in it, and it can grow no more here: the commit's */
+                if (ava1_rset_remove(&lf->rb_todo, s, b) < 0) {
+                    ava1_rset_clear(&lf->rb_todo);
+                    return 0;
+                }
+                continue;
+            }
+            r++;
+            continue;
+        }
+        if (t - f > max) t = f + max;
+        if (t - f >= j->rb_min || b < cut || cut >= size) {
+            *a = s;
+            *from = f;
+            *to = t;
+            return 1;
+        }
+        r++;
+    }
+    return 0;
+}
+
+/* Caller holds j->mu. Bytes of rb_todo more than rb_lagb behind their file's write front (what the
+ * read-back has fallen behind, beyond what it leaves there on purpose), and in *all every byte rb_todo
+ * holds; the reads in flight count in both. */
+static uint64_t rb_lag_all(const ava1_job_t *j, uint64_t *all) {
+    uint64_t lag = j->rb_live_inflight, tot = j->rb_live_inflight;
+    uint32_t k, n = j->lfl_all ? j->m.n : j->lfl_n;
+    for (k = 0; k < n; k++) {
+        uint32_t id = j->lfl_all ? k : j->lfl[k];
+        const ava1_rset_t *r;
+        uint64_t cut;
+        size_t i;
+        if (!rb_live_file(j, id)) continue;
+        r = &j->lf[id]->rb_todo;
+        cut = rb_cutoff(j, id, 1);
+        for (i = 0; i < r->n; i++) {
+            uint64_t s = r->v[2 * i], e = r->v[2 * i + 1];
+            tot += e - s;
+            if (s < cut) lag += (e < cut ? e : cut) - s;
+        }
+    }
+    if (all) *all = tot;
+    return lag;
+}
+
+/* Caller holds j->mu, held again on return (released for the read). One live read: a piece (rb_live_piece)
+ * of the first file with one, read back and recorded. 0 = nothing to take now, 1 = one read done (whatever
+ * it found). */
 static int rb_live_one(ava1_job_t *j, int crowded) {
-    uint32_t id, gen;
-    uint64_t from = 0, to = 0, size, bad = 0;
+    uint32_t id = UINT32_MAX, gen, k, n = j->lfl_all ? j->m.n : j->lfl_n;
+    uint64_t a = 0, from = 0, to = 0, bad = 0;
     int fd = -1, ob = -1, rfd, rc;
     uint8_t *buf;
     ava1_lfile_t *lf;
-    for (;;) {
-        uint64_t a, b;
-        if (!rb_live_on(j) || j->rb_bufs >= READBACK_STRIPES || (id = rb_live_next(j)) == UINT32_MAX) return 0;
-        lf = j->lf[id];
-        size = j->m.e[id].size;
-        a = lf->rb_todo.v[0];
-        b = lf->rb_todo.v[1];
-        /* Whole groups only (a range's start is a chunk's, so group-aligned; its end is too, or the
-         * file's): a piece that is not is left to the commit. */
-        from = (a + AVA1_GROUP_LEN - 1) / AVA1_GROUP_LEN * AVA1_GROUP_LEN;
-        to = b >= size ? size : b / AVA1_GROUP_LEN * AVA1_GROUP_LEN;
-        if (from < to && to - from > READBACK_GROUPS * AVA1_GROUP_LEN) to = from + READBACK_GROUPS * AVA1_GROUP_LEN;
-        if (ava1_rset_remove(&lf->rb_todo, a, from < to ? to : b) < 0) ava1_rset_clear(&lf->rb_todo);
-        if (from < to) break;
+    if (!rb_live_on(j) || j->rb_bufs >= READBACK_STRIPES) return 0;
+    for (k = 0; k < n && id == UINT32_MAX; k++) {
+        uint32_t c = j->lfl_all ? k : j->lfl[k];
+        if (rb_live_file(j, c) && rb_live_piece(j, c, &a, &from, &to)) id = c;
     }
+    if (id == UINT32_MAX) return 0;
+    lf = j->lf[id];
+    if (ava1_rset_remove(&lf->rb_todo, a, to) < 0) ava1_rset_clear(&lf->rb_todo);
     fd = dup(lf->fd);
     ob = dup(lf->ob_fd);
     if (fd < 0 || ob < 0) { /* no descriptor to spare: the commit reads these groups */
@@ -3451,9 +3551,12 @@ typedef struct {
     uint32_t idx;
 } rb_thr_t;
 
-/* One live read-back thread. They read while there is durable work, all of them while the workers keep
- * up with the chunks, only the first (one read in flight) while chunks wait for a worker; they never take
- * a worker. Idle, they wait for the next batch. */
+static uint64_t rb_pace_hi(void);
+
+/* One live read-back thread. The first reads whenever a piece is ready (rb_live_piece); the others only
+ * while the read-back is more than half the pacing lag behind (so before the data is held back for it),
+ * and not while chunks wait for a worker (one read in flight then); they never take a worker. Idle, they
+ * wait for the next batch. */
 static void *rb_live_main(void *arg) {
     rb_thr_t *t = arg;
     ava1_job_t *j = t->j;
@@ -3462,7 +3565,7 @@ static void *rb_live_main(void *arg) {
     pthread_mutex_lock(&j->mu);
     while (!j->stopping && !j->finished) { /* an ended job reads nothing more: its threads go */
         int crowded;
-        if (!rb_live_on(j) || rb_live_next(j) == UINT32_MAX) {
+        if (!rb_live_on(j) || rb_live_next(j) == UINT32_MAX || (idx > 0 && rb_lag_all(j, NULL) <= rb_pace_hi() / 2)) {
             pthread_cond_wait(&j->rb_cv, &j->mu); /* the next batch, the job's end or its stop wakes us */
             continue;
         }
@@ -3491,6 +3594,8 @@ static void rb_live_kick(ava1_job_t *j) {
         pthread_mutex_unlock(&j->mu);
         return;
     }
+    j->rb_min = rb_knob("AVA1_READBACK_MIN_MIB", &ava1_readback_min_bytes);
+    j->rb_lagb = rb_knob("AVA1_READBACK_LAG_MIB", &ava1_readback_lag_bytes);
     pthread_mutex_unlock(&j->mu);
     for (k = 0; k < AVA1_READBACK_THREADS; k++) {
         rb_thr_t *t = malloc(sizeof *t);
@@ -3507,8 +3612,12 @@ static void rb_live_kick(ava1_job_t *j) {
     j->rb_th_n = n; /* written by the job thread only; job_destroy reads it after joining that thread */
     pthread_cond_broadcast(&j->rb_cv);
     pthread_mutex_unlock(&j->mu);
-    fprintf(stderr, "[ava1] job %02x%02x%02x%02x: read-back: %u threads read large files back as they arrive\n", j->id[0],
-            j->id[1], j->id[2], j->id[3], n);
+    fprintf(stderr,
+            "[ava1] job %02x%02x%02x%02x: read-back: %u threads read large files back as they arrive (the second when "
+            "%llu MiB behind), in pieces of %llu-%llu MiB at least %llu MiB behind the writes\n",
+            j->id[0], j->id[1], j->id[2], j->id[3], n, (unsigned long long)(rb_pace_hi() / 2 >> 20),
+            (unsigned long long)(j->rb_min >> 20), (unsigned long long)(rb_piece_max(j) >> 20),
+            (unsigned long long)(j->rb_lagb >> 20));
 }
 
 /* ---- pacing ----
@@ -3520,7 +3629,8 @@ static void rb_live_kick(ava1_job_t *j) {
  * have with the writes slowed to the pace of the reads.
  *
  * So once the read-back is more than ava1_apply_rb_pace_bytes behind what the batches have made durable
- * (its lag: what rb_todo holds of the files it may read now), the job holds back the credit it frees until
+ * (its lag: what rb_todo holds of the files it may read now, behind their cutoffs: rb_lag_all; the
+ * summary's "behind the writes" counts all of rb_todo), the job holds back the credit it frees until
  * the lag is down to half that. The sender then sends no more than its window (the bytes in flight still
  * land) and the read-back catches up; the job ends at about the time its slower half (the writes or the
  * reads) would, with at most about the lag left to read after its last byte. Nothing about what is read
@@ -3537,18 +3647,6 @@ static uint64_t rb_pace_hi(void) {
     return b ? b : AVA1_READBACK_PACE_BYTES;
 }
 
-/* Caller holds j->mu. Bytes made durable that the live read-back may read now and has not read yet (its reads
- * in flight included). */
-static uint64_t rb_lag(const ava1_job_t *j) {
-    uint64_t lag = j->rb_live_inflight;
-    uint32_t k, n = j->lfl_all ? j->m.n : j->lfl_n;
-    for (k = 0; k < n; k++) {
-        uint32_t id = j->lfl_all ? k : j->lfl[k];
-        if (rb_live_file(j, id)) lag += ava1_rset_covered(&j->lf[id]->rb_todo);
-    }
-    return lag;
-}
-
 /* Moves with every read-back read that finishes, live or at a commit. */
 static uint64_t rb_reads_done(const ava1_job_t *j) {
     return __atomic_load_n(&j->rb_read_us, __ATOMIC_RELAXED) + __atomic_load_n(&j->rb_live_reads, __ATOMIC_RELAXED);
@@ -3561,15 +3659,15 @@ static void rb_pace_end(ava1_job_t *j, uint64_t now) {
 
 /* Job thread, j->mu held, every tick: takes or lets go of the hold. */
 static void rb_pace(ava1_job_t *j, uint64_t now) {
-    uint64_t hi = rb_pace_hi(), lag;
+    uint64_t hi = rb_pace_hi(), lag, all = 0;
     uint32_t stuck = __atomic_load_n(&ava1_apply_rb_pace_stuck_ms, __ATOMIC_RELAXED);
     if (!stuck) stuck = AVA1_READBACK_PACE_STUCK_MS;
     if (!j->readback || !j->rb_th_n || !j->lf || !rb_live_on(j)) {
         if (j->rb_pacing) rb_pace_end(j, now);
         return;
     }
-    lag = rb_lag(j);
-    if (lag > j->rb_lag_max) __atomic_store_n(&j->rb_lag_max, lag, __ATOMIC_RELAXED);
+    lag = rb_lag_all(j, &all); /* what it holds back on purpose (rb_lagb) does not count */
+    if (all > j->rb_lag_max) __atomic_store_n(&j->rb_lag_max, all, __ATOMIC_RELAXED);
     if (!j->rb_pacing) {
         if (lag > hi && now >= j->rb_pace_off_until_ms) {
             __atomic_add_fetch(&ava1_apply_rb_pace_holds_all, 1, __ATOMIC_RELAXED);

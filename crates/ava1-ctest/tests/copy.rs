@@ -1247,6 +1247,7 @@ async fn a_cancelled_overwrite_copy_leaves_no_part_file_and_no_user_file_lost() 
 extern "C" {
     fn ava1_test_rb_pace(bytes: u64, stuck_ms: u32, delay_ms: u32);
     fn ava1_test_rb_pace_holds_all() -> u64;
+    fn ava1_test_rb_live(min: u64, lag: u64);
 }
 
 /// A copy with the read-back whose reads are slower than its writes: the reader waits while the job
@@ -1270,7 +1271,10 @@ async fn a_copy_waits_for_a_read_back_that_falls_behind_and_lands_whole() {
         0,
     );
     let holds0 = unsafe { ava1_test_rb_pace_holds_all() };
-    unsafe { ava1_test_rb_pace(4 << 20, 60_000, 300) };
+    unsafe {
+        ava1_test_rb_pace(4 << 20, 60_000, 300);
+        ava1_test_rb_live(0, 0); // every durable range at once: the read-back falls behind at once
+    }
     let s = connect(&srv.addr(), me, mine, "rust", calm())
         .await
         .unwrap();
@@ -1287,7 +1291,10 @@ async fn a_copy_waits_for_a_read_back_that_falls_behind_and_lands_whole() {
         0
     );
     let st = wait_finished(&s, job).await;
-    unsafe { ava1_test_rb_pace(0, 0, 0) };
+    unsafe {
+        ava1_test_rb_pace(0, 0, 0);
+        ava1_test_rb_live(u64::MAX, u64::MAX);
+    }
     assert_eq!(st.state, Some(1), "{:?}", st.current);
     assert!(
         std::fs::read(d.join("data/big.bin")).unwrap() == big,

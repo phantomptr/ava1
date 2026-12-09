@@ -3,6 +3,27 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## 1.0.17
+
+C library:
+
+- Read-back while a file arrives reads in large pieces (ps5upload issue #986). With `JF_READBACK`, an
+  upload to a PS5's internal SSD fell from ~178 to ~161 MB/s and swung between 80 and 200 MB/s: six
+  threads each read back every ~3 MiB range a sync batch had just made durable, right behind the
+  writes, at ~36 MB/s a thread, and those small reads cost the drive more than they read. Now a
+  live read takes a file's durable bytes only once at least 32 MiB of them in a row (up to 64 MiB)
+  lie at least 256 MiB behind the file's write front, and what is left once the front reaches the
+  file's end at once. One thread reads; a second joins only while the read-back is more than half
+  its pacing lag (512 MiB) behind. The rest of a file after its last byte is read by its commit in
+  parallel stripes, now of 64 MiB (was 256 MiB), so the ~256 MiB left behind reads in four. Every
+  group is still read back from the drive after it was made durable and compared, as before.
+- Pacing counts only what the read-back fell behind beyond what it leaves there on purpose, so a
+  file's end does not hold the data back. The end-of-job line gives the live reads' average size
+  ("N reads of X MiB on average"), and the start line the piece sizes.
+- Runtime knobs: `ava1_readback_min_bytes` and `ava1_readback_lag_bytes`, or the environment
+  variables `AVA1_READBACK_MIN_MIB` and `AVA1_READBACK_LAG_MIB` (decimal MiB), read when a job's
+  read-back starts. 0 and 0 read every durable range at once, as before. Not tested on a PS5 yet.
+
 ## 1.0.16
 
 C library:
