@@ -5,6 +5,22 @@ see [README](README.md#versions).
 
 ## Unreleased
 
+C library:
+
+- PS5: the reopen after preallocation (1.0.14) no longer fails a job (ps5upload issue #1178). On some
+  consoles every file of 1 GiB or more to an exFAT USB drive failed about 2.5 s in with EIO, and the
+  preallocated part file stayed behind at full size, so the next try failed its space check. Now the
+  open is tried three times; a file with the same device, inode and size is accepted even when its
+  change or modification time differs (exFAT keeps coarse times), with a log line; one that cannot
+  be opened is removed and made again on the descriptor that keeps it (as before 1.0.14). Only
+  another file under its name (a different inode or size) still fails the file, and any failure
+  removes the part file, which holds nothing yet. The file's log line names its filesystem (read
+  before the close) and what happened: open() errno and tries, or which field differed. New test
+  hook `AVA1_HOOK_PREALLOC_REMAKE` (16).
+- The reopen has a runtime off switch: `ava1_prealloc_reopen_on = 0`, or the environment variable
+  `AVA1_PREALLOC_REOPEN=0` (also `off`, `no`). The build's `AVA1_PREALLOC_REOPEN_OFF_FLAG` file still
+  works.
+
 ## 1.0.15
 
 Unfinished uploads (ps5upload issue #1120):

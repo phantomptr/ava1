@@ -847,54 +847,135 @@ uint32_t ava1_prealloc_reopen_wait_ms = AVA1_PREALLOC_REOPEN_WAIT_MS;
  * 23 MB/s, while the same file opened again after its preallocation kept full speed to the end.
  * Batch fsyncs alone (every 64 MiB here) do not stop it. So, before any data is written: fsync, close,
  * wait, open the same path again (no O_CREAT, no O_TRUNC) and check it is the same file at the same
- * size. Nothing has been written yet, so nothing can be lost or resumed at a wrong offset. *fdp is
- * replaced; 0, or an errno with *fdp closed (-1). Job mutex not held. */
-/* Whether two stats are the same file, unchanged: device, inode and size alone are not enough, as
- * a file deleted and made again can get the same inode number back at once (Linux does), so the
- * change and modification times must match too. */
-static int same_unchanged_file(const struct stat *a, const struct stat *b) {
-    if (a->st_dev != b->st_dev || a->st_ino != b->st_ino || a->st_size != b->st_size) return 0;
-#if defined(__APPLE__)
-    return a->st_ctimespec.tv_sec == b->st_ctimespec.tv_sec && a->st_ctimespec.tv_nsec == b->st_ctimespec.tv_nsec &&
-           a->st_mtimespec.tv_sec == b->st_mtimespec.tv_sec && a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec;
-#else
-    return a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec &&
-           a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
-#endif
+ * size. Nothing has been written yet, so nothing can be lost or resumed at a wrong offset.
+ *
+ * Issue #1178 (ps5upload): on some consoles that reopen failed with EIO on every large file and the
+ * job died, leaving the preallocated part file behind at full size. The reopen is only a speed fix,
+ * so it never fails a job on its own any more (see prealloc_reopen). */
+
+/* Opens of the closed part file before falling back, and the most wait between two of them. */
+#define PREALLOC_REOPEN_TRIES 3
+#define PREALLOC_REOPEN_RETRY_MS 500u
+
+/* The reopen's runtime switch (ava1_apply.h). */
+int ava1_prealloc_reopen_on = 1;
+
+static int prealloc_reopen_switched_on(void) {
+    const char *v;
+    if (!__atomic_load_n(&ava1_prealloc_reopen_on, __ATOMIC_RELAXED)) return 0;
+    v = getenv("AVA1_PREALLOC_REOPEN");
+    return !(v && (strcmp(v, "0") == 0 || strcmp(v, "off") == 0 || strcmp(v, "no") == 0));
 }
 
-static int prealloc_reopen(ava1_job_t *j, uint32_t id, const char *path, int *fdp) {
+#if defined(__APPLE__)
+#define ST_CTIME(s) ((s)->st_ctimespec)
+#define ST_MTIME(s) ((s)->st_mtimespec)
+#else
+#define ST_CTIME(s) ((s)->st_ctim)
+#define ST_MTIME(s) ((s)->st_mtim)
+#endif
+
+static int same_time(struct timespec x, struct timespec y) { return x.tv_sec == y.tv_sec && x.tv_nsec == y.tv_nsec; }
+
+/* The fallback when the closed part file cannot be opened again: make it anew and keep the
+ * descriptor that preallocated it, as before 1.0.14 (slower on the PS5's exFAT, but it works).
+ * Nothing has been written to the old one. 0 with *fdp open, or an errno with *fdp -1. */
+static int prealloc_remake(ava1_job_t *j, uint32_t id, const char *path, uint64_t size, int *fdp) {
+    const char *how = "";
+    int fd, err;
+    *fdp = -1;
+    HOOK(j, AVA1_HOOK_PREALLOC_REMAKE, id);
+    if (ava1_apply_fault && (err = ava1_apply_fault(j, AVA1_HOOK_PREALLOC_REMAKE, id)) != 0) return err; /* tests */
+    if (unlink(path) != 0 && errno != ENOENT) return errno;
+    fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return errno;
+    if ((err = ava1_platform_preallocate(fd, size, &how)) != 0) {
+        close(fd);
+        return err;
+    }
+    *fdp = fd;
+    return 0;
+}
+
+/* *fdp (the descriptor that preallocated the part file) is replaced. `why` gets what happened, for
+ * the file's log line. 0, or an errno with *fdp closed (-1): the caller then removes the part file.
+ * *reopened: 1 opened again (the times may differ, see below), 2 made again by prealloc_remake.
+ * Job mutex not held. */
+static int prealloc_reopen(ava1_job_t *j, uint32_t id, const char *path, uint64_t size, int *fdp, int *reopened,
+                           char *why, size_t cap) {
     struct stat a, b;
-    int fd = *fdp, err;
-    if ((err = ava1_fsync_retry(fd, stopping_cb, j, NULL)) != 0) goto fail_open;
+    int fd = *fdp, err = 0, tries = 0;
+    uint32_t ms = __atomic_load_n(&ava1_prealloc_reopen_wait_ms, __ATOMIC_RELAXED);
+    *reopened = 0;
+    if ((err = ava1_fsync_retry(fd, stopping_cb, j, NULL)) != 0) {
+        snprintf(why, cap, "; syncing it before the reopen failed: %s", strerror(err));
+        goto fail_open;
+    }
     if (fstat(fd, &a) != 0) { /* after the sync: what the drive holds when it is closed */
         err = errno;
+        snprintf(why, cap, "; fstat before the reopen failed: %s", strerror(err));
         goto fail_open;
     }
     *fdp = -1;
-    if (close(fd) != 0 && errno != EINTR) return errno; /* the descriptor is gone either way */
-    {
-        uint32_t ms = __atomic_load_n(&ava1_prealloc_reopen_wait_ms, __ATOMIC_RELAXED);
-        if (ms) ava1_platform_sleep_ms(ms); /* the wait that worked on the reporter's console */
+    if (close(fd) != 0 && errno != EINTR) {
+        err = errno; /* the descriptor is gone either way */
+        snprintf(why, cap, "; closing it for the reopen failed: %s", strerror(err));
+        return err;
     }
-    HOOK(j, AVA1_HOOK_PREALLOC_REOPEN, id);
-    if (ava1_apply_fault && (err = ava1_apply_fault(j, AVA1_HOOK_PREALLOC_REOPEN, id)) != 0) return err; /* tests */
-    fd = open(path, O_RDWR | O_NOFOLLOW);
-    if (fd < 0) return errno;
-    if (fstat(fd, &b) != 0) {
-        err = errno;
-        goto fail_open;
+    if (ms) ava1_platform_sleep_ms(ms); /* the wait that worked on the reporter's console */
+    fd = -1;
+    while (tries < PREALLOC_REOPEN_TRIES) {
+        if (tries++ && ms) ava1_platform_sleep_ms(ms < PREALLOC_REOPEN_RETRY_MS ? ms : PREALLOC_REOPEN_RETRY_MS);
+        HOOK(j, AVA1_HOOK_PREALLOC_REOPEN, id);
+        err = ava1_apply_fault ? ava1_apply_fault(j, AVA1_HOOK_PREALLOC_REOPEN, id) : 0; /* tests: open() fails */
+        if (!err && (fd = open(path, O_RDWR | O_NOFOLLOW)) < 0) err = errno;
+        if (!err && fstat(fd, &b) != 0) {
+            err = errno;
+            close(fd);
+            fd = -1;
+        }
+        if (!err) break;
     }
-    /* Someone replaced or changed the file between the close and the open: never write into that. */
-    if (!same_unchanged_file(&a, &b)) {
+    if (err) {
+        int n = snprintf(why, cap, "; opening it again failed %d times (errno %d, %s)", tries, err, strerror(err));
+        if ((err = prealloc_remake(j, id, path, size, fdp)) != 0) {
+            if (n >= 0 && (size_t)n < cap)
+                snprintf(why + n, cap - (size_t)n, ", and making it again failed: %s", strerror(err));
+            return err;
+        }
+        if (n >= 0 && (size_t)n < cap) snprintf(why + n, cap - (size_t)n, ", so it was made again and kept open");
+        *reopened = 2;
+        return 0;
+    }
+    /* Another file under its name (replaced between the close and the open): never write into it. */
+    if (a.st_dev != b.st_dev || a.st_ino != b.st_ino) {
+        snprintf(why, cap, "; another file took its name (inode %llu, was %llu): refused",
+                 (unsigned long long)b.st_ino, (unsigned long long)a.st_ino);
         err = EIO;
         goto fail_open;
     }
+    if (a.st_size != b.st_size) {
+        snprintf(why, cap, "; its size changed while closed (%lld, was %lld): refused", (long long)b.st_size,
+                 (long long)a.st_size);
+        err = EIO;
+        goto fail_open;
+    }
+    /* Same device, inode and size. The times were a guard against a file deleted and made again under the
+     * same inode number; exFAT keeps coarse times and a driver may report others after a close, so a
+     * difference alone is logged and accepted (nothing has been written yet). */
+    if (!same_time(ST_CTIME(&a), ST_CTIME(&b)) || !same_time(ST_MTIME(&a), ST_MTIME(&b)))
+        snprintf(why, cap, "; opened again (try %d) with other times (%s%s%s), same device, inode and size: accepted",
+                 tries, same_time(ST_CTIME(&a), ST_CTIME(&b)) ? "" : "ctime",
+                 !same_time(ST_CTIME(&a), ST_CTIME(&b)) && !same_time(ST_MTIME(&a), ST_MTIME(&b)) ? " and " : "",
+                 same_time(ST_MTIME(&a), ST_MTIME(&b)) ? "" : "mtime");
+    else if (tries > 1)
+        snprintf(why, cap, "; opened again on try %d", tries);
     *fdp = fd;
+    *reopened = 1;
     __atomic_add_fetch(&j->pre_reopens, 1, __ATOMIC_RELAXED);
     return 0;
 fail_open:
-    close(fd);
+    if (fd >= 0) close(fd);
     *fdp = -1;
     return err;
 }
@@ -921,6 +1002,7 @@ static int lfile_open_fds(ava1_job_t *j, uint32_t id, int create, int *fdp, int 
          * from 60 to 2-3 MiB/s under dirty-buffer throttling"): keep it, and keep ENOSPC first. */
         uint64_t t0, dt, reopen_ms = 0;
         const char *how = "fault";
+        char fs[32] = "", why[192] = "";
         int rc, reopened = 0;
         HOOK(j, AVA1_HOOK_PREALLOC, id);
         t0 = mono_us();
@@ -935,31 +1017,39 @@ static int lfile_open_fds(ava1_job_t *j, uint32_t id, int create, int *fdp, int 
             fprintf(stderr, "[ava1] job %02x%02x%02x%02x: preallocation on this drive is slow (%llu ms for %llu MiB)\n",
                     j->id[0], j->id[1], j->id[2], j->id[3], (unsigned long long)(dt / 1000u),
                     (unsigned long long)(e->size >> 20));
+        if (e->size >= PREALLOC_LOG_MIN) ava1_platform_fs_type(fd, fs, sizeof fs); /* before the reopen closes fd */
         if (rc == 0) {
             uint64_t min = __atomic_load_n(&ava1_test_prealloc_reopen_min, __ATOMIC_RELAXED);
-            if (min ? e->size >= min : e->size >= PREALLOC_REOPEN_MIN && ava1_platform_reopen_after_prealloc(fd)) {
+            if ((min ? e->size >= min : e->size >= PREALLOC_REOPEN_MIN && ava1_platform_reopen_after_prealloc(fd)) &&
+                prealloc_reopen_switched_on()) {
                 uint64_t t1 = mono_us();
-                err = prealloc_reopen(j, id, path, &fd);
+                if (!fs[0]) ava1_platform_fs_type(fd, fs, sizeof fs);
+                err = prealloc_reopen(j, id, path, e->size, &fd, &reopened, why, sizeof why);
                 reopen_ms = (mono_us() - t1) / 1000u;
-                reopened = err ? -1 : 1;
+                if (err) reopened = -1;
             }
         }
         /* Issue #1049: what a large file's drive did, so a slow copy's report says it. A few lines per job. */
         if (e->size >= PREALLOC_LOG_MIN && __atomic_add_fetch(&j->pre_logged, 1, __ATOMIC_RELAXED) <= PREALLOC_LOG_MAX) {
-            char fs[32] = "", after[96] = "";
-            if (fd >= 0) ava1_platform_fs_type(fd, fs, sizeof fs);
-            if (reopened > 0)
+            char after[64] = "";
+            if (reopened == 1)
                 snprintf(after, sizeof after, "; synced, closed and opened again in %llu ms", (unsigned long long)reopen_ms);
-            else if (reopened < 0)
-                snprintf(after, sizeof after, "; opening it again failed after %llu ms: %s", (unsigned long long)reopen_ms,
-                         strerror(err));
-            fprintf(stderr, "[ava1] job %02x%02x%02x%02x: file %u, %llu MiB, on %s: preallocated by %s in %llu ms (%s)%s\n",
+            else if (reopened == 2 || reopened < 0)
+                snprintf(after, sizeof after, "; the reopen took %llu ms", (unsigned long long)reopen_ms);
+            fprintf(stderr, "[ava1] job %02x%02x%02x%02x: file %u, %llu MiB, on %s: preallocated by %s in %llu ms (%s)%s%s\n",
                     j->id[0], j->id[1], j->id[2], j->id[3], (unsigned)id, (unsigned long long)(e->size >> 20),
                     fs[0] ? fs : "an unknown filesystem", how, (unsigned long long)(dt / 1000u), rc ? strerror(rc) : "ok",
-                    after);
+                    after, why);
+        } else if (why[0]) { /* past the cap: a retry, a fallback or a failure still gets a line */
+            fprintf(stderr, "[ava1] job %02x%02x%02x%02x: file %u on %s%s\n", j->id[0], j->id[1], j->id[2], j->id[3],
+                    (unsigned)id, fs[0] ? fs : "an unknown filesystem", why);
         }
         if (rc == ENOSPC || reopened < 0) {
             if (fd >= 0) close(fd);
+            /* Issue #1178 (ps5upload): nothing was written to it, and left at full size it would fail the
+             * next try's space check. Best effort. */
+            if (reopened < 0 && unlink(path) != 0 && errno != ENOENT) {
+            }
             return rc == ENOSPC ? ENOSPC : err;
         }
     }
