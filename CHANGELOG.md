@@ -13,8 +13,8 @@ C library:
   open is tried three times; a file with the same device, inode and size is accepted even when its
   change or modification time differs (exFAT keeps coarse times), with a log line; one that cannot
   be opened is removed and made again on the descriptor that keeps it (as before 1.0.14). Only
-  another file under its name (a different inode or size) still fails the file, and any failure
-  removes the part file, which holds nothing yet. The file's log line names its filesystem (read
+  another file under its name (a different inode or size) still fails the file, and is left
+  alone; any other failure removes the part file, which holds nothing yet. The file's log line names its filesystem (read
   before the close) and what happened: open() errno and tries, or which field differed. New test
   hook `AVA1_HOOK_PREALLOC_REMAKE` (16).
 - The reopen has a runtime off switch: `ava1_prealloc_reopen_on = 0`, or the environment variable
