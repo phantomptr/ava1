@@ -237,6 +237,7 @@ fn a_part_file_replaced_while_closed_is_never_written_into() {
     assert_ne!(st, -1, "the job hung: {}", job.events());
     assert_eq!(job.prealloc_reopens(), 0);
     assert!(!t.join("dest/y.bin").exists());
+    // The file that took the part file's name is not ours: it is never removed.
     let left = big_files(&t, d.len() as u64);
-    assert!(left.is_empty(), "left behind: {left:?}");
+    assert_eq!(left.len(), 1, "the other file must stay: {left:?}");
 }

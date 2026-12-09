@@ -900,6 +900,7 @@ static int prealloc_remake(ava1_job_t *j, uint32_t id, const char *path, uint64_
 /* *fdp (the descriptor that preallocated the part file) is replaced. `why` gets what happened, for
  * the file's log line. 0, or an errno with *fdp closed (-1): the caller then removes the part file.
  * *reopened: 1 opened again (the times may differ, see below), 2 made again by prealloc_remake.
+ * -2: refused, another file (or a changed one) holds the name now; it is not ours to remove.
  * Job mutex not held. */
 static int prealloc_reopen(ava1_job_t *j, uint32_t id, const char *path, uint64_t size, int *fdp, int *reopened,
                            char *why, size_t cap) {
@@ -951,12 +952,14 @@ static int prealloc_reopen(ava1_job_t *j, uint32_t id, const char *path, uint64_
     if (a.st_dev != b.st_dev || a.st_ino != b.st_ino) {
         snprintf(why, cap, "; another file took its name (inode %llu, was %llu): refused",
                  (unsigned long long)b.st_ino, (unsigned long long)a.st_ino);
+        *reopened = -2; /* not ours any more: the caller must not remove it */
         err = EIO;
         goto fail_open;
     }
     if (a.st_size != b.st_size) {
         snprintf(why, cap, "; its size changed while closed (%lld, was %lld): refused", (long long)b.st_size,
                  (long long)a.st_size);
+        *reopened = -2; /* changed by someone else while closed: leave it alone */
         err = EIO;
         goto fail_open;
     }
@@ -1026,7 +1029,7 @@ static int lfile_open_fds(ava1_job_t *j, uint32_t id, int create, int *fdp, int 
                 if (!fs[0]) ava1_platform_fs_type(fd, fs, sizeof fs);
                 err = prealloc_reopen(j, id, path, e->size, &fd, &reopened, why, sizeof why);
                 reopen_ms = (mono_us() - t1) / 1000u;
-                if (err) reopened = -1;
+                if (err && reopened != -2) reopened = -1;
             }
         }
         /* Issue #1049: what a large file's drive did, so a slow copy's report says it. A few lines per job. */
@@ -1048,8 +1051,7 @@ static int lfile_open_fds(ava1_job_t *j, uint32_t id, int create, int *fdp, int 
             if (fd >= 0) close(fd);
             /* Issue #1178 (ps5upload): nothing was written to it, and left at full size it would fail the
              * next try's space check. Best effort. */
-            if (reopened < 0 && unlink(path) != 0 && errno != ENOENT) {
-            }
+            if (reopened == -1) (void)unlink(path); /* only our own part file; never one that took its name */
             return rc == ENOSPC ? ENOSPC : err;
         }
     }
