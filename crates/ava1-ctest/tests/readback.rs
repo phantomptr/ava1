@@ -34,6 +34,7 @@ extern "C" {
     fn ava1_test_status_readback_left() -> u64;
     fn ava1_test_rb_pace(bytes: u64, stuck_ms: u32, delay_ms: u32);
     fn ava1_test_rb_pace_stats(out: *mut u64);
+    fn ava1_test_rb_live(min: u64, lag: u64);
 }
 
 /// [0] paced now, [1] holds taken, [2] ms held, [3] holds let go with no read finishing, [4] the largest
@@ -156,6 +157,7 @@ impl Drop for Knobs {
             ava1_test_hold_batch_synced(0);
             ava1_test_apply_hold(0);
             ava1_test_rb_pace(0, 0, 0);
+            ava1_test_rb_live(0, 0);
         }
     }
 }
@@ -1170,4 +1172,166 @@ fn a_read_back_that_keeps_up_never_holds_the_data() {
     assert_eq!(std::fs::read(root.join("big.bin")).unwrap(), d);
     let p = pace_stats();
     assert_eq!((p[1], p[2]), (0, 0), "{p:?}");
+}
+
+/// #986: the live read-back reads in large pieces. It waits until enough durable bytes in a row (the
+/// smallest piece) lie far enough behind the write front (the lag), so a file is read back in about
+/// size / smallest piece reads, not one read per range a batch handed over; and it reads nothing within
+/// the lag of the front until that reaches the file's end. Every byte is still read back once.
+#[test]
+fn a_file_is_read_back_live_in_few_large_pieces() {
+    let _k = Knobs;
+    let t = tmp("pieces");
+    let root = t.join("dest");
+    std::fs::create_dir_all(&root).unwrap();
+    let d = data(96 * G + 5, 25);
+    let size = d.len() as u64;
+    let m = Manifest {
+        entries: vec![file("big.bin", size)],
+    };
+    let job = CApplyJob::begin(&t.join("jobs"), &root, gen::JF_READBACK, &m, 0);
+    unsafe { ava1_test_rb_live(4 * GROUP, 16 * GROUP) };
+    // 64 groups in order, two at a time, each pair made durable by a batch of its own: the batches hand
+    // over 32 small ranges (one read each, before 1.0.17)
+    for w in 0..32usize {
+        send_groups(&job, 0, &d, &[2 * w, 2 * w + 1]);
+        wait_until("the pair durable", 10_000, || rb_stats()[9] > w as u64);
+    }
+    assert!(rb_stats()[9] >= 32, "{:?}", rb_stats());
+    // the front is at 64 MiB, so the read-back may read up to 48 MiB: all of it but a piece too small
+    wait_until("the live read-back up to its lag", 10_000, || {
+        rb_stats()[0] >= 44 * GROUP
+    });
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let st = rb_stats();
+    assert!(
+        st[0] <= 48 * GROUP,
+        "read within the lag of the front: {st:?}"
+    );
+    for g in 64..97usize {
+        let t0 = std::time::Instant::now();
+        while job.try_chunk(0, (g * G) as u64, &d[g * G..((g + 1) * G).min(d.len())]) != 0 {
+            assert!(t0.elapsed().as_secs() < 30, "the budget never freed");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    job.root(0, *blake3::hash(&d).as_bytes());
+    assert_eq!(job.wait(30_000), 0, "{}", job.events());
+    assert_eq!(std::fs::read(root.join("big.bin")).unwrap(), d);
+    let st = rb_stats();
+    assert_eq!(st[0] + st[1], size, "every byte once, the end too: {st:?}");
+    assert_eq!((st[2], st[3]), (1, 0), "{st:?}");
+    assert!(
+        st[7] <= size / (4 * GROUP) + 3,
+        "{} live reads for {} MiB: {st:?}",
+        st[7],
+        size >> 20
+    );
+    assert!(st[7] * 2 <= st[9], "a read per range handed over: {st:?}");
+    // every live read holds the smallest piece but the one before the cutoff and the file's last
+    assert!(
+        st[7] <= 2 || st[0] >= (st[7] - 2) * 4 * GROUP,
+        "small live reads: {st:?}"
+    );
+    let line = summary();
+    assert!(line.contains("MiB on average"), "{line}");
+}
+
+/// A writer that stops before the front is the lag ahead of anything durable: nothing is read live and
+/// nothing waits for the read-back (no hold, no hang); once the rest arrives, the whole file is read back,
+/// its end included. With the library's own sizes (a file smaller than the lag).
+#[test]
+fn a_writer_that_stalls_before_the_lag_is_reached_holds_nothing_and_the_file_is_read_back_whole() {
+    let _k = Knobs;
+    let t = tmp("stall");
+    let root = t.join("dest");
+    std::fs::create_dir_all(&root).unwrap();
+    let d = data(24 * G + 7, 26);
+    let size = d.len() as u64;
+    let m = Manifest {
+        entries: vec![file("big.bin", size)],
+    };
+    let job = CApplyJob::begin(&t.join("jobs"), &root, gen::JF_READBACK, &m, 0);
+    unsafe {
+        ava1_test_rb_live(u64::MAX, u64::MAX);
+        ava1_test_rb_pace(2 * GROUP, 300, 0); // a hold would show at once
+    }
+    send_groups(&job, 0, &d, &(0..20).collect::<Vec<_>>());
+    wait_until("the groups durable", 10_000, || rb_stats()[9] >= 1);
+    std::thread::sleep(std::time::Duration::from_millis(800)); // the writer stalls
+    let st = rb_stats();
+    assert_eq!(
+        (st[0], st[4], st[7]),
+        (0, 0, 0),
+        "nothing read live: {st:?}"
+    );
+    let p = pace_stats();
+    assert_eq!((p[0], p[1]), (0, 0), "no hold: {p:?}");
+    assert!(p[4] >= 20 * GROUP, "the lag counts what waits: {p:?}");
+    send_groups(&job, 0, &d, &(20..25).collect::<Vec<_>>());
+    job.root(0, *blake3::hash(&d).as_bytes());
+    assert_eq!(job.wait(10_000), 0, "{}", job.events());
+    assert_eq!(std::fs::read(root.join("big.bin")).unwrap(), d);
+    let st = rb_stats();
+    assert_eq!(st[0] + st[1], size, "every byte once: {st:?}");
+    assert_eq!((st[2], st[3]), (1, 0), "{st:?}");
+}
+
+/// A byte changed on the drive in the middle of a file read back in large pieces is found, and the file
+/// is sent again.
+#[test]
+fn a_byte_changed_mid_file_is_found_by_the_large_piece_read_back() {
+    let _k = Knobs;
+    let t = tmp("pieces-bad");
+    let root = t.join("dest");
+    std::fs::create_dir_all(&root).unwrap();
+    let d = data(40 * G + 3, 27);
+    let m = Manifest {
+        entries: vec![file("big.bin", d.len() as u64)],
+    };
+    let job = CApplyJob::begin(&t.join("jobs"), &root, gen::JF_READBACK, &m, 0);
+    unsafe {
+        ava1_test_rb_live(4 * GROUP, 8 * GROUP);
+        ava1_test_rb_corrupt(1, 13 * GROUP + 5);
+    }
+    send_large_paced(&job, 0, &d);
+    job.wait_event("retry 0 1", 10_000);
+    assert_eq!(rb_stats()[3], 1);
+    assert!(!root.join("big.bin").exists(), "nothing was committed");
+    send_large_paced(&job, 0, &d);
+    assert_eq!(job.wait(10_000), 0, "{}", job.events());
+    assert_eq!(std::fs::read(root.join("big.bin")).unwrap(), d);
+}
+
+/// The piece sizes can be set without a rebuild: AVA1_READBACK_MIN_MIB and AVA1_READBACK_LAG_MIB win over
+/// the library's own, read when a job's read-back starts. 0 and 0 read every durable range at once.
+#[test]
+fn the_environment_sets_the_live_read_back_piece_sizes() {
+    struct Env;
+    impl Drop for Env {
+        fn drop(&mut self) {
+            std::env::remove_var("AVA1_READBACK_MIN_MIB");
+            std::env::remove_var("AVA1_READBACK_LAG_MIB");
+        }
+    }
+    let _k = Knobs;
+    let _e = Env;
+    let t = tmp("env");
+    let root = t.join("dest");
+    std::fs::create_dir_all(&root).unwrap();
+    let d = data(12 * G + 9, 28);
+    let m = Manifest {
+        entries: vec![file("big.bin", d.len() as u64)],
+    };
+    let job = CApplyJob::begin(&t.join("jobs"), &root, gen::JF_READBACK, &m, 0);
+    unsafe { ava1_test_rb_live(u64::MAX, u64::MAX) }; // 32 MiB pieces 256 MiB behind: none in this file
+    std::env::set_var("AVA1_READBACK_MIN_MIB", "0");
+    std::env::set_var("AVA1_READBACK_LAG_MIB", "0");
+    send_groups(&job, 0, &d, &(0..8).collect::<Vec<_>>());
+    wait_until("the live read-back", 10_000, || rb_stats()[0] == 8 * GROUP);
+    send_groups(&job, 0, &d, &(8..13).collect::<Vec<_>>());
+    job.root(0, *blake3::hash(&d).as_bytes());
+    assert_eq!(job.wait(10_000), 0, "{}", job.events());
+    let st = rb_stats();
+    assert_eq!(st[0] + st[1], d.len() as u64, "{st:?}");
 }

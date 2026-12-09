@@ -17,10 +17,12 @@
 /* JnlOpen.staged: bit 0 = staged under <root>.ava-part; bit 1 = the receiver created the
  * empty <root> as its lock (SPEC.md §11.6), so an empty <root> on resume is its own. */
 #define AVA1_STAGED_HELD 2
-/* JF_READBACK: threads per job that read large files back while they arrive (SPEC.md §13.5). An 8 MiB
- * read from a PS5's drive (not its cache) runs at ~26-30 MiB/s per thread (8 threads: ~211 MiB/s), so six
- * give ~150 MiB/s, twice a 65 MiB/s upload, with the drive also taking the writes. */
-#define AVA1_READBACK_THREADS 6
+/* JF_READBACK: threads per job that read large files back while they arrive (SPEC.md §13.5). The first
+ * reads whenever a large enough piece is ready; the second only while the read-back is more than half the
+ * pacing lag behind. Six threads of small reads beside the writes cost a PS5's SSD more than they read
+ * (ps5upload issue #986: ~3 MiB a read, ~36 MB/s a thread, and the writes slowed); one thread of large
+ * reads costs less, and what is left after a file's last byte its commit reads in parallel stripes, fast. */
+#define AVA1_READBACK_THREADS 2
 
 typedef struct ava1_job ava1_job_t;
 /* Where a job's outgoing messages go: a session (network jobs) or a recorder (local, tests).
@@ -245,6 +247,7 @@ struct ava1_job {
      * durable range of a large file, joined by job_destroy. They wait on rb_cv, which each batch signals. */
     pthread_t rb_th[AVA1_READBACK_THREADS];
     uint32_t rb_th_n;
+    uint64_t rb_min, rb_lagb;        /* the live reads' smallest piece and lag behind the write front (set at their start) */
     pthread_cond_t rb_cv;
     uint32_t rb_live_run;            /* live reads in flight (under mu): ava1_apply_quiesce waits for none */
     uint64_t rb_live_inflight;       /* ... and their bytes (under mu): part of the read-back's lag (pacing) */
