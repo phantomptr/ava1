@@ -138,13 +138,14 @@ async fn a_download_resumes_from_the_engine_journal() {
     let d = dir("dl-resume");
     let f = d.join("console/big.bin");
     std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-    std::fs::write(
-        &f,
-        (0..(512 << 20))
-            .map(|i| (i * 13) as u8)
-            .collect::<Vec<u8>>(),
-    )
-    .unwrap();
+    // Big enough that the cancel below comes before its end, however fast the sender is.
+    let mut big: Vec<u8> = (0..(1u32 << 20) + 7)
+        .map(|i| (i.wrapping_mul(13) >> 3) as u8)
+        .collect();
+    big = big.repeat(512);
+    big.truncate(512 << 20);
+    std::fs::write(&f, &big).unwrap();
+    drop(big);
     let (me, mine) = paired_client(&d.join("peers"));
     let srv = CServer::start_data(
         SECRET,
