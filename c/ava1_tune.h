@@ -35,9 +35,9 @@ typedef struct {
      * file, and the job's later ones, live, and the commit reads them with the drive to itself; 2 never reads live. */
     uint32_t rb_defer;
     uint32_t drop_tries; /* give up dropping pages from the cache after this many refusals and no success; 0: never */
-    uint32_t writers;    /* chunks of one file written at once, the lowest offset first; 0: no limit */
-    uint32_t copy_ahead; /* a large file is read by a thread of its own, this many pieces ahead; 0: in turn. 0-8 */
-    uint32_t copy_direct; /* ... with direct I/O where the drive takes it */
+    uint32_t copy_ahead; /* a large file is read by a thread of its own, this many pieces ahead; 0: in turn. 0-8.
+                          * Measured on two PS5s (16 GB): 2 took a USB-to-internal copy from 120 to 94 s; 1 gained nothing (the
+                          * one buffer is held while it is hashed), 3 no more than 2. */
 } ava1_disk_t;
 
 extern ava1_disk_t ava1_disk_defaults;

@@ -1249,7 +1249,7 @@ extern "C" {
     fn ava1_test_rb_pace_holds_all() -> u64;
     fn ava1_test_rb_live(min: u64, lag: u64);
     fn ava1_test_disk(words: *const std::ffi::c_char);
-    fn ava1_test_ahead(direct: i32) -> u64;
+    fn ava1_test_ahead() -> u64;
 }
 
 /// A big file is read by a thread of its own while the pieces before are hashed and written: the copy is the
@@ -1277,14 +1277,14 @@ async fn a_big_file_copies_whole_with_and_without_read_ahead() {
         .unwrap();
     for (n, (words, ahead)) in [
         (c"copy_ahead=3", 1),
-        (c"copy_ahead=1 copy_direct=0", 1),
+        (c"copy_ahead=1", 1),
         (c"copy_ahead=0", 0),
     ]
     .into_iter()
     .enumerate()
     {
         unsafe { ava1_test_disk(words.as_ptr()) };
-        let before = unsafe { ava1_test_ahead(0) };
+        let before = unsafe { ava1_test_ahead() };
         let out = d.join(format!("data/{n}.bin"));
         let flags = gen::JF_SINGLE_FILE | gen::JF_READBACK;
         assert_eq!(
@@ -1301,7 +1301,7 @@ async fn a_big_file_copies_whole_with_and_without_read_ahead() {
         let st = wait_finished(&s, [0xa0 + n as u8; 16]).await;
         assert_eq!(st.state, Some(1), "{words:?}: {:?}", st.current);
         assert!(std::fs::read(&out).unwrap() == big, "{words:?} differs");
-        assert_eq!(unsafe { ava1_test_ahead(0) } - before, ahead, "{words:?}");
+        assert_eq!(unsafe { ava1_test_ahead() } - before, ahead, "{words:?}");
     }
     unsafe { ava1_test_disk(c"".as_ptr()) };
 }

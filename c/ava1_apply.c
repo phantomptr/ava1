@@ -1755,37 +1755,6 @@ static void run_work(ava1_job_t *j, ava1_work_t *w) {
     give_back(j, w->owned_len);
 }
 
-/* The next queued work for a worker, taken off the queue (caller holds j->mu): the head, unless disk.writers limits
- * the chunks of one file written at once. Then a chunk whose file has that many writers is passed over for the
- * work behind it, and of a file's queued chunks the lowest offset goes first. NULL: nothing to start now (a writer
- * that ends wakes the others). Looks at most PICK_MAX deep. */
-#define PICK_MAX 256u
-static ava1_work_t *take_work(ava1_job_t *j) {
-    ava1_work_t *w, *prev = NULL, *best = NULL, *best_prev = NULL;
-    uint32_t looked = 0;
-    if (!(w = j->q_head)) return NULL;
-    if (j->disk.writers) {
-        for (; w && looked < PICK_MAX; prev = w, w = w->next, looked++) {
-            uint32_t k, n = 0;
-            if (best && (w->kind != AVA1_W_CHUNK || w->file_id != best->file_id || w->offset >= best->offset)) continue;
-            if (w->kind == AVA1_W_CHUNK)
-                for (k = 0; k < 16; k++) n += j->w_file[k] == w->file_id;
-            if (n >= j->disk.writers) continue;
-            best = w;
-            best_prev = prev;
-            if (w->kind != AVA1_W_CHUNK) break;
-        }
-        if (!best) return NULL;
-    } else {
-        best = w;
-    }
-    if (best_prev) best_prev->next = best->next;
-    else j->q_head = best->next;
-    if (j->q_tail == best) j->q_tail = best_prev;
-    j->q_len--;
-    return best;
-}
-
 static void *worker_main(void *arg) {
     wctx_t *c = arg;
     ava1_job_t *j = c->j;
@@ -1794,13 +1763,13 @@ static void *worker_main(void *arg) {
     pthread_mutex_lock(&j->mu);
     for (;;) {
         ava1_work_t *w;
-        w = NULL;
-        while (!j->stopping && (idx >= j->want_workers || !(w = take_work(j)))) pthread_cond_wait(&j->cv, &j->mu);
-        if (j->stopping) { /* w is NULL: nothing is taken once the loop saw the stop */
-            break;
-        }
+        while (!j->stopping && (!j->q_head || idx >= j->want_workers)) pthread_cond_wait(&j->cv, &j->mu);
+        if (j->stopping) break;
+        w = j->q_head;
+        j->q_head = w->next;
+        if (!j->q_head) j->q_tail = NULL;
+        j->q_len--;
         j->busy++;
-        if (w->kind == AVA1_W_CHUNK) j->w_file[idx] = w->file_id;
         pthread_mutex_unlock(&j->mu);
         if (w->kind == AVA1_W_CALL) {
             w->fn(j, w->arg, w->i);
@@ -1813,8 +1782,6 @@ static void *worker_main(void *arg) {
         free(w);
         pthread_mutex_lock(&j->mu);
         j->busy--;
-        j->w_file[idx] = UINT32_MAX;
-        if (j->disk.writers && j->q_head) pthread_cond_broadcast(&j->cv); /* a chunk passed over may start now */
     }
     pthread_mutex_unlock(&j->mu);
     return NULL;

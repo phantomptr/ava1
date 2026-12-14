@@ -1557,7 +1557,7 @@ void ava1_test_rb_live(uint64_t min, uint64_t lag) {
 /* How the jobs created from now on use their drive: the library's defaults, then `words` (ava1_tune.h). */
 void ava1_test_disk(const char *words) {
     static const ava1_disk_t lib = {
-        .rb_readers = 2, .rb_window = 32, .rb_defer = 1, .drop_tries = 8, .writers = 0, .copy_ahead = 3, .copy_direct = 1,
+        .rb_readers = 4, .rb_window = 16, .rb_defer = 1, .drop_tries = 8, .copy_ahead = 2,
     };
     ava1_disk_defaults = lib;
     ava1_disk_parse(&ava1_disk_defaults, words);
@@ -1568,11 +1568,11 @@ void ava1_test_job_disk(const char *words) {
     ava1_disk_parse(&g_job->disk, words);
     pthread_mutex_unlock(&g_job->mu);
 }
-void ava1_test_disk_get(uint32_t out[7]) {
+void ava1_test_disk_get(uint32_t out[5]) {
     ava1_disk_t d;
     ava1_disk_read(&d);
     out[0] = d.rb_readers, out[1] = d.rb_window, out[2] = d.rb_defer, out[3] = d.drop_tries;
-    out[4] = d.writers, out[5] = d.copy_ahead, out[6] = d.copy_direct;
+    out[4] = d.copy_ahead;
 }
 /* The commit's read-back, as the hook sees it: the furthest apart two reads of it in a row started. */
 uint64_t ava1_test_rb_far(void) { return __atomic_load_n(&g_rb_far, __ATOMIC_SEQ_CST); }
@@ -1583,11 +1583,9 @@ uint64_t ava1_test_rb_deferred(void) {
     pthread_mutex_unlock(&g_job->mu);
     return n;
 }
-/* The most chunks of one file written at once, and the chunks' writes seen out of offset order. */
-extern uint64_t ava1_send_test_ahead_files, ava1_send_test_ahead_direct;
-uint64_t ava1_test_ahead(int direct) {
-    return __atomic_load_n(direct ? &ava1_send_test_ahead_direct : &ava1_send_test_ahead_files, __ATOMIC_SEQ_CST);
-}
+/* Files read ahead by a thread of their own so far. */
+extern uint64_t ava1_send_test_ahead_files;
+uint64_t ava1_test_ahead(void) { return __atomic_load_n(&ava1_send_test_ahead_files, __ATOMIC_SEQ_CST); }
 static void rb_knobs_reset(void) {
     __atomic_store_n(&g_rb_far, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_rb_last_off, UINT64_MAX, __ATOMIC_SEQ_CST);

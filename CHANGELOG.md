@@ -3,6 +3,27 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## 1.0.18
+
+C library:
+
+- A `JobOpen` of a session that has ended changes nothing. Its work runs on a thread of its own, so when a device
+  reconnected quickly it could come to it after the new session had opened the same job: it took the job over for the
+  dead session and dropped the manifest the new one had just sent. The new sender then waited for its map until its
+  10-minute limit and failed. Seen on a PS5 whose sender reconnected several times in a few seconds.
+- Local copies and downloads read large files ahead: a file of 64 MiB or more is read by a thread of its own, two
+  pieces ahead, while the pieces before are hashed and written. A 16 GB copy from a USB drive to the internal drive
+  of a PS5 went from 120 to 94 s; to an M.2 drive, limited by its writes, nothing changes.
+- Read-back: what a commit has left to read back is read by four readers that take the next 16 MiB in turn, not by up
+  to eight with a far-apart share each. A read-back that falls more than 1 GiB behind the writes is left to the commit,
+  and the data no longer waits for it (the pacing of 1.0.14 is still there: `rb_defer=0`). On two PS5s, 16 GB copies
+  with the read-back took 1 to 6 % less time. What is read back, and compared, is unchanged.
+- A drive that never drops a page from the cache (the PS5's answers EBUSY every time) is asked 8 times a job, not before
+  every read.
+- How a job uses its drive can be changed for a measurement without a rebuild: `AVA1_DISK`, or the build's
+  `AVA1_DISK_FILE` (ava1_tune.h). Tried and not kept: one writer per file (slower in one run), direct reads for copies.
+- The end-of-job line says how many files were left to their commit, and the time spent dropping pages and opening.
+
 ## 1.0.17
 
 C library:

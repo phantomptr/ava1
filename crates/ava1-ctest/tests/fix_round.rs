@@ -149,23 +149,17 @@ fn big_data(n: usize) -> Vec<u8> {
     (0..n).map(|i| (i * 7 + i / 4093) as u8).collect()
 }
 
-/// Fix brief, Important 1: a session that ends while a JobOpen's work is still delayed
-/// must leave the job parked (never attached to the dead session), and the reaper then
-/// collects it after the shortened park age.
-///
-/// Regression guard only: this also passes against the pre-fix code (the pre-fix open
-/// already parked on E_CLOSED once the delayed send failed), so it guards the end-to-end
-/// outcome. The red-first evidence for the park-on-session-end fix lives in
-/// `an_open_ack_send_failure_parks_the_job` and `a_job_whose_feeder_cannot_start_is_parked`.
+/// A session that ends while its JobOpen's work is still delayed opens nothing: no job is created for a session
+/// nobody can reach (one that ends later, while the work runs, leaves a parked job:
+/// `an_open_ack_send_failure_parks_the_job`).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_session_ending_during_a_delayed_open_parks_and_reaps_the_job() {
+async fn a_session_ending_during_a_delayed_open_opens_no_job() {
     bounded(async {
         let d = dir("fix1-sessionend");
         let peers = d.join("peers");
         let ids = paired_client(&peers);
         let srv = CServer::start_data(SECRET, &peers, &d.join("jobs"), 200, 2000, 2000, 0);
-        srv.knob("park_ms", 300);
-        srv.set_open_delay_ms(1500);
+        srv.set_open_delay_ms(800);
         let job = [0x61u8; 16];
         {
             let s = session(&srv, &ids).await;
@@ -177,32 +171,16 @@ async fn a_session_ending_during_a_delayed_open_parks_and_reaps_the_job() {
             s.close().await; /* the session ends while the open is still delayed */
         }
         let t = Instant::now();
-        let mut parked = false;
-        loop {
-            let a = srv.job_attached(job);
-            if a == -1 {
-                if parked {
-                    break; /* created, parked, then reaped */
-                }
-                assert!(
-                    t.elapsed() < Duration::from_secs(5),
-                    "the job was never created"
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                continue;
-            }
-            if a == 0 {
-                parked = true; /* the session end parks the open's job; the reap follows */
-            } else {
-                /* A first sighting may still be attached (the poll caught the open
-                 * before the session end parked it); it must not STAY attached. */
-                assert!(
-                    t.elapsed() < Duration::from_secs(6),
-                    "the job stayed attached to the dead session"
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        while t.elapsed() < Duration::from_millis(1800) {
+            assert_eq!(srv.job_attached(job), -1, "a job for a dead session");
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        assert!(!d.join("dest").exists());
+        // The same device opens it as if nothing had been asked.
+        srv.set_open_delay_ms(0);
+        let s = session(&srv, &ids).await;
+        let mut link = s.job(job);
+        assert_eq!(open(&mut link, job, &d.join("dest")).await.status, 0);
     })
     .await
 }
@@ -657,4 +635,48 @@ async fn forced_waiting_received_acks_survive_the_volume() {
 #[test]
 fn retiring_jobs_block_a_reopen() {
     assert_eq!(ava1_ctest::c_retiring_blocks_reopen(), 0);
+}
+
+/// A JobOpen of a session that is gone changes nothing. Its work runs on a thread of its own, so it can come
+/// to it after the same device's next session opened the job: it took the job over for the dead session (and
+/// dropped the manifest the new one had just sent), and the new sender waited for a map until its 10-minute
+/// limit. Seen on a console whose sender reconnected several times in a few seconds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_open_of_a_replaced_session_leaves_the_job_to_the_new_one() {
+    bounded(async {
+        let d = dir("fix-late-open");
+        let peers = d.join("peers");
+        let ids = paired_client(&peers);
+        let srv = CServer::start_data(SECRET, &peers, &d.join("jobs"), 200, 2000, 2000, 0);
+        let job = [0x6au8; 16];
+        let root = d.join("dest");
+        srv.set_open_delay_ms(1200);
+        let old = session(&srv, &ids).await;
+        let old_link = old.job(job);
+        old_link.control.send(&open_msg(job, &root)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await; // its thread waits to start its work
+        srv.set_open_delay_ms(0);
+        let new = session(&srv, &ids).await; // the same device: replaces the old session
+        let mut link = new.job(job);
+        assert_eq!(open(&mut link, job, &root).await.status, 0);
+        tokio::time::sleep(Duration::from_millis(1400)).await; // the old open has run by now
+        assert_eq!(srv.job_attached(job), 1, "the job left its live session");
+        let m = Manifest {
+            entries: vec![file("f0", 2)],
+        };
+        send_manifest(&link, job, &m).await;
+        let map: JobMap = next_of(&mut link, JobMap::TYPE).await.decode().unwrap();
+        assert_eq!((map.status, map.last), (0, 1));
+        let lane = new.open_lane().await.unwrap();
+        link.lane(lane.id)
+            .unwrap()
+            .tx
+            .send_raw(Bundle::TYPE, 0, 1, bundle(job, 0, b"xx"))
+            .await
+            .unwrap();
+        let (_, done) = until_done(&mut link).await;
+        assert_eq!(done.status, 0, "{:?}", done.message);
+        assert_eq!(std::fs::read(root.join("f0")).unwrap(), b"xx");
+    })
+    .await
 }

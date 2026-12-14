@@ -262,7 +262,6 @@ struct ava1_job {
     int rb_deferred;                 /* the live read-back fell behind once: later files wait for their commit (under mu) */
     uint64_t rb_deferred_files;      /* files left to their commit for that (under mu) */
     uint64_t rb_drop_us, rb_open_us; /* of rb_read_us: dropping pages; and, beside it, opening for direct I/O (atomics) */
-    uint32_t w_file[16];             /* disk.writers: the file each worker writes a chunk of now, UINT32_MAX none (under mu) */
     uint32_t rb_bufs;                /* read-back buffers in use, live and at commit (under mu; at most READBACK_STRIPES) */
     /* Pacing (ava1_apply.c, "pacing"): the job thread holds the sender's credit back while the live read-back
      * lags too far behind the batches. rb_pacing under mu (give_back reads it); the rest is the job thread's,

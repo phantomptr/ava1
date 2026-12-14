@@ -1487,32 +1487,3 @@ fn a_group_written_again_in_a_file_left_to_the_commit_is_judged_by_its_new_bytes
     assert!(std::fs::read(root.join("big.bin")).unwrap() == d);
     assert_eq!(rb_stats()[3], 0);
 }
-
-/// One chunk of a file written at a time: the file is whole, and small files go past the chunks that wait.
-#[test]
-fn one_writer_per_file_writes_every_byte_and_lets_other_files_by() {
-    let _k = Knobs;
-    let t = tmp("writers");
-    let root = t.join("dest");
-    std::fs::create_dir_all(&root).unwrap();
-    let (a, b, c) = (data(30 * G + 7, 36), data(20 * G, 37), data(100, 38));
-    let m = Manifest {
-        entries: vec![
-            file("a.bin", a.len() as u64),
-            file("b.bin", b.len() as u64),
-            file("c.txt", c.len() as u64),
-        ],
-    };
-    let job = CApplyJob::begin(&t.join("jobs"), &root, gen::JF_READBACK, &m, 0);
-    disk(c"writers=1");
-    unsafe { ava1_test_chunk_delay(5) };
-    send_groups(&job, 0, &a, &(0..31).rev().collect::<Vec<_>>());
-    job.record(2, &c, *blake3::hash(&c).as_bytes());
-    send_groups(&job, 1, &b, &(0..20).collect::<Vec<_>>());
-    job.root(0, *blake3::hash(&a).as_bytes());
-    job.root(1, *blake3::hash(&b).as_bytes());
-    assert_eq!(job.wait(30_000), 0, "{}", job.events());
-    assert!(std::fs::read(root.join("a.bin")).unwrap() == a);
-    assert!(std::fs::read(root.join("b.bin")).unwrap() == b);
-    assert!(std::fs::read(root.join("c.txt")).unwrap() == c);
-}

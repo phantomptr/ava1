@@ -38,7 +38,7 @@ uint8_t ava1_wtune_step(ava1_wtune_t *t, double files_per_s, int backlog) {
 }
 
 ava1_disk_t ava1_disk_defaults = {
-    .rb_readers = 2, .rb_window = 32, .rb_defer = 1, .drop_tries = 8, .writers = 0, .copy_ahead = 3, .copy_direct = 1,
+    .rb_readers = 4, .rb_window = 16, .rb_defer = 1, .drop_tries = 8, .copy_ahead = 2,
 };
 
 static int is_sep(char c) { return c == ' ' || c == ',' || c == '\n' || c == '\r' || c == '\t'; }
@@ -47,8 +47,7 @@ void ava1_disk_parse(ava1_disk_t *d, const char *p) {
     const struct { const char *name; uint32_t *v, lo, hi; } k[] = {
         { "rb_readers", &d->rb_readers, 0, 8 },  { "rb_window", &d->rb_window, 8, 1024 },
         { "rb_defer", &d->rb_defer, 0, 2 },      { "drop_tries", &d->drop_tries, 0, 1u << 20 },
-        { "writers", &d->writers, 0, 16 },       { "copy_ahead", &d->copy_ahead, 0, 8 },
-        { "copy_direct", &d->copy_direct, 0, 1 },
+        { "copy_ahead", &d->copy_ahead, 0, 8 },
     };
     while (*p) {
         size_t n = 0, i;

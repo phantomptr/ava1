@@ -140,7 +140,7 @@ async fn a_download_resumes_from_the_engine_journal() {
     std::fs::create_dir_all(f.parent().unwrap()).unwrap();
     std::fs::write(
         &f,
-        (0..(128 << 20))
+        (0..(512 << 20))
             .map(|i| (i * 13) as u8)
             .collect::<Vec<u8>>(),
     )
@@ -194,17 +194,17 @@ async fn a_download_resumes_from_the_engine_journal() {
     download(&mut link, f.to_str().unwrap(), 0, sink, o2)
         .await
         .unwrap();
-    assert!(pg2.bytes_durable.load(Ordering::Relaxed) >= 128 << 20);
+    assert!(pg2.bytes_durable.load(Ordering::Relaxed) >= 512 << 20);
     // The C sender's durable-range skip did skip: the first run was cancelled only once
-    // at least 48 MiB were durable, so the resumed run sends at most the other 80 MiB
+    // at least 48 MiB were durable, so the resumed run sends at most the other 464 MiB
     // (plus each Chunk's few bytes of framing). Without this, a sender that ignored the
-    // map's ranges and re-sent all 128 MiB would pass (only a false skip was pinned, by
+    // map's ranges and re-sent all 512 MiB would pass (only a false skip was pinned, by
     // the byte compare below).
     let sent = srv.sent_chunk_bytes();
     assert!(durable_before >= 48 << 20, "{durable_before}");
     assert!(sent > 0, "the resumed run sent nothing");
     assert!(
-        sent <= (80 << 20) + (64 << 10),
+        sent <= (464 << 20) + (64 << 10),
         "the resumed run re-sent durable bytes: {sent} sent"
     );
     assert_eq!(
