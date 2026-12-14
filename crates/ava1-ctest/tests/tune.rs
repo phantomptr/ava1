@@ -21,3 +21,33 @@ fn idle_workers_are_released_but_never_below_the_minimum() {
     }
     assert_eq!(w, 2);
 }
+
+extern "C" {
+    fn ava1_test_disk(words: *const std::ffi::c_char);
+    fn ava1_test_disk_get(out: *mut u32);
+}
+
+/// The words that say how a job uses its drive: known names within their range count, the rest is skipped.
+#[test]
+fn disk_words_are_read_and_bad_ones_skipped() {
+    let get = |w: &std::ffi::CStr| {
+        let mut o = [0u32; 5];
+        unsafe {
+            ava1_test_disk(w.as_ptr());
+            ava1_test_disk_get(o.as_mut_ptr());
+        }
+        o
+    };
+    let lib = [4, 16, 1, 8, 2];
+    assert_eq!(get(c""), lib);
+    assert_eq!(
+        get(c"rb_readers=3, rb_window=64\n# copy_ahead=3\ncopy_ahead=4\trb_defer=0 drop_tries=0"),
+        [3, 64, 0, 0, 4]
+    );
+    // out of range, not a number, unknown, no value, a name that only starts like one
+    assert_eq!(
+        get(c"rb_readers=9 rb_window=1 rb_defer=x drop_tries= nonsense=4 copy_ahead copy_ahead2=3 rb_defer=2x = =5"),
+        lib
+    );
+    assert_eq!(get(c""), lib);
+}

@@ -1068,6 +1068,7 @@ static void open_now(opening_t *o, const uint8_t sid[16], const uint8_t peer[32]
         int tries;
         memcpy(root, q.root, q.root_len);
         root[q.root_len] = 0;
+        if (!ava1_server_alive(sid)) return; /* as an upload's below: never take a job over for a dead session */
         /* No g_open_mu (a large walk would serialize every upload open) and no
          * root_in_use (there is no destination lock for a read). */
         for (tries = 0; tries < 2 && !j; tries++) {
@@ -1111,6 +1112,15 @@ static void open_now(opening_t *o, const uint8_t sid[16], const uint8_t peer[32]
         }
         pthread_mutex_lock(&g_open_mu);
         if (ava1_data_test_open_work_delay_ms) ava1_platform_sleep_ms(ava1_data_test_open_work_delay_ms);
+        /* This session may have ended while its open waited for its turn, and the same device's next one may
+         * have opened the job since: taking it over now would park it under the dead session and drop the
+         * manifest the new one sent. A session that ends after this check has no successor yet whose open ran:
+         * that one waits for g_open_mu. */
+        if (!ava1_server_alive(sid)) {
+            pthread_mutex_unlock(&g_open_mu);
+            ava1_log_event("open-dropped: its session had ended");
+            return;
+        }
         if (root_in_use(q.job_id, root)) {
             ack.status = AVA1_ERR_BUSY;
             snprintf(msg, sizeof msg, "another transfer is writing to this destination");

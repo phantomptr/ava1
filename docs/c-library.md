@@ -27,6 +27,7 @@ Optional build-time switches:
 
 | Define | Effect |
 |---|---|
+| `AVA1_DISK_FILE="/path"` | a small text file read when a job is created, with words that change how it uses its drive (`rb_defer=0`, `copy_ahead=4`: ava1_tune.h); the `AVA1_DISK` environment variable takes the same words. For measuring |
 | `AVA1_TIMING_FLAG="/path"` | a file whose presence turns on one stage-timing line per download job (as does the `AVA1_TIMING` environment variable) |
 | `AVA1_LOG_SMALL_OFF_FLAG="/path"` | a file whose presence turns the small-file log off (SPEC §15.7) |
 | `AVA1_AEAD_PORTABLE` | the portable ChaCha20-Poly1305 only |

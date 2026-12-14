@@ -1453,6 +1453,7 @@ int ava1_test_corrupt_left(void) { return __atomic_load_n(&g_corrupt_n, __ATOMIC
 
 /* JF_READBACK seen from its reads (ava1_apply_rb_hook): every stretch the read-back is about to read, live
  * (while its file still arrives) or in the commit's pass. */
+static uint64_t g_rb_last_off, g_rb_far; /* the commit's reads: where the last one started, the longest jump */
 static int g_rbc_n;            /* reads that find the byte at g_rbc_at changed on the drive first */
 static uint64_t g_rbc_at;
 static int g_rb_hold;          /* live reads wait here while set (and the job is not stopping) */
@@ -1465,6 +1466,13 @@ static void t_rb_hook(ava1_job_t *j, uint32_t id, uint64_t off, uint64_t len, in
     uint32_t delay = __atomic_load_n(&g_rb_delay_ms, __ATOMIC_SEQ_CST);
     (void)id;
     __atomic_add_fetch(&g_rb_reads[live ? 1 : 0], 1, __ATOMIC_SEQ_CST);
+    if (!live) {
+        uint64_t last = __atomic_exchange_n(&g_rb_last_off, off, __ATOMIC_SEQ_CST), gap = last > off ? last - off : off - last;
+        uint64_t far = __atomic_load_n(&g_rb_far, __ATOMIC_SEQ_CST);
+        while (last != UINT64_MAX && gap > far &&
+               !__atomic_compare_exchange_n(&g_rb_far, &far, gap, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        }
+    }
     if (live && delay) ava1_platform_sleep_ms(delay);
     if (live && __atomic_load_n(&g_rb_hold, __ATOMIC_SEQ_CST)) {
         __atomic_add_fetch(&g_rb_held, 1, __ATOMIC_SEQ_CST);
@@ -1546,7 +1554,41 @@ void ava1_test_rb_live(uint64_t min, uint64_t lag) {
     __atomic_store_n(&ava1_readback_min_bytes, min == UINT64_MAX ? AVA1_READBACK_MIN_BYTES : min, __ATOMIC_SEQ_CST);
     __atomic_store_n(&ava1_readback_lag_bytes, lag == UINT64_MAX ? AVA1_READBACK_LAG_BYTES : lag, __ATOMIC_SEQ_CST);
 }
+/* How the jobs created from now on use their drive: the library's defaults, then `words` (ava1_tune.h). */
+void ava1_test_disk(const char *words) {
+    static const ava1_disk_t lib = {
+        .rb_readers = 4, .rb_window = 16, .rb_defer = 1, .drop_tries = 8, .copy_ahead = 2,
+    };
+    ava1_disk_defaults = lib;
+    ava1_disk_parse(&ava1_disk_defaults, words);
+}
+/* The same for the apply job that just began, before it has work. */
+void ava1_test_job_disk(const char *words) {
+    pthread_mutex_lock(&g_job->mu);
+    ava1_disk_parse(&g_job->disk, words);
+    pthread_mutex_unlock(&g_job->mu);
+}
+void ava1_test_disk_get(uint32_t out[5]) {
+    ava1_disk_t d;
+    ava1_disk_read(&d);
+    out[0] = d.rb_readers, out[1] = d.rb_window, out[2] = d.rb_defer, out[3] = d.drop_tries;
+    out[4] = d.copy_ahead;
+}
+/* The commit's read-back, as the hook sees it: the furthest apart two reads of it in a row started. */
+uint64_t ava1_test_rb_far(void) { return __atomic_load_n(&g_rb_far, __ATOMIC_SEQ_CST); }
+uint64_t ava1_test_rb_deferred(void) {
+    uint64_t n;
+    pthread_mutex_lock(&g_job->mu);
+    n = g_job->rb_deferred_files;
+    pthread_mutex_unlock(&g_job->mu);
+    return n;
+}
+/* Files read ahead by a thread of their own so far. */
+extern uint64_t ava1_send_test_ahead_files;
+uint64_t ava1_test_ahead(void) { return __atomic_load_n(&ava1_send_test_ahead_files, __ATOMIC_SEQ_CST); }
 static void rb_knobs_reset(void) {
+    __atomic_store_n(&g_rb_far, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_rb_last_off, UINT64_MAX, __ATOMIC_SEQ_CST);
     ava1_test_rb_pace(0, 0, 0);
     ava1_test_rb_live(0, 0);
     __atomic_store_n(&g_credit_sent, 0, __ATOMIC_SEQ_CST);

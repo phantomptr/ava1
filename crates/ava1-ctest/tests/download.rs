@@ -138,13 +138,14 @@ async fn a_download_resumes_from_the_engine_journal() {
     let d = dir("dl-resume");
     let f = d.join("console/big.bin");
     std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-    std::fs::write(
-        &f,
-        (0..(128 << 20))
-            .map(|i| (i * 13) as u8)
-            .collect::<Vec<u8>>(),
-    )
-    .unwrap();
+    // Big enough that the cancel below comes before its end, however fast the sender is.
+    let mut big: Vec<u8> = (0..(1u32 << 20) + 7)
+        .map(|i| (i.wrapping_mul(13) >> 3) as u8)
+        .collect();
+    big = big.repeat(512);
+    big.truncate(512 << 20);
+    std::fs::write(&f, &big).unwrap();
+    drop(big);
     let (me, mine) = paired_client(&d.join("peers"));
     let srv = CServer::start_data(
         SECRET,
@@ -194,17 +195,17 @@ async fn a_download_resumes_from_the_engine_journal() {
     download(&mut link, f.to_str().unwrap(), 0, sink, o2)
         .await
         .unwrap();
-    assert!(pg2.bytes_durable.load(Ordering::Relaxed) >= 128 << 20);
+    assert!(pg2.bytes_durable.load(Ordering::Relaxed) >= 512 << 20);
     // The C sender's durable-range skip did skip: the first run was cancelled only once
-    // at least 48 MiB were durable, so the resumed run sends at most the other 80 MiB
+    // at least 48 MiB were durable, so the resumed run sends at most the other 464 MiB
     // (plus each Chunk's few bytes of framing). Without this, a sender that ignored the
-    // map's ranges and re-sent all 128 MiB would pass (only a false skip was pinned, by
+    // map's ranges and re-sent all 512 MiB would pass (only a false skip was pinned, by
     // the byte compare below).
     let sent = srv.sent_chunk_bytes();
     assert!(durable_before >= 48 << 20, "{durable_before}");
     assert!(sent > 0, "the resumed run sent nothing");
     assert!(
-        sent <= (80 << 20) + (64 << 10),
+        sent <= (464 << 20) + (64 << 10),
         "the resumed run re-sent durable bytes: {sent} sent"
     );
     assert_eq!(

@@ -812,6 +812,10 @@ receiver accounts for it (its `Credit` after the apply) or the job ends — rele
 would let the sender spend the same window twice, and the receiver's `ERR_CREDIT` (12.4)
 would fail a healthy job.
 
+A `JobOpen` whose session has ended by the time the receiver comes to it changes nothing: the same device's next
+session may have opened the job since, and taking the job over for the dead one would lose the manifest the new one
+sent.
+
 12.4 Credit: `JobOpenAck.credit` (uploads) or `JobOpen.ext credit` (downloads) is the
 number of lane-frame body bytes the sender may have outstanding — the window counts the whole
 body, so a `Chunk` costs its data plus 34 bytes of framing; `Credit{bytes}` returns space as the
@@ -955,8 +959,12 @@ the C node keeps one early read in flight. A receiver whose early reads fall beh
 the credit it frees (§12) until they catch up, so the data waits for the read-back instead of the read-back
 running alone after the last byte: the C node does so past 1 GiB of durable bytes not yet read back, down to
 half that, never for longer than 8 s at a time, and lets go of a hold during which no read finishes for 5 s.
-That decides only when the sender may send more, never what is read back. The commit's reads run on its worker, before the rename, and a
-big remainder may be read in stripes on several threads. What the read-back proves is what the drive held
+That decides only when the sender may send more, never what is read back. Or it may leave a file whose early
+reads fall behind to its commit, and the job's later ones too: the writes then have the drive to themselves, the
+reads after them as well, and nothing waits. The C node does that by default since 1.0.18 (`rb_defer`, ava1_tune.h;
+0 holds the credit instead). The commit's reads run on its worker, before the rename, and a
+big remainder may be read on several threads; they should take the next stretch in turn, so their reads stay
+together on the drive: readers far apart in one file read a console's M.2 several times slower. What the read-back proves is what the drive held
 once each group was durable: a byte that changes after its group was read back, while later groups still
 arrive, is not found (no more than one that changes after the commit). Read right after its batch, a
 group is still in the page cache, and a read answered from memory proves nothing about the drive: a

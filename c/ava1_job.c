@@ -111,6 +111,7 @@ static ava1_job_t *create(const uint8_t id[16], const uint8_t owner[32], const u
     memcpy(j->owner, owner, 32);
     j->refs = 2; /* the table's and the caller's */
     j->jnl.fd = -1;
+    ava1_disk_read(&j->disk);
     j->log_small = ava1_data_log_small(); /* once: a job is consistently logged or consistently per-file */
     if (sid) {
         memcpy(j->sid, sid, 16);
