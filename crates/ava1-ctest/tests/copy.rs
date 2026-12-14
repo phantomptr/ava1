@@ -1248,6 +1248,62 @@ extern "C" {
     fn ava1_test_rb_pace(bytes: u64, stuck_ms: u32, delay_ms: u32);
     fn ava1_test_rb_pace_holds_all() -> u64;
     fn ava1_test_rb_live(min: u64, lag: u64);
+    fn ava1_test_disk(words: *const std::ffi::c_char);
+    fn ava1_test_ahead(direct: i32) -> u64;
+}
+
+/// A big file is read by a thread of its own while the pieces before are hashed and written: the copy is the
+/// same bytes with and without it, for a file whose end is not a whole block too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_big_file_copies_whole_with_and_without_read_ahead() {
+    let d = dir("copy-ahead");
+    std::fs::create_dir_all(d.join("usb")).unwrap();
+    let big: Vec<u8> = (0..(100usize << 20) + 12_345)
+        .map(|i| (i as u8).wrapping_mul(17) ^ (i >> 13) as u8)
+        .collect();
+    std::fs::write(d.join("usb/big.bin"), &big).unwrap();
+    let (me, mine) = paired_client(&d.join("peers"));
+    let srv = CServer::start_data(
+        SECRET,
+        &d.join("peers"),
+        &d.join("jobs"),
+        200,
+        2000,
+        2000,
+        0,
+    );
+    let s = connect(&srv.addr(), me, mine, "rust", calm())
+        .await
+        .unwrap();
+    for (n, (words, ahead)) in [
+        (c"copy_ahead=3", 1),
+        (c"copy_ahead=1 copy_direct=0", 1),
+        (c"copy_ahead=0", 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        unsafe { ava1_test_disk(words.as_ptr()) };
+        let before = unsafe { ava1_test_ahead(0) };
+        let out = d.join(format!("data/{n}.bin"));
+        let flags = gen::JF_SINGLE_FILE | gen::JF_READBACK;
+        assert_eq!(
+            start(
+                &s,
+                [0xa0 + n as u8; 16],
+                &d.join("usb/big.bin"),
+                &out,
+                flags
+            )
+            .await,
+            0
+        );
+        let st = wait_finished(&s, [0xa0 + n as u8; 16]).await;
+        assert_eq!(st.state, Some(1), "{words:?}: {:?}", st.current);
+        assert!(std::fs::read(&out).unwrap() == big, "{words:?} differs");
+        assert_eq!(unsafe { ava1_test_ahead(0) } - before, ahead, "{words:?}");
+    }
+    unsafe { ava1_test_disk(c"".as_ptr()) };
 }
 
 /// A copy with the read-back whose reads are slower than its writes: the reader waits while the job
@@ -1272,6 +1328,7 @@ async fn a_copy_waits_for_a_read_back_that_falls_behind_and_lands_whole() {
     );
     let holds0 = unsafe { ava1_test_rb_pace_holds_all() };
     unsafe {
+        ava1_test_disk(c"rb_defer=0".as_ptr()); // hold the data, as 1.0.14 to 1.0.17 did
         ava1_test_rb_pace(4 << 20, 60_000, 300);
         ava1_test_rb_live(0, 0); // every durable range at once: the read-back falls behind at once
     }
@@ -1294,6 +1351,7 @@ async fn a_copy_waits_for_a_read_back_that_falls_behind_and_lands_whole() {
     unsafe {
         ava1_test_rb_pace(0, 0, 0);
         ava1_test_rb_live(u64::MAX, u64::MAX);
+        ava1_test_disk(c"".as_ptr());
     }
     assert_eq!(st.state, Some(1), "{:?}", st.current);
     assert!(

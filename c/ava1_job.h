@@ -67,6 +67,7 @@ typedef struct {        /* one large file being assembled */
     ava1_rset_t rb_todo, rb_done;
     uint32_t rb_gen;
     uint8_t rb_busy, rb_found;
+    uint8_t rb_defer; /* not read live (any more): its commit reads what is left */
     uint64_t rb_found_g;
     /* JF_READBACK: bytes the commit's read-back of this file has read and found right so far (atomic; 0
      * outside a commit), for the job's Status `readback_left`. */
@@ -257,6 +258,11 @@ struct ava1_job {
      * first (asked / done), reads made with O_DIRECT; the one line per job that says how. */
     uint64_t rb_drops, rb_drops_ok, rb_direct_reads;
     int rb_how_logged, rb_direct_err; /* ... and why O_DIRECT was refused, the last time it was */
+    ava1_disk_t disk;                /* how this job uses its drive (ava1_tune.h); set when it is created */
+    int rb_deferred;                 /* the live read-back fell behind once: later files wait for their commit (under mu) */
+    uint64_t rb_deferred_files;      /* files left to their commit for that (under mu) */
+    uint64_t rb_drop_us, rb_open_us; /* of rb_read_us: dropping pages; and, beside it, opening for direct I/O (atomics) */
+    uint32_t w_file[16];             /* disk.writers: the file each worker writes a chunk of now, UINT32_MAX none (under mu) */
     uint32_t rb_bufs;                /* read-back buffers in use, live and at commit (under mu; at most READBACK_STRIPES) */
     /* Pacing (ava1_apply.c, "pacing"): the job thread holds the sender's credit back while the live read-back
      * lags too far behind the batches. rb_pacing under mu (give_back reads it); the rest is the job thread's,

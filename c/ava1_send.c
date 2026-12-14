@@ -95,39 +95,229 @@ static int send_chunk(ava1_reader_t *r, uint32_t id, uint64_t off, const uint8_t
     return r->put(r->ctx, AVA1_TYPE_CHUNK, msg, w.len);
 }
 
-/* Reads a large file in runs of same "send" state (a durable range is not re-read for
- * sending, but every group's CV is still computed so the root can be produced even for
- * durable-only runs), at most one chunk long each. */
-static int read_large(ava1_reader_t *r, uint32_t id, int fd, uint8_t *buf) {
-    uint64_t size = r->j->m.e[id].size, n = (size + AVA1_GROUP_LEN - 1) / AVA1_GROUP_LEN, g = 0;
-    const ava1_rset_t *dur = r->durable ? r->durable[id] : NULL;
+/* Where a pass over a large file stands: pieces of groups with the same "send" state (a durable range is not
+ * sent again, but every group's CV is still computed so the root can be produced even for durable-only runs),
+ * at most one chunk long each. */
+typedef struct {
+    const ava1_rset_t *dur;
+    uint64_t size, n, g; /* the file's bytes and groups; the next group */
+    uint32_t chunk;
+} plan_t;
+
+/* The next piece: 1 with *off, *len and whether it is to be sent, 0 at the file's end. */
+static int plan_next(plan_t *p, uint64_t *off, size_t *len, int *send) {
+    uint64_t at = p->g * AVA1_GROUP_LEN, l = 0;
+    if (p->g >= p->n) return 0;
+    *send = !(p->dur && ava1_rset_covers(p->dur, at, at + (p->size - at < AVA1_GROUP_LEN ? p->size - at : AVA1_GROUP_LEN)));
+    while (p->g < p->n && l < p->chunk) {
+        uint64_t gs = p->g * AVA1_GROUP_LEN, gl = p->size - gs < AVA1_GROUP_LEN ? p->size - gs : AVA1_GROUP_LEN;
+        if (!(p->dur && ava1_rset_covers(p->dur, gs, gs + gl)) != *send) break;
+        l += gl;
+        p->g++;
+    }
+    *off = at;
+    *len = (size_t)l;
+    return 1;
+}
+
+/* ---- reading ahead ----
+ * One thread that reads a piece, hashes it, copies it into its message and waits for the drive again leaves the
+ * drive idle most of the time. So a file of at least AHEAD_MIN is read by a thread of its own into a few buffers,
+ * in order, while the caller hashes and sends the ones before; and past the page cache where the drive takes
+ * direct I/O (the bytes are used once). Anything refused falls back: the cache for direct reads, reading in turn
+ * for the thread or its memory. */
+#define AHEAD_MIN (64ull << 20)
+#define AHEAD_ALIGN 65536u
+#define AHEAD_MAX 8u
+
+typedef struct {
+    uint64_t off;
+    size_t len;
+    int send, rc;
+    uint8_t *buf;
+} ahead_piece_t;
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t th;
+    ahead_piece_t p[AHEAD_MAX];
+    uint32_t cap, head, n; /* a ring; the caller holds p[head] while it uses it */
+    int stop, done;
+    plan_t plan;
+    int fd, dfd; /* dfd: direct I/O, or -1 */
+} ahead_t;
+
+/* len bytes at off: with direct I/O in whole blocks (a file's end reads short), else through the cache. */
+static int ahead_pread(ahead_t *a, uint8_t *buf, size_t len, uint64_t off) {
+    if (a->dfd >= 0) {
+        size_t want = (len + AHEAD_ALIGN - 1) / AHEAD_ALIGN * AHEAD_ALIGN, have = 0;
+        while (have < len) {
+            ssize_t k = pread(a->dfd, buf + have, want - have, (off_t)(off + have));
+            if (k < 0 && errno == EINTR) continue;
+            if (k <= 0 || (have + (size_t)k < len && (size_t)k % AHEAD_ALIGN)) break; /* refused, or a piece of a block */
+            have += (size_t)k;
+        }
+        if (have >= len) return 0;
+        close(a->dfd); /* not here: the cache for the rest of the file */
+        a->dfd = -1;
+    }
+    return pread_all(a->fd, buf, len, off);
+}
+
+static void *ahead_main(void *arg) {
+    ahead_t *a = arg;
+    uint64_t off;
+    size_t len;
+    int send, rc = 0;
+    while (!rc && plan_next(&a->plan, &off, &len, &send)) {
+        ahead_piece_t *p;
+        pthread_mutex_lock(&a->mu);
+        while (a->n == a->cap && !a->stop) pthread_cond_wait(&a->cv, &a->mu);
+        if (a->stop) {
+            pthread_mutex_unlock(&a->mu);
+            break;
+        }
+        p = &a->p[(a->head + a->n) % a->cap];
+        pthread_mutex_unlock(&a->mu);
+        rc = ahead_pread(a, p->buf, len, off);
+        p->off = off;
+        p->len = len;
+        p->send = send;
+        p->rc = rc;
+        pthread_mutex_lock(&a->mu);
+        a->n++;
+        pthread_cond_broadcast(&a->cv);
+        pthread_mutex_unlock(&a->mu);
+    }
+    pthread_mutex_lock(&a->mu);
+    a->done = 1;
+    pthread_cond_broadcast(&a->cv);
+    pthread_mutex_unlock(&a->mu);
+    return NULL;
+}
+
+/* A second descriptor of the file behind `fd` for direct I/O, or -1. The path is opened again, so it counts only
+ * when it is still the same file. */
+static int open_direct_same(const char *path, int fd) {
+    struct stat a, b;
+    int d = ava1_platform_open_direct(path);
+    if (d < 0) return -1;
+    if (fstat(fd, &a) == 0 && fstat(d, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino) return d;
+    close(d);
+    return -1;
+}
+
+uint64_t ava1_send_test_ahead_files, ava1_send_test_ahead_direct;
+
+static void ahead_free(ahead_t *a) {
+    uint32_t i;
+    for (i = 0; i < a->cap; i++) free(a->p[i].buf);
+    if (a->dfd >= 0) close(a->dfd);
+    pthread_cond_destroy(&a->cv);
+    pthread_mutex_destroy(&a->mu);
+    free(a);
+}
+
+/* The read-ahead of a file, started; NULL: read in turn. */
+static ahead_t *ahead_start(const ava1_reader_t *r, const char *path, int fd, const plan_t *plan) {
+    uint32_t want = r->j->disk.copy_ahead;
+    ahead_t *a;
+    if (!want || plan->size < AHEAD_MIN || !(a = calloc(1, sizeof *a))) return NULL;
+    pthread_mutex_init(&a->mu, NULL);
+    pthread_cond_init(&a->cv, NULL);
+    a->plan = *plan;
+    a->fd = fd;
+    a->dfd = -1;
+    if (want > AHEAD_MAX) want = AHEAD_MAX;
+    while (a->cap < want) {
+        void *b = NULL;
+        if (posix_memalign(&b, AHEAD_ALIGN, ((size_t)plan->chunk + AHEAD_ALIGN - 1) / AHEAD_ALIGN * AHEAD_ALIGN) != 0) break;
+        a->p[a->cap++].buf = b;
+    }
+    if (a->cap && r->j->disk.copy_direct) a->dfd = open_direct_same(path, fd);
+    if (a->dfd >= 0) __atomic_add_fetch(&ava1_send_test_ahead_direct, 1, __ATOMIC_RELAXED);
+    if (!a->cap || ava1_thread_start(ahead_main, a, &a->th) != 0) {
+        ahead_free(a);
+        return NULL;
+    }
+    __atomic_add_fetch(&ava1_send_test_ahead_files, 1, __ATOMIC_RELAXED);
+    return a;
+}
+
+/* The next piece, in order: 1 (the caller gives it back with ahead_give), 0 at the end. */
+static int ahead_take(ahead_t *a, ahead_piece_t **p) {
+    int got;
+    pthread_mutex_lock(&a->mu);
+    while (!a->n && !a->done) pthread_cond_wait(&a->cv, &a->mu);
+    got = a->n != 0;
+    if (got) *p = &a->p[a->head];
+    pthread_mutex_unlock(&a->mu);
+    return got;
+}
+
+static void ahead_give(ahead_t *a) {
+    pthread_mutex_lock(&a->mu);
+    a->head = (a->head + 1) % a->cap;
+    a->n--;
+    pthread_cond_broadcast(&a->cv);
+    pthread_mutex_unlock(&a->mu);
+}
+
+static void ahead_end(ahead_t *a) {
+    if (!a) return;
+    pthread_mutex_lock(&a->mu);
+    a->stop = 1;
+    pthread_cond_broadcast(&a->cv);
+    pthread_mutex_unlock(&a->mu);
+    pthread_join(a->th, NULL);
+    ahead_free(a);
+}
+
+/* Reads a large file: every group's CV, the pieces the receiver lacks sent, then the root. */
+static int read_large(ava1_reader_t *r, uint32_t id, const char *path, int fd, uint8_t *buf) {
+    uint64_t size = r->j->m.e[id].size, n = (size + AVA1_GROUP_LEN - 1) / AVA1_GROUP_LEN, off;
+    plan_t plan = { .dur = r->durable ? r->durable[id] : NULL, .size = size, .n = n, .g = 0, .chunk = r->chunk };
     uint8_t (*cvs)[32] = n >= 2 ? malloc((size_t)n * 32u) : NULL;
     uint8_t root[32];
-    int rc = 0;
+    ahead_t *a;
+    uint64_t seen = 0;
+    size_t len;
+    int rc = 0, send;
     if (n >= 2 && !cvs) return -ENOMEM;
-    while (g < n && rc == 0 && !*r->stop) {
-        /* A run of groups with the same "send" state, at most one chunk long. */
-        uint64_t off = g * AVA1_GROUP_LEN, len = 0, k;
-        int send = !(dur && ava1_rset_covers(dur, off, off + (size - off < AVA1_GROUP_LEN ? size - off : AVA1_GROUP_LEN)));
-        while (g < n && len < r->chunk) {
-            uint64_t gs = g * AVA1_GROUP_LEN, gl = size - gs < AVA1_GROUP_LEN ? size - gs : AVA1_GROUP_LEN;
-            int s2 = !(dur && ava1_rset_covers(dur, gs, gs + gl));
-            if (s2 != send) break;
-            len += gl;
-            g++;
+    a = ahead_start(r, path, fd, &plan);
+    while (rc == 0 && !*r->stop) {
+        const uint8_t *d = buf;
+        uint64_t k;
+        if (a) {
+            ahead_piece_t *p = NULL;
+            if (!ahead_take(a, &p)) break;
+            if ((rc = p->rc) != 0) break;
+            d = p->buf;
+            off = p->off;
+            len = p->len;
+            send = p->send;
+        } else {
+            if (!plan_next(&plan, &off, &len, &send)) break;
+            if ((rc = pread_all(fd, buf, len, off)) != 0) break;
         }
-        if ((rc = pread_all(fd, buf, (size_t)len, off)) != 0) break;
         for (k = 0; n >= 2 && k * AVA1_GROUP_LEN < len; k++) {
             uint64_t gl = len - k * AVA1_GROUP_LEN < AVA1_GROUP_LEN ? len - k * AVA1_GROUP_LEN : AVA1_GROUP_LEN;
-            ava1_b3_group_cv(buf + k * AVA1_GROUP_LEN, (size_t)gl, off / AVA1_GROUP_LEN + k, cvs[off / AVA1_GROUP_LEN + k]);
+            ava1_b3_group_cv(d + k * AVA1_GROUP_LEN, (size_t)gl, off / AVA1_GROUP_LEN + k, cvs[off / AVA1_GROUP_LEN + k]);
         }
-        if (n < 2) ava1_b3_hash(buf, (size_t)len, root);
-        if (send) rc = send_chunk(r, id, off, buf, (size_t)len);
+        if (n < 2) ava1_b3_hash(d, len, root);
+        if (send) rc = send_chunk(r, id, off, d, len);
+        seen += len;
+        if (a) ahead_give(a);
     }
+    ahead_end(a);
     if (rc == 0 && !*r->stop) {
-        if (n >= 2) ava1_b3_root_from_cvs((const uint8_t (*)[32])cvs, n, root);
-        else if (size == 0) ava1_b3_hash(buf, 0, root);
-        r->root(r->ctx, id, root);
+        if (seen != size) rc = -EIO; /* never a root over CVs that were not computed */
+        else {
+            if (n >= 2) ava1_b3_root_from_cvs((const uint8_t (*)[32])cvs, n, root);
+            else if (size == 0) ava1_b3_hash(buf, 0, root);
+            r->root(r->ctx, id, root);
+        }
     }
     free(cvs);
     return rc;
@@ -173,7 +363,7 @@ int ava1_read_files(ava1_reader_t *r, const uint32_t *ids, uint32_t count) {
             }
         } else {
             rc = flush_bundle(r, &recs); /* keep file order for ordered receivers */
-            if (rc == 0) rc = read_large(r, id, fd, buf);
+            if (rc == 0) rc = read_large(r, id, path, fd, buf);
         }
         close(fd);
     }

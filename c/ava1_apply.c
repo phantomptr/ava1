@@ -191,6 +191,10 @@ ava1_lfile_t *ava1_lfile_get(ava1_job_t *j, uint32_t id) {
         j->lf[id] = calloc(1, sizeof(ava1_lfile_t));
         if (!j->lf[id]) return NULL;
         j->lf[id]->fd = j->lf[id]->ob_fd = -1;
+        if (j->rb_deferred) { /* the drive could not read back beside its writes: this file's commit does */
+            j->lf[id]->rb_defer = 1;
+            j->rb_deferred_files++;
+        }
         fresh = 1;
     }
     if (!j->lf[id]->in_list) {
@@ -517,6 +521,13 @@ size_t ava1_apply_summary(const ava1_job_t *j, char *out, size_t cap) {
                          (unsigned long long)__atomic_load_n(&j->rb_pace_holds, __ATOMIC_RELAXED),
                          (unsigned long long)__atomic_load_n(&j->rb_pace_ms, __ATOMIC_RELAXED));
         if (m > 0) n += m;
+        if (m > 0 && (size_t)n < cap) {
+            m = snprintf(out + n, cap - (size_t)n, "; %llu files left to their commit, %llu ms dropping pages, %llu ms opening",
+                         (unsigned long long)j->rb_deferred_files,
+                         (unsigned long long)(__atomic_load_n(&j->rb_drop_us, __ATOMIC_RELAXED) / 1000u),
+                         (unsigned long long)(__atomic_load_n(&j->rb_open_us, __ATOMIC_RELAXED) / 1000u));
+            if (m > 0) n += m;
+        }
         if (m > 0 && (size_t)n < cap && __atomic_load_n(&j->rb_pace_letgo, __ATOMIC_RELAXED)) {
             m = snprintf(out + n, cap - (size_t)n, " (%llu let go with no read finishing)",
                          (unsigned long long)__atomic_load_n(&j->rb_pace_letgo, __ATOMIC_RELAXED));
@@ -1744,6 +1755,37 @@ static void run_work(ava1_job_t *j, ava1_work_t *w) {
     give_back(j, w->owned_len);
 }
 
+/* The next queued work for a worker, taken off the queue (caller holds j->mu): the head, unless disk.writers limits
+ * the chunks of one file written at once. Then a chunk whose file has that many writers is passed over for the
+ * work behind it, and of a file's queued chunks the lowest offset goes first. NULL: nothing to start now (a writer
+ * that ends wakes the others). Looks at most PICK_MAX deep. */
+#define PICK_MAX 256u
+static ava1_work_t *take_work(ava1_job_t *j) {
+    ava1_work_t *w, *prev = NULL, *best = NULL, *best_prev = NULL;
+    uint32_t looked = 0;
+    if (!(w = j->q_head)) return NULL;
+    if (j->disk.writers) {
+        for (; w && looked < PICK_MAX; prev = w, w = w->next, looked++) {
+            uint32_t k, n = 0;
+            if (best && (w->kind != AVA1_W_CHUNK || w->file_id != best->file_id || w->offset >= best->offset)) continue;
+            if (w->kind == AVA1_W_CHUNK)
+                for (k = 0; k < 16; k++) n += j->w_file[k] == w->file_id;
+            if (n >= j->disk.writers) continue;
+            best = w;
+            best_prev = prev;
+            if (w->kind != AVA1_W_CHUNK) break;
+        }
+        if (!best) return NULL;
+    } else {
+        best = w;
+    }
+    if (best_prev) best_prev->next = best->next;
+    else j->q_head = best->next;
+    if (j->q_tail == best) j->q_tail = best_prev;
+    j->q_len--;
+    return best;
+}
+
 static void *worker_main(void *arg) {
     wctx_t *c = arg;
     ava1_job_t *j = c->j;
@@ -1752,13 +1794,13 @@ static void *worker_main(void *arg) {
     pthread_mutex_lock(&j->mu);
     for (;;) {
         ava1_work_t *w;
-        while (!j->stopping && (!j->q_head || idx >= j->want_workers)) pthread_cond_wait(&j->cv, &j->mu);
-        if (j->stopping) break;
-        w = j->q_head;
-        j->q_head = w->next;
-        if (!j->q_head) j->q_tail = NULL;
-        j->q_len--;
+        w = NULL;
+        while (!j->stopping && (idx >= j->want_workers || !(w = take_work(j)))) pthread_cond_wait(&j->cv, &j->mu);
+        if (j->stopping) { /* w is NULL: nothing is taken once the loop saw the stop */
+            break;
+        }
         j->busy++;
+        if (w->kind == AVA1_W_CHUNK) j->w_file[idx] = w->file_id;
         pthread_mutex_unlock(&j->mu);
         if (w->kind == AVA1_W_CALL) {
             w->fn(j, w->arg, w->i);
@@ -1771,6 +1813,8 @@ static void *worker_main(void *arg) {
         free(w);
         pthread_mutex_lock(&j->mu);
         j->busy--;
+        j->w_file[idx] = UINT32_MAX;
+        if (j->disk.writers && j->q_head) pthread_cond_broadcast(&j->cv); /* a chunk passed over may start now */
     }
     pthread_mutex_unlock(&j->mu);
     return NULL;
@@ -3263,10 +3307,12 @@ static int rb_ending(ava1_job_t *j) {
  * line: none on this OS, or not on this filesystem). */
 static int rb_open_direct(ava1_job_t *j, uint32_t id) {
     char p[PATH_CAP];
+    uint64_t t0 = mono_us();
     int fd;
     ava1_apply_path(j, id, 1, p, sizeof p);
     if (!p[0]) return -1;
     if ((fd = ava1_platform_open_direct(p)) < 0) __atomic_store_n(&j->rb_direct_err, errno ? errno : EINVAL, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&j->rb_open_us, mono_us() - t0, __ATOMIC_RELAXED);
     return fd;
 }
 
@@ -3314,10 +3360,17 @@ static int rb_check(ava1_job_t *j, uint32_t id, int rfd, int pfd, int ob_fd, uin
         if (ob_have != ng * 32u) return -EIO; /* the outboard is preallocated to every group's CV */
         if (ava1_apply_rb_hook) ava1_apply_rb_hook(j, id, off, len, pfd, live);
         t_read = mono_us();
-        drop = ava1_platform_drop_cache(pfd, off, len, &how);
-        __atomic_add_fetch(&j->rb_drops, 1, __ATOMIC_RELAXED);
-        if (!drop) __atomic_add_fetch(&j->rb_drops_ok, 1, __ATOMIC_RELAXED);
-        rb_say_how(j, drop, how, rfd != pfd);
+        /* A drive that never lets go of a page (the PS5's, EBUSY every time) is not asked for ever. */
+        if (j->disk.drop_tries && !__atomic_load_n(&j->rb_drops_ok, __ATOMIC_RELAXED) &&
+            __atomic_load_n(&j->rb_drops, __ATOMIC_RELAXED) >= j->disk.drop_tries && rfd != pfd) {
+            /* read with direct I/O alone */
+        } else {
+            drop = ava1_platform_drop_cache(pfd, off, len, &how);
+            __atomic_add_fetch(&j->rb_drops, 1, __ATOMIC_RELAXED);
+            if (!drop) __atomic_add_fetch(&j->rb_drops_ok, 1, __ATOMIC_RELAXED);
+            rb_say_how(j, drop, how, rfd != pfd);
+            __atomic_add_fetch(&j->rb_drop_us, mono_us() - t_read, __ATOMIC_RELAXED);
+        }
         rc = -EINVAL;
         if (rfd != pfd) { /* whole aligned blocks: the file ends inside the last one, so it reads short */
             size_t alen = (len + RB_ALIGN - 1) / RB_ALIGN * RB_ALIGN;
@@ -3360,13 +3413,13 @@ static int rb_check(ava1_job_t *j, uint32_t id, int rfd, int pfd, int ob_fd, uin
  * being re-prepared (a changed manifest renumbers the files: ava1_apply_quiesce waits for the live reads
  * in flight, and no new one starts while the feed is held). */
 static int rb_live_on(const ava1_job_t *j) {
-    return j->readback && j->prepared && !j->feed_hold && !j->finished && !j->final_status && !j->stopping;
+    return j->readback && j->disk.rb_defer < 2 && j->prepared && !j->feed_hold && !j->finished && !j->final_status && !j->stopping;
 }
 
 /* Caller holds j->mu. A file the live read-back may take groups of now. */
 static int rb_live_file(const ava1_job_t *j, uint32_t id) {
     const ava1_lfile_t *lf = id < j->m.n ? j->lf[id] : NULL;
-    return lf && lf->rb_todo.n && !lf->rb_found && !lf->committed && !lf->committing && lf->fd >= 0 && lf->ob_fd >= 0 &&
+    return lf && !lf->rb_defer && lf->rb_todo.n && !lf->rb_found && !lf->committed && !lf->committing && lf->fd >= 0 && lf->ob_fd >= 0 &&
            !ava1_bits_get(&j->done, id);
 }
 
@@ -3657,6 +3710,28 @@ static void rb_pace_end(ava1_job_t *j, uint64_t now) {
     j->rb_pacing = 0;
 }
 
+/* Job thread, j->mu held: the drive cannot read back at the rate it is written (disk.rb_defer). The files arriving
+ * now are read live no more, nor are the job's later ones (ava1_lfile_get): the writes have the drive to
+ * themselves, and each commit then reads what is left of its file in one go. Nothing waits, and every group is still
+ * read back once, later after its write than a live read would. */
+static void rb_defer_files(ava1_job_t *j) {
+    uint32_t k, n = j->lfl_all ? j->m.n : j->lfl_n;
+    for (k = 0; k < n; k++) {
+        uint32_t id = j->lfl_all ? k : j->lfl[k];
+        ava1_lfile_t *lf = id < j->m.n ? j->lf[id] : NULL;
+        if (lf && !lf->rb_defer && !lf->committed && !lf->committing) {
+            lf->rb_defer = 1;
+            j->rb_deferred_files++;
+        }
+    }
+    if (j->rb_deferred) return;
+    j->rb_deferred = 1;
+    fprintf(stderr,
+            "[ava1] job %02x%02x%02x%02x: read-back: %llu MiB behind the writes; large files are read back after their "
+            "last byte from now on\n",
+            j->id[0], j->id[1], j->id[2], j->id[3], (unsigned long long)(j->rb_lag_max >> 20));
+}
+
 /* Job thread, j->mu held, every tick: takes or lets go of the hold. */
 static void rb_pace(ava1_job_t *j, uint64_t now) {
     uint64_t hi = rb_pace_hi(), lag, all = 0;
@@ -3668,6 +3743,10 @@ static void rb_pace(ava1_job_t *j, uint64_t now) {
     }
     lag = rb_lag_all(j, &all); /* what it holds back on purpose (rb_lagb) does not count */
     if (all > j->rb_lag_max) __atomic_store_n(&j->rb_lag_max, all, __ATOMIC_RELAXED);
+    if (j->disk.rb_defer) {
+        if (lag > hi) rb_defer_files(j);
+        return;
+    }
     if (!j->rb_pacing) {
         if (lag > hi && now >= j->rb_pace_off_until_ms) {
             __atomic_add_fetch(&ava1_apply_rb_pace_holds_all, 1, __ATOMIC_RELAXED);
@@ -3975,7 +4054,9 @@ typedef struct {
     uint32_t id;
     const rb_span_t *sp; /* the groups to read, in order */
     uint32_t nsp;
-    uint64_t from, to;   /* this stripe's share: the from-th to the to-th group of those */
+    uint64_t total;      /* groups in them all */
+    uint64_t window;     /* a reader takes this many at a time, the next ones nobody took */
+    uint64_t *next;      /* shared: the first group not taken yet */
     uint64_t size;
     int fd, rfd, ob_fd;  /* rfd: what reads (O_DIRECT, or fd); see rb_check */
     int *quit;           /* shared: set when a stripe has the answer (a mismatch or an error) */
@@ -3984,21 +4065,32 @@ typedef struct {
     int rc;
 } rb_stripe_t;
 
-/* rb_check over the stripe's share of the spans. */
-static int readback_stripe(rb_stripe_t *s) {
-    uint8_t *buf = rb_buf_alloc();
+/* rb_check over the from-th to the to-th group of the spans. */
+static int readback_share(rb_stripe_t *s, uint64_t from, uint64_t to, uint8_t *buf) {
     uint64_t at = 0; /* groups of the spans before sp[k] */
     uint32_t k;
     int rc = 0;
-    if (!buf) rc = -ENOMEM;
-    for (k = 0; !rc && k < s->nsp && at < s->to; k++) {
-        uint64_t n = s->sp[k].g1 - s->sp[k].g0, lo = s->from > at ? s->from - at : 0, hi = s->to - at < n ? s->to - at : n;
+    for (k = 0; !rc && k < s->nsp && at < to; k++) {
+        uint64_t n = s->sp[k].g1 - s->sp[k].g0, lo = from > at ? from - at : 0, hi = to - at < n ? to - at : n;
         if (lo < hi) {
             uint64_t b0 = (s->sp[k].g0 + lo) * AVA1_GROUP_LEN, b1 = (s->sp[k].g0 + hi) * AVA1_GROUP_LEN;
             rc = rb_check(s->j, s->id, s->rfd, s->fd, s->ob_fd, b0, b1 < s->size ? b1 : s->size, buf, s->quit, 0, &s->bad,
                           s->count);
         }
         at += n;
+    }
+    return rc;
+}
+
+/* One reader: windows in turn from the shared cursor until none is left. The readers' reads so stay within
+ * readers x window of each other, which a drive serves several times faster than far-apart ones. */
+static int readback_stripe(rb_stripe_t *s) {
+    uint8_t *buf = rb_buf_alloc();
+    int rc = buf ? 0 : -ENOMEM;
+    while (!rc) {
+        uint64_t from = __atomic_fetch_add(s->next, s->window, __ATOMIC_RELAXED);
+        if (from >= s->total) break;
+        rc = readback_share(s, from, s->total - from < s->window ? s->total : from + s->window, buf);
     }
     free(buf);
     if (rc && rc != -EINTR) __atomic_store_n(s->quit, 1, __ATOMIC_RELAXED);
@@ -4016,14 +4108,16 @@ static void *readback_stripe_main(void *arg) {
  * -EINTR = the job is ending. */
 static int readback_large(ava1_job_t *j, uint32_t id, int fd, int rfd, int ob_fd, const rb_span_t *sp, uint32_t nsp, uint64_t total,
                           uint64_t *count, uint64_t *bad) {
-    uint64_t size = j->m.e[id].size, per;
+    uint64_t size = j->m.e[id].size, next = 0, window = (uint64_t)j->disk.rb_window * 1048576u / AVA1_GROUP_LEN;
     rb_stripe_t s[READBACK_STRIPES];
     pthread_t th[READBACK_STRIPES];
     int started[READBACK_STRIPES] = { 0 }, quit = 0, rc = 0;
     uint32_t n = 1, k;
     *bad = 0;
     if (!total) return 0;
-    if (total * AVA1_GROUP_LEN >= 2 * READBACK_STRIPE_MIN) {
+    if (j->disk.rb_readers) {
+        if (total > window) n = (total + window - 1) / window < j->disk.rb_readers ? (uint32_t)((total + window - 1) / window) : j->disk.rb_readers;
+    } else if (total * AVA1_GROUP_LEN >= 2 * READBACK_STRIPE_MIN) {
         n = (uint32_t)(total * AVA1_GROUP_LEN / READBACK_STRIPE_MIN < READBACK_STRIPES ? total * AVA1_GROUP_LEN / READBACK_STRIPE_MIN
                                                                                          : READBACK_STRIPES);
     }
@@ -4038,14 +4132,15 @@ static int readback_large(ava1_job_t *j, uint32_t id, int fd, int rfd, int ob_fd
     if (n > READBACK_STRIPES - j->rb_bufs) n = READBACK_STRIPES - j->rb_bufs;
     j->rb_bufs += n;
     pthread_mutex_unlock(&j->mu);
-    per = (total + n - 1) / n;
+    if (!j->disk.rb_readers) window = (total + n - 1) / n; /* a share each */
     for (k = 0; k < n; k++) {
         s[k].j = j;
         s[k].id = id;
         s[k].sp = sp;
         s[k].nsp = nsp;
-        s[k].from = per * k;
-        s[k].to = per * (k + 1) < total ? per * (k + 1) : total;
+        s[k].total = total;
+        s[k].window = window;
+        s[k].next = &next;
         s[k].size = size;
         s[k].fd = fd;
         s[k].rfd = rfd;

@@ -35,6 +35,14 @@ extern "C" {
     fn ava1_test_rb_pace(bytes: u64, stuck_ms: u32, delay_ms: u32);
     fn ava1_test_rb_pace_stats(out: *mut u64);
     fn ava1_test_rb_live(min: u64, lag: u64);
+    fn ava1_test_job_disk(words: *const std::ffi::c_char);
+    fn ava1_test_rb_far() -> u64;
+    fn ava1_test_rb_deferred() -> u64;
+}
+
+/// How the job that just began uses its drive (`ava1_tune.h`).
+fn disk(words: &std::ffi::CStr) {
+    unsafe { ava1_test_job_disk(words.as_ptr()) }
 }
 
 /// [0] paced now, [1] holds taken, [2] ms held, [3] holds let go with no read finishing, [4] the largest
@@ -1045,6 +1053,7 @@ fn the_data_waits_for_a_read_back_that_falls_behind_and_goes_on_once_it_catches_
         entries: vec![file("big.bin", d.len() as u64)],
     };
     let job = CApplyJob::begin(&t.join("jobs"), &root, gen::JF_READBACK, &m, 0);
+    disk(c"rb_defer=0"); // hold the data, as 1.0.14 to 1.0.17 did
     unsafe {
         ava1_test_rb_pace(4 * GROUP, 60_000, 0);
         ava1_test_rb_hold(1); // the live reads take their groups and wait: the read-back falls behind
@@ -1095,6 +1104,7 @@ fn a_byte_changed_on_the_drive_while_the_data_waits_is_still_found() {
         entries: vec![file("big.bin", d.len() as u64)],
     };
     let job = CApplyJob::begin(&t.join("jobs"), &root, gen::JF_READBACK, &m, 0);
+    disk(c"rb_defer=0"); // hold the data, as 1.0.14 to 1.0.17 did
     unsafe {
         ava1_test_rb_pace(2 * GROUP, 60_000, 0);
         ava1_test_rb_hold(1);
@@ -1130,6 +1140,7 @@ fn a_hold_with_no_read_finishing_is_let_go_and_the_commit_reads_the_rest() {
         entries: vec![file("big.bin", d.len() as u64)],
     };
     let job = CApplyJob::begin(&t.join("jobs"), &root, gen::JF_READBACK, &m, 0);
+    disk(c"rb_defer=0"); // hold the data, as 1.0.14 to 1.0.17 did
     unsafe {
         ava1_test_rb_pace(2 * GROUP, 300, 0);
         ava1_test_rb_hold(1); // the live reads never finish while this is set
@@ -1334,4 +1345,174 @@ fn the_environment_sets_the_live_read_back_piece_sizes() {
     assert_eq!(job.wait(10_000), 0, "{}", job.events());
     let st = rb_stats();
     assert_eq!(st[0] + st[1], d.len() as u64, "{st:?}");
+}
+
+/// What a commit has left to read back is read by a few readers that take the next stretch in turn, so their
+/// reads stay together on the drive; with `rb_readers=0` each reader has a far-apart share of its own.
+#[test]
+fn the_commits_reads_stay_together_on_the_drive() {
+    for (words, together) in [
+        (c"rb_defer=2 rb_readers=2 rb_window=8", true),
+        (c"rb_defer=2 rb_readers=3 rb_window=8", true),
+        (c"rb_defer=2 rb_readers=0", false),
+    ] {
+        let _k = Knobs;
+        let t = tmp("together");
+        let root = t.join("dest");
+        std::fs::create_dir_all(&root).unwrap();
+        let d = data(200 * G + 99, 31);
+        let m = Manifest {
+            entries: vec![file("big.bin", d.len() as u64)],
+        };
+        let job = CApplyJob::begin(&t.join("jobs"), &root, gen::JF_READBACK, &m, 0);
+        disk(words);
+        send_large_paced(&job, 0, &d);
+        assert_eq!(job.wait(60_000), 0, "{}", job.events());
+        assert!(std::fs::read(root.join("big.bin")).unwrap() == d);
+        let st = rb_stats();
+        assert_eq!(
+            (st[0], st[1]),
+            (0, d.len() as u64),
+            "nothing live, every byte at the commit: {st:?}"
+        );
+        let far = unsafe { ava1_test_rb_far() };
+        if together {
+            assert!(
+                far <= 4 * 8 * GROUP,
+                "{words:?}: reads {} MiB apart",
+                far >> 20
+            );
+        } else {
+            assert!(far >= 60 * GROUP, "{words:?}: {} MiB", far >> 20);
+        }
+    }
+}
+
+/// The holes live reads left are swept too, each byte once, and of two changed bytes one is found.
+#[test]
+fn the_sweep_reads_what_live_reads_left_and_finds_a_changed_byte() {
+    let _k = Knobs;
+    let t = tmp("sweep-holes");
+    let root = t.join("dest");
+    std::fs::create_dir_all(&root).unwrap();
+    let d = data(90 * G + 1, 32);
+    let size = d.len() as u64;
+    let m = Manifest {
+        entries: vec![file("big.bin", size)],
+    };
+    let job = CApplyJob::begin(&t.join("jobs"), &root, gen::JF_READBACK, &m, 0);
+    disk(c"rb_window=8");
+    unsafe {
+        ava1_test_rb_live(4 * GROUP, 8 * GROUP);
+        ava1_test_rb_corrupt(1, size - 1);
+    }
+    send_large_paced(&job, 0, &d);
+    job.wait_event("retry 0 1", 30_000);
+    assert_eq!(rb_stats()[3], 1);
+    send_large_paced(&job, 0, &d);
+    assert_eq!(job.wait(30_000), 0, "{}", job.events());
+    assert!(std::fs::read(root.join("big.bin")).unwrap() == d);
+}
+
+/// A read-back that falls behind the writes is left to the commit: no credit is ever held, the job's later
+/// files are not read live either, and every byte is still read back.
+#[test]
+fn a_read_back_that_falls_behind_is_left_to_the_commit_and_holds_nothing() {
+    let _k = Knobs;
+    let t = tmp("defer");
+    let root = t.join("dest");
+    std::fs::create_dir_all(&root).unwrap();
+    let (a, b) = (data(24 * G + 77, 33), data(12 * G + 5, 34));
+    let m = Manifest {
+        entries: vec![file("a.bin", a.len() as u64), file("b.bin", b.len() as u64)],
+    };
+    let job = CApplyJob::begin(&t.join("jobs"), &root, gen::JF_READBACK, &m, 0);
+    unsafe {
+        ava1_test_rb_pace(4 * GROUP, 60_000, 0);
+        ava1_test_rb_hold(1); // the live reads take their groups and wait
+    }
+    send_groups(&job, 0, &a, &(0..10).collect::<Vec<_>>());
+    wait_until("the file left to its commit", 10_000, || unsafe {
+        ava1_test_rb_deferred() == 1
+    });
+    unsafe { ava1_test_rb_hold(0) };
+    send_groups(&job, 0, &a, &(10..25).collect::<Vec<_>>());
+    job.root(0, *blake3::hash(&a).as_bytes());
+    let live = rb_stats()[4];
+    send_groups(&job, 1, &b, &(0..13).collect::<Vec<_>>());
+    job.root(1, *blake3::hash(&b).as_bytes());
+    assert_eq!(job.wait(20_000), 0, "{}", job.events());
+    assert!(std::fs::read(root.join("a.bin")).unwrap() == a);
+    assert!(std::fs::read(root.join("b.bin")).unwrap() == b);
+    let st = rb_stats();
+    assert_eq!(
+        st[0] + st[1],
+        (a.len() + b.len()) as u64,
+        "every byte once: {st:?}"
+    );
+    assert!(
+        st[1] >= b.len() as u64,
+        "the second file waited for its commit: {st:?}"
+    );
+    assert!(st[4] <= live + 1, "no live read of the second file: {st:?}");
+    let p = pace_stats();
+    assert_eq!((p[1], p[2]), (0, 0), "nothing was held: {p:?}");
+    assert!(
+        summary().contains("2 files left to their commit"),
+        "{}",
+        summary()
+    );
+}
+
+/// A group written again after its file was left to the commit is read back with its new bytes.
+#[test]
+fn a_group_written_again_in_a_file_left_to_the_commit_is_judged_by_its_new_bytes() {
+    let _k = Knobs;
+    let t = tmp("defer-again");
+    let root = t.join("dest");
+    std::fs::create_dir_all(&root).unwrap();
+    let d = data(10 * G + 5, 35);
+    let mut wrong = d.clone();
+    wrong[3 * G + 9] ^= 1;
+    let m = Manifest {
+        entries: vec![file("big.bin", d.len() as u64)],
+    };
+    let job = CApplyJob::begin(&t.join("jobs"), &root, gen::JF_READBACK, &m, 0);
+    disk(c"rb_defer=2");
+    send_groups(&job, 0, &wrong, &(0..10).collect::<Vec<_>>());
+    std::thread::sleep(std::time::Duration::from_millis(400)); // durable
+    send_groups(&job, 0, &d, &[3, 10]);
+    job.root(0, *blake3::hash(&d).as_bytes());
+    assert_eq!(job.wait(10_000), 0, "{}", job.events());
+    assert!(std::fs::read(root.join("big.bin")).unwrap() == d);
+    assert_eq!(rb_stats()[3], 0);
+}
+
+/// One chunk of a file written at a time: the file is whole, and small files go past the chunks that wait.
+#[test]
+fn one_writer_per_file_writes_every_byte_and_lets_other_files_by() {
+    let _k = Knobs;
+    let t = tmp("writers");
+    let root = t.join("dest");
+    std::fs::create_dir_all(&root).unwrap();
+    let (a, b, c) = (data(30 * G + 7, 36), data(20 * G, 37), data(100, 38));
+    let m = Manifest {
+        entries: vec![
+            file("a.bin", a.len() as u64),
+            file("b.bin", b.len() as u64),
+            file("c.txt", c.len() as u64),
+        ],
+    };
+    let job = CApplyJob::begin(&t.join("jobs"), &root, gen::JF_READBACK, &m, 0);
+    disk(c"writers=1");
+    unsafe { ava1_test_chunk_delay(5) };
+    send_groups(&job, 0, &a, &(0..31).rev().collect::<Vec<_>>());
+    job.record(2, &c, *blake3::hash(&c).as_bytes());
+    send_groups(&job, 1, &b, &(0..20).collect::<Vec<_>>());
+    job.root(0, *blake3::hash(&a).as_bytes());
+    job.root(1, *blake3::hash(&b).as_bytes());
+    assert_eq!(job.wait(30_000), 0, "{}", job.events());
+    assert!(std::fs::read(root.join("a.bin")).unwrap() == a);
+    assert!(std::fs::read(root.join("b.bin")).unwrap() == b);
+    assert!(std::fs::read(root.join("c.txt")).unwrap() == c);
 }
