@@ -111,7 +111,8 @@ static int plan_next(plan_t *p, uint64_t *off, size_t *len, int *send) {
     *send = !(p->dur && ava1_rset_covers(p->dur, at, at + (p->size - at < AVA1_GROUP_LEN ? p->size - at : AVA1_GROUP_LEN)));
     while (p->g < p->n && l < p->chunk) {
         uint64_t gs = p->g * AVA1_GROUP_LEN, gl = p->size - gs < AVA1_GROUP_LEN ? p->size - gs : AVA1_GROUP_LEN;
-        if (!(p->dur && ava1_rset_covers(p->dur, gs, gs + gl)) != *send) break;
+        int have = p->dur && ava1_rset_covers(p->dur, gs, gs + gl);
+        if (have == *send) break; /* another state: the next piece's */
         l += gl;
         p->g++;
     }
