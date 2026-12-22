@@ -1384,11 +1384,126 @@ static int staged_tree_landed(ava1_job_t *j) {
     return all;
 }
 
+/* File `i` is in `tree` (the job's <root> or its .ava-part). Whatever it holds: a file that was finished is
+ * its owner's to change. Only a path that does not exist is a no; any other failure to look is not. */
+static int file_there(const ava1_job_t *j, const char *tree, uint32_t i) {
+    const char *rel = (j->flags & AVA1_JF_SINGLE_FILE) ? "" : ava1_mstore_path(&j->m, i);
+    char p[AVA1_PATH_CAP];
+    struct stat st;
+    int k;
+    if (!rel) return 1;
+    for (k = 0; k <= ava1_apply_held_rel(rel); k++) { /* a held file: under its own name, or not yet released */
+        if (snprintf(p, sizeof p, "%s%s%s%s", tree, *rel ? "/" : "", rel, k ? ".ava-hold" : "") >= (int)sizeof p) return 1;
+        if (lstat(p, &st) == 0 || (errno != ENOENT && errno != ENOTDIR)) return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    policy_t p;
+    const char *tree;
+} missing_t;
+
+static void missing_stripe(ava1_job_t *j, void *arg, uint32_t s) {
+    missing_t *a = arg;
+    uint32_t i;
+    for (i = s; i < j->m.n; i += a->p.stripes) {
+        if (j->m.e[i].kind != AVA1_ENTRY_FILE || !ava1_bits_get(&j->done, i) || file_there(j, a->tree, i)) continue;
+        pthread_mutex_lock(&a->p.mu);
+        ava1_bits_set(&a->p.hit, i);
+        pthread_mutex_unlock(&a->p.mu);
+    }
+}
+
+/* A staged job whose tree is in place: its .ava-part is gone and <root> is a folder. (Or a journaled Done
+ * says so, whatever has taken the .ava-part name since.) */
+static int tree_in_place(const ava1_job_t *j) {
+    struct stat st;
+    if (!j->staged || !j->dest_held || (j->flags & AVA1_JF_SINGLE_FILE)) return 0;
+    if (!j->replay_done && (lstat(j->base, &st) == 0 || errno != ENOENT)) return 0;
+    return lstat(j->root, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+/* From here on the job writes into <root> itself, like a merge; the caller has the journal say so. */
+static void work_in_place(ava1_job_t *j) {
+    pthread_mutex_lock(&j->mu);
+    j->staged = j->dest_held = 0;
+    snprintf(j->base, sizeof j->base, "%s", j->root);
+    pthread_mutex_unlock(&j->mu);
+}
+
+/* A name of the manifest that a merge would write another file's part under (SPEC.md 15.1): the status. */
+static uint16_t part_names_ok(const ava1_mstore_t *m, char *msg, size_t cap) {
+    uint32_t pf, pe;
+    int c = ava1_mstore_part_clash(m, &pf, &pe);
+    if (c == 0) return AVA1_STATUS_OK;
+    if (c > 0)
+        snprintf(msg, cap, "%.48s is the name %.48s is written under until it is complete", ava1_mstore_path(m, pe),
+                 ava1_mstore_path(m, pf));
+    else snprintf(msg, cap, "out of memory");
+    return c > 0 ? AVA1_ERR_PATH : AVA1_ERR_INTERNAL;
+}
+
+/* A resume (SPEC.md 13.4): finished files that were deleted since are not done, and are sent again. Before
+ * the map, on the job thread, with nothing of the job in flight. */
+static uint16_t resend_missing(ava1_job_t *j, char *msg, size_t cap) {
+    missing_t a;
+    uint32_t i, gone;
+    int placed = tree_in_place(j);
+    uint16_t status = AVA1_STATUS_OK;
+    if (j->replay_done && j->replay_status != AVA1_STATUS_OK) return AVA1_STATUS_OK; /* it ended without them */
+    pthread_mutex_lock(&j->mu);
+    if (j->replay_done)
+        for (i = 0; i < j->m.n; i++)
+            if (j->m.e[i].kind == AVA1_ENTRY_FILE) ava1_bits_set(&j->done, i);
+    recount(j);
+    i = j->files_done;
+    pthread_mutex_unlock(&j->mu);
+    if (!i) return AVA1_STATUS_OK;
+    memset(&a, 0, sizeof a);
+    a.tree = placed ? j->root : j->base;
+    a.p.stripes = j->want_workers ? j->want_workers : 1;
+    if (ava1_bits_init(&a.p.hit, j->m.n) != 0) {
+        snprintf(msg, cap, "out of memory");
+        return AVA1_ERR_INTERNAL;
+    }
+    pthread_mutex_init(&a.p.mu, NULL);
+    if (ava1_apply_parallel(j, missing_stripe, &a, a.p.stripes) == 0 && (gone = ava1_bits_count(&a.p.hit)) != 0) {
+        fprintf(stderr, "[ava1] job %02x%02x%02x%02x: %u finished files are no longer there and are asked for again\n",
+                j->id[0], j->id[1], j->id[2], j->id[3], (unsigned)gone);
+        if (placed && (status = part_names_ok(&j->m, msg, cap)) == AVA1_STATUS_OK) work_in_place(j);
+        if (status == AVA1_STATUS_OK) {
+            for (i = 0; i < j->m.n; i++)
+                if (ava1_bits_get(&a.p.hit, i)) {
+                    pthread_mutex_lock(&j->mu);
+                    ava1_bits_clear(&j->done, i);
+                    pthread_mutex_unlock(&j->mu);
+                    if (j->lf[i]) drop_part(j, i); /* it starts afresh */
+                }
+            pthread_mutex_lock(&j->mu);
+            j->replay_done = 0;
+            recount(j);
+            pthread_mutex_unlock(&j->mu);
+            /* One step: without the files, without the Done, with the staging as it is now. Should it fail, the
+             * old journal stands and the next resume finds the same files missing. */
+            (void)ava1_apply_compact(j);
+        }
+    }
+    ava1_bits_free(&a.p.hit);
+    pthread_mutex_destroy(&a.p.mu);
+    return status;
+}
+
 /* The map for a manifest that is in place: prepared once, then answered from the state. */
 static void answer(ava1_job_t *j) {
     char msg[160] = "";
     uint16_t st;
     uint32_t i;
+    if (!j->prepared && (st = resend_missing(j, msg, sizeof msg)) != AVA1_STATUS_OK) {
+        emit_map(j, st, msg);
+        ava1_apply_fail(j, st, msg, 0, 0);
+        return;
+    }
     if (j->replay_done) {
         /* The journal says the job ended: every byte was durable. All done, then the
          * journaled status — the idempotent answer to a sender that lost the first JobDone. */
@@ -1557,6 +1672,16 @@ static void recv_events_take(ava1_job_t *j) {
             emit_map(j, AVA1_ERR_BUSY, "the previous run of this job is still closing; try again");
             return;
         }
+        if (end && j->kind == AVA1_JOB_UPLOAD && j->have_manifest && j->final_status == AVA1_STATUS_OK) {
+            /* So with a file deleted since: the next JobOpen, from the journal, asks for it. */
+            uint32_t i;
+            for (i = 0; i < j->m.n; i++)
+                if (j->m.e[i].kind == AVA1_ENTRY_FILE && !file_there(j, j->root, i)) {
+                    ava1_mstore_free(&in);
+                    emit_map(j, AVA1_ERR_BUSY, "files of this finished job were deleted since; try again");
+                    return;
+                }
+        }
         ava1_mstore_free(&in);
         emit_map(j, j->final_status, j->message);
         ava1_apply_done_again(j);
@@ -1575,23 +1700,19 @@ static void recv_events_take(ava1_job_t *j) {
         emit_map(j, AVA1_ERR_PROTOCOL, "the manifest does not match its end");
         return;
     }
+    /* A new file list for a staged job whose tree has reached its place (it had finished): the changes are
+     * made there. Staged again, they would end as a second tree that cannot replace the first. */
+    if (j->have_manifest && !j->prepared && memcmp(hash, j->manifest_hash, 32) != 0 && tree_in_place(j) &&
+        (j->replay_done || (j->m.files > 0 && j->files_done >= j->m.files)))
+        work_in_place(j);
     /* A merge writes each file through `<path>.ava-part` beside it: an entry of that name would share
      * it with the file's part, and either one's bytes would land in the other. Refused before the
      * manifest is stored or journaled (and for one an earlier version stored: it is checked again). */
-    if (!j->staged && !(j->flags & AVA1_JF_SINGLE_FILE)) {
-        uint32_t pf, pe;
-        int c = ava1_mstore_part_clash(&in, &pf, &pe);
-        if (c != 0) {
-            if (c > 0)
-                snprintf(msg, sizeof msg, "%.48s is the name %.48s is written under until it is complete",
-                         ava1_mstore_path(&in, pe), ava1_mstore_path(&in, pf));
-            else snprintf(msg, sizeof msg, "out of memory");
-            ava1_mstore_free(&in);
-            st = c > 0 ? AVA1_ERR_PATH : AVA1_ERR_INTERNAL;
-            emit_map(j, st, msg);
-            ava1_apply_fail(j, st, msg, 0, 0);
-            return;
-        }
+    if (!j->staged && !(j->flags & AVA1_JF_SINGLE_FILE) && (st = part_names_ok(&in, msg, sizeof msg)) != AVA1_STATUS_OK) {
+        ava1_mstore_free(&in);
+        emit_map(j, st, msg);
+        ava1_apply_fail(j, st, msg, 0, 0);
+        return;
     }
     if (j->have_manifest && memcmp(hash, j->manifest_hash, 32) == 0) {
         ava1_mstore_free(&in); /* the same manifest: the replayed state stands */

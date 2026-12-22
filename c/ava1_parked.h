@@ -13,4 +13,6 @@ int ava1_parked_list(const uint8_t peer[32], const uint8_t *body, uint32_t len, 
 int ava1_parked_discard(const uint8_t peer[32], const uint8_t *body, uint32_t len, uint8_t *out, size_t cap,
                         size_t *out_len);
 
+/* Tests only: job.discard waits this long, the job's id held, before it deletes anything. */
+extern uint32_t ava1_parked_test_discard_delay_ms;
 #endif

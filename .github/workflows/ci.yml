@@ -150,7 +150,6 @@ jobs:
           mapfile -t args < <(python3 .github/scripts/ctest-shard.py "$SHARD" 2)
           cargo test -p ava1-ctest "${args[@]}" -- --test-threads=1
 
-  # Not in the gate yet: it has to have passed here first.
   tsan:
     name: C interop, TSan ${{ matrix.shard }}/2
     runs-on: ubuntu-24.04
@@ -223,7 +222,7 @@ jobs:
   gate:
     name: ci gate
     if: always()
-    needs: [lint, test, windows, msrv, ctest, sanitize, c, fuzz, package]
+    needs: [lint, test, windows, msrv, ctest, sanitize, tsan, c, fuzz, package]
     runs-on: ubuntu-24.04
     steps:
       - name: Every job passed

@@ -3,6 +3,22 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## 1.0.20
+
+What the 1.0.19 audit had found and left open, and tests for the fixes it shipped without. The wire format and the
+journal are unchanged.
+
+- Files deleted from a finished upload or download are sent again when the same job is run again. It used to answer
+  that everything was there. Files that are still there are left alone, also when they were edited. (C and Rust)
+- A finished upload to a new folder that is sent again later with a changed file list no longer fails at its end: the
+  changes are made in the folder. (C)
+- A receiver too busy to read for a while no longer takes the other device for gone. (Rust)
+- A piece of a file that arrives twice no longer leaves a stray `.ava-part` file beside the finished one. (Rust)
+
+New in the Rust API: `Sink::missing`, with a default, so existing sinks need no change.
+
+Checks: ThreadSanitizer is a required check in CI. Not tested on a PS5 yet.
+
 ## 1.0.19
 
 An audit of the C library and the Rust crate. The main fixes have regression tests; some of the smaller ones do not.

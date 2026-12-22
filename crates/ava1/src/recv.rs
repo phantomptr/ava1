@@ -82,6 +82,12 @@ pub trait Sink: Send + Sync {
     }
     /// Nothing is unswept: removes the pack files.
     fn log_cleanup(&self) {}
+    /// A resume: the files of `done` (the journal calls them finished) that are no longer there,
+    /// because someone deleted them since. They are sent again. A file that is there counts,
+    /// whatever it holds now: it is its owner's to change. The default misses none.
+    fn missing(&self, _done: &BTreeSet<u32>) -> Vec<u32> {
+        Vec::new()
+    }
     /// The resume check's read (SPEC.md §13.4).
     fn read_at(&self, id: u32, off: u64, buf: &mut [u8]) -> io::Result<usize>;
     /// A relay keeps no durable bytes. Its need hint comes from the destination
@@ -869,6 +875,21 @@ impl Sink for LocalSink {
         }
     }
 
+    fn missing(&self, done: &BTreeSet<u32>) -> Vec<u32> {
+        let st = self.st.lock().unwrap();
+        done.iter()
+            .copied()
+            .filter(|&id| {
+                std::fs::symlink_metadata(self.path(&st, id, false)).is_err_and(|e| {
+                    matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    )
+                })
+            })
+            .collect()
+    }
+
     fn read_at(&self, id: u32, off: u64, buf: &mut [u8]) -> io::Result<usize> {
         let p = {
             let st = self.st.lock().unwrap();
@@ -1358,6 +1379,9 @@ struct Large {
     hasher_cvs: Option<Arc<Mutex<Outboard>>>,
     written: RangeSet,
     durable: RangeSet,
+    /// Every range taken since the file (re)started, durable ones included. `written` and `durable`
+    /// leave out what a running batch holds, so only this tells a late duplicate.
+    taken: RangeSet,
     root: Option<[u8; 32]>,
     /// A relay's root of a one-group file, hashed from the chunk as it passed through (nothing
     /// is kept to read back).
@@ -1390,6 +1414,7 @@ fn new_large(dir: &std::path::Path, m: &Manifest, id: u32) -> Result<Large, Send
         hasher_cvs,
         written: RangeSet::new(),
         durable: RangeSet::new(),
+        taken: RangeSet::new(),
         root: None,
         single: None,
     })
@@ -1509,6 +1534,12 @@ async fn apply_chunk(
         v.insert(new_large(dir, m, id)?);
     }
     let l = large.get_mut(&id).expect("inserted above");
+    // A late duplicate (a sender requeues the frames of a dead lane, though they may have arrived).
+    // The batch that holds the first copy may be renaming the part file: written again, the chunk
+    // would leave a new part file beside the finished one.
+    if !sink.transient_relay() && l.taken.covers(off, off + len) {
+        return Ok(());
+    }
     let s2 = sink.clone();
     let data = Arc::new(data);
     let d2 = data.clone();
@@ -1532,6 +1563,7 @@ async fn apply_chunk(
         l.single = Some(*blake3::hash(&data).as_bytes());
     }
     l.written.insert(off, off + len);
+    l.taken.insert(off, off + len);
     Ok(())
 }
 
@@ -1875,7 +1907,7 @@ async fn run_loop(
     let opened = tokio::task::spawn_blocking(move || Journal::open(&d2))
         .await
         .map_err(proto)?;
-    let (mut jnl, open_rec) = match opened {
+    let (mut jnl, mut open_rec) = match opened {
         Ok((j, recs)) => {
             for r in &recs {
                 st.apply(r);
@@ -1942,6 +1974,33 @@ async fn run_loop(
         st = s;
         sink.log_cleanup();
     }
+    // Finished files that were deleted since are sent again (SPEC.md §13.4). The journal is rewritten
+    // in one step: without them, without a Done they void, and with the staging as it is now (a staged
+    // tree that has reached its place is completed there, by every later run too).
+    if !sink.transient_relay() && !st.done.is_empty() {
+        if let Some(id) = st.done.iter().find(|id| m.entry(**id).is_none()) {
+            return Err(SendError::Protocol(format!(
+                "the journal names file {id}, which this manifest has none of"
+            )));
+        }
+        let (s2, d2) = (sink.clone(), st.done.clone());
+        let gone = tokio::task::spawn_blocking(move || s2.missing(&d2))
+            .await
+            .map_err(proto)?;
+        if !gone.is_empty() {
+            for id in gone {
+                st.apply(&Record::Reset(id));
+            }
+            st.finished = None;
+            if let Some((_, staged)) = sink.resume_key() {
+                open_rec.staged = u8::from(staged);
+            }
+            let (o2, s2) = (open_rec.clone(), st.clone());
+            jnl = tokio::task::spawn_blocking(move || jnl.compact(&o2, &s2).map(|()| jnl))
+                .await
+                .map_err(proto)??;
+        }
+    }
 
     if sink.transient_relay() {
         if let Some(hint) = &need_hint {
@@ -1998,6 +2057,7 @@ async fn run_loop(
             Large {
                 hasher_cvs: ob.map(|o| Arc::new(Mutex::new(o))),
                 written: RangeSet::new(),
+                taken: good.clone(),
                 durable: good,
                 root: st.roots.get(&id).copied(),
                 single: None,
@@ -5489,6 +5549,97 @@ mod tests {
     /// The batch that reset a file used to send the FileRetry itself and then, at its fold,
     /// drop the file's state — including the resend the sender had made in between, already
     /// acknowledged, so it never came again and the job hung.
+    /// A sender that hears nothing about its job takes the receiver for lost (SPEC.md §16.9): one that
+    /// waits for data says so every few seconds.
+    #[tokio::test]
+    async fn a_waiting_receiver_says_it_is_there() {
+        let job = [0x5c; 16];
+        let Wired {
+            mut link,
+            mut peer,
+            _keep,
+            ..
+        } = wired(job, None);
+        let o = opts("status", 64 << 20, None);
+        let jobs_dir = o.jobs_dir.clone();
+        let m = Arc::new(small_manifest(&[5]));
+        let task =
+            tokio::spawn(async move { run(&mut link, m, None, Arc::new(NoopSink), o).await });
+        let told = tokio::time::timeout(4 * STATUS_EVERY, async {
+            for _ in 0..2 {
+                while peer.recv().await.unwrap().ty != gen::Status::TYPE {}
+            }
+        });
+        assert!(told.await.is_ok(), "no Status while it waits");
+        task.abort();
+        let _ = std::fs::remove_dir_all(&jobs_dir);
+    }
+
+    /// A sender requeues the frames of a dead lane, though they may have arrived: a chunk of a file
+    /// whose batch has just renamed it into place must not make a new part file beside it.
+    #[tokio::test]
+    async fn a_duplicate_chunk_during_the_commit_leaves_no_part_file() {
+        let job = [0x5b; 16];
+        let Wired {
+            mut link,
+            router,
+            mut peer,
+            _keep,
+        } = wired(job, None);
+        let o = opts("dupchunk", 64 << 20, None);
+        let jobs_dir = o.jobs_dir.clone();
+        let root = jobs_dir.with_extension("dest");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap(); // a merge: each file through its own part file
+        let size = 2 * GROUP;
+        let m = Arc::new(small_manifest(&[size, size]));
+        let gate = Arc::new(Gate::default());
+        let sink: Arc<dyn Sink> = Arc::new(CommitGateSink {
+            inner: LocalSink::new(root.clone(), false).with_log(false, PackOpts::default()),
+            gate: gate.clone(),
+        });
+        let task = tokio::spawn(async move { run(&mut link, m, None, sink, o).await });
+        let data = [vec![1u8; size as usize], vec![2u8; size as usize]];
+        let chunk = |id: usize| Chunk {
+            job_id: job,
+            file_id: id as u32,
+            offset: 0,
+            data: data[id].clone(),
+        };
+        for (id, d) in data.iter().enumerate() {
+            router
+                .route_control(frame_of(
+                    &FileRoot {
+                        job_id: job,
+                        file_id: id as u32,
+                        root: root_of(d),
+                    },
+                    0,
+                ))
+                .await;
+            router.route_lane(1, frame_of(&chunk(id), id as u32)).await;
+        }
+        // File 1's commit is held, so the batch runs on; file 0 is in place already.
+        gate.entered(1).await;
+        let t = Instant::now();
+        while !root.join("f0").exists() && t.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        router.route_lane(1, frame_of(&chunk(0), 2)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        gate.open();
+        until(&mut peer, JobDone::TYPE).await;
+        task.await.unwrap().unwrap();
+        let mut names: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        let _ = std::fs::remove_dir_all(&jobs_dir);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(names, ["f0", "f1"]);
+    }
+
     #[tokio::test]
     async fn a_resend_during_the_batch_that_reset_the_file_is_kept() {
         resend_after_a_reset("reset-during", [0x77; 16], true).await;

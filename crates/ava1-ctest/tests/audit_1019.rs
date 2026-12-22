@@ -4,11 +4,12 @@
 mod common;
 
 use std::ffi::CString;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ava1::conn::{FrameReader, FrameWriter};
 use ava1::gen::{self, ClientInfo, HelloInfo, Hs1, Hs2, Hs3, JobCopy, JobMap, JobOpen, JobOpenAck};
-use ava1::gen::{FileRange, JobRef, ManifestEnd, SkipProgress, Welcome};
+use ava1::gen::{FileRange, JobRef, ManifestEnd, ServerInfo, SkipProgress, Welcome};
 use ava1::keys::{self, Handshake, Identity};
 use ava1::peers::PeerStore;
 use ava1::router::{Inbound, JobLink};
@@ -26,8 +27,21 @@ extern "C" {
         root: *const std::ffi::c_char,
         token: *mut u8,
     ) -> i32;
+    fn ava1_server_dial(
+        host: *const std::ffi::c_char,
+        port: u16,
+        expect: *const u8,
+        token: *const u8,
+        job: *const u8,
+        lanes: u16,
+        sid_out: *mut u8,
+        why: *mut std::ffi::c_char,
+        cap: usize,
+    ) -> i32;
     fn ava1_server_forget(key: *const u8) -> i32;
     fn ava1_test_set_open_work_delay_ms(ms: u32);
+    fn ava1_test_refuse_key(key: *const u8);
+    fn ava1_test_no_shared_jobs(on: i32);
 }
 
 fn data_server(d: &std::path::Path) -> CServer {
@@ -70,6 +84,125 @@ async fn knock(addr: &str, me: &Identity, token: [u8; 16]) -> u8 {
     r.recv().await.unwrap().ty
 }
 
+/// A download's totals are in `job.list`, and a node without `CAP_SHARED_JOBS` lets no other device read or
+/// cancel it; with it, they may.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_is_listed_whole_and_is_its_devices_alone_without_shared_jobs() {
+    ava1_ctest::c_set_read_allowed(true);
+    for shared in [false, true] {
+        let d = dir("shared-jobs");
+        let f = d.join("f.bin");
+        std::fs::write(&f, vec![1u8; 1 << 20]).unwrap();
+        let (me, mine) = paired_client(&d.join("peers"));
+        let other = Arc::new(Identity::generate().unwrap());
+        PeerStore::load(&d.join("peers"))
+            .unwrap()
+            .add(other.public(), "tablet")
+            .unwrap();
+        unsafe { ava1_test_no_shared_jobs(i32::from(!shared)) };
+        let srv = data_server(&d);
+        unsafe { ava1_test_no_shared_jobs(0) };
+        let a = connect(&srv.addr(), me, mine.clone(), "a", calm())
+            .await
+            .unwrap();
+        let b = connect(&srv.addr(), other, mine, "b", calm())
+            .await
+            .unwrap();
+        let job = [0x36; 16];
+        let mut la = a.job(job);
+        open_download(&mut la, job, f.to_str().unwrap(), 4 << 20).await;
+        control(&mut la, ManifestEnd::TYPE).await;
+        let r = a.rpc(gen::METHOD_JOB_LIST, &[]).await.unwrap();
+        let list = gen::JobListResult::decode(&r.body).unwrap().jobs;
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].files_total, list[0].bytes_total), (1, 1 << 20));
+        let id = JobRef { job_id: job }.to_bytes().unwrap();
+        let want = if shared {
+            gen::STATUS_OK
+        } else {
+            gen::ERR_UNKNOWN_JOB
+        };
+        for method in [gen::METHOD_JOB_STATUS, gen::METHOD_JOB_CANCEL] {
+            assert_eq!(b.rpc(method, &id).await.unwrap().status, want, "{shared}");
+        }
+    }
+}
+
+/// A node that lets every device in under the session id it is told to use. True if it then got a lane.
+async fn impostor(l: tokio::net::TcpListener, me: Identity, sid: [u8; 16]) -> bool {
+    let (r, w) = l.accept().await.unwrap().0.into_split();
+    let (mut r, mut w) = (FrameReader::new(r), FrameWriter::new(w));
+    let mut hs = Handshake::responder(&me).unwrap();
+    let m1: Hs1 = r.recv().await.unwrap().decode().unwrap();
+    hs.read(&m1.noise).unwrap();
+    let nonce_s = [3u8; 16];
+    let info = ServerInfo {
+        version: gen::PROTOCOL_VERSION,
+        session_id: sid,
+        pair_commit: keys::pair_commit(&nonce_s),
+        ..Default::default()
+    };
+    let noise = hs.write(&info.to_bytes().unwrap()).unwrap();
+    w.send_msg(0, &Hs2 { noise }).await.unwrap();
+    let m3: Hs3 = r.recv().await.unwrap().decode().unwrap();
+    hs.read(&m3.noise).unwrap();
+    let k = hs.finish();
+    w.set_key(keys::control_key(&k.s2c));
+    let wel = Welcome {
+        knows_you: 1,
+        nonce_s,
+        launch_proof: None,
+    };
+    w.send_msg(0, &wel).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), l.accept())
+        .await
+        .is_ok()
+}
+
+/// The console that is dialled chooses the session's id: one that names a session in use is refused, or
+/// that console would be handed the other session's frames.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dialled_console_cannot_take_a_session_id_in_use() {
+    let d = dir("dial-sid");
+    let (me, mine) = paired_client(&d.join("peers"));
+    let srv = data_server(&d);
+    let s = connect(&srv.addr(), me, mine, "rust", calm())
+        .await
+        .unwrap();
+    for (sid, taken) in [(s.session_id(), true), ([0x77; 16], false)] {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let other = Identity::generate().unwrap();
+        let key = other.public();
+        let peer = tokio::spawn(impostor(l, other, sid));
+        let why = tokio::task::spawn_blocking(move || {
+            let (mut out, mut why) = ([0u8; 16], [0u8; 200]);
+            let host = CString::new("127.0.0.1").unwrap();
+            let rc = unsafe {
+                ava1_server_dial(
+                    host.as_ptr(),
+                    port,
+                    key.as_ptr(),
+                    [1u8; 16].as_ptr(),
+                    [2u8; 16].as_ptr(),
+                    1,
+                    out.as_mut_ptr(),
+                    why.as_mut_ptr().cast(),
+                    why.len(),
+                )
+            };
+            assert_ne!(rc, 0, "no lane ever joins");
+            let n = why.iter().position(|b| *b == 0).unwrap();
+            String::from_utf8_lossy(&why[..n]).into_owned()
+        });
+        // An id of its own is let through to its lanes: the refusal is about the id alone.
+        assert_eq!(peer.await.unwrap(), !taken);
+        let why = why.await.unwrap();
+        assert_eq!(why.contains("session id that is in use"), taken, "{why}");
+    }
+    assert!(!s.is_closed(), "the session that has the id goes on");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn forgetting_a_device_ends_the_tickets_it_gave_out() {
     let d = dir("forget-ticket");
@@ -92,6 +225,11 @@ async fn forgetting_a_device_ends_the_tickets_it_gave_out() {
         )
     };
     assert_eq!(rc, 0);
+    assert_eq!(knock(&srv.addr(), &other, token).await, Welcome::TYPE);
+    // Blocked, not removed: the same while it lasts.
+    unsafe { ava1_test_refuse_key(owner.public().as_ptr()) };
+    assert_eq!(knock(&srv.addr(), &other, token).await, gen::Error::TYPE);
+    unsafe { ava1_test_refuse_key(std::ptr::null()) };
     assert_eq!(knock(&srv.addr(), &other, token).await, Welcome::TYPE);
     assert_eq!(unsafe { ava1_server_forget(owner.public().as_ptr()) }, 0);
     assert_eq!(knock(&srv.addr(), &other, token).await, gen::Error::TYPE);

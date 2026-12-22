@@ -932,6 +932,11 @@ mismatch drops those ranges from the map. The C node re-hashes only that batch a
 durable groups to the journal — version 1 never requires re-verifying every durable group of a
 partial file. A receiver may check more: the Rust receiver re-hashes every durable group of
 every partial file and resets a file on any mismatch. The verify policy re-hashes whole files.
+A finished file whose path no longer exists (someone deleted it since) is not in the map either, also when
+the job had ended: the receiver looks for each one, and the sender sends the missing ones again. A path that
+exists counts whatever it holds, since a finished file is its owner's to change. When the job was staged and
+its tree is already at `<root>`, the receiver goes on there as in a merge and journals an Open that is not
+staged; a changed manifest for such a job (§11.5) is taken up the same way.
 
 13.5 Read-back (`JF_READBACK`). Every check above hashes the bytes as they arrived, so a write that
 landed wrong on the drive (a short or misplaced write, a filesystem or drive fault, another process
