@@ -137,6 +137,33 @@ impl Outbox {
         self.send_frame(M::TYPE, 0, channel, body).await
     }
 
+    /// `send`, with `before` run once there is room and before the frame is queued: what the
+    /// peer may rely on when it reads the frame is done by then.
+    pub(crate) async fn send_after<M: FrameMessage>(
+        &self,
+        channel: u32,
+        m: &M,
+        before: impl FnOnce(),
+    ) -> Result<(), Ava1Error> {
+        let body = m.to_bytes()?;
+        let counted = Counted::new(&self.unwritten);
+        let room = self
+            .tx
+            .reserve()
+            .await
+            .map_err(|_| Ava1Error::Lost("the connection has ended".into()))?;
+        before();
+        room.send(Out::Frame {
+            ty: M::TYPE,
+            flags: 0,
+            channel,
+            body: body.into(),
+            taken: None,
+        });
+        counted.queued();
+        Ok(())
+    }
+
     /// Queues an already-encoded frame with exact header flags and channel, waiting for
     /// room (the data plane's sends). The frame is queued whole or not at all, so a
     /// dropped future never leaves half a frame on the wire.

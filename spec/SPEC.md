@@ -516,7 +516,8 @@ probe replies), is an example of an application profile: `protocol/ps5upload-ava
 `MGMT_METHODS.md` in the ps5upload repository.
 
 7.4 RPC limits. A session has at most **8** requests in flight; the ninth answers `ERR_BUSY`
-(earlier drafts said 4). A request body is at most **56 KiB** and a reply body at most **256 KiB**,
+(earlier drafts said 4). A request stops counting before its reply is sent, so a client that has
+read a reply can call again at once. A request body is at most **56 KiB** and a reply body at most **256 KiB**,
 both enforced by the server (`RPC_REQUEST_MAX`, `RPC_REPLY_MAX`): a larger request answers
 `ERR_PROTOCOL` with the cause `request exceeds the 56 KiB RPC cap` and the session continues; a
 handler that returns more than 256 KiB is answered `ERR_INTERNAL` with the cause `reply exceeds the

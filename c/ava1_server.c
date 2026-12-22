@@ -54,6 +54,7 @@ static const uint8_t PROLOGUE[] = { 'A', 'V', 'A', '1', ' ', 'v', '1' };
 /* A connection shared by its reader thread and any RPC workers: freed by the last. */
 typedef struct {
     ava1_conn_t io;
+    pthread_mutex_t reply_mu; /* one RPC worker at a time sends its reply; taken before mu */
     int refs;    /* under mu */
     uint32_t ip; /* source address (network order), for the per-address limit */
     int ip_held; /* under mu: still counted against ip (given back early on supersede) */
@@ -480,6 +481,7 @@ static void conn_put(conn_t *k) {
      * reference has shut the socket down first (conn_main, supersede_locked), so the
      * join is bounded. */
     ava1_conn_destroy(&k->io);
+    pthread_mutex_destroy(&k->reply_mu);
     close(k->io.fd);
     crypto_wipe(k, sizeof *k);
     free(k);
@@ -1126,10 +1128,15 @@ static void *rpc_worker(void *arg) {
     } else if (status != AVA1_STATUS_OK)
         fprintf(stderr, "[ava1] rpc method %u -> status %d, %zu byte cause: %.*s\n", (unsigned)j->method, status, out_len,
                 (int)(out_len > 200 ? 200 : out_len), out ? (const char *)out : "");
-    (void)send_status(&j->k->io, j->ch, (uint16_t)status, out, out_len); /* an error carries its cause as UTF-8 text */
+    /* The slot is free before the reply leaves: a peer that has read it may call again at once, and that
+     * call is not a ninth. Only for the worker whose turn it is to send: the others keep their slots, so a
+     * peer that does not read its replies holds at most RPC_WORKERS + 1 workers. */
+    pthread_mutex_lock(&j->k->reply_mu);
     pthread_mutex_lock(&mu);
     if (sess_is_locked(j->idx, j->sid)) S.sessions[j->idx].rpc_inflight--;
     pthread_mutex_unlock(&mu);
+    (void)send_status(&j->k->io, j->ch, (uint16_t)status, out, out_len); /* an error carries its cause as UTF-8 text */
+    pthread_mutex_unlock(&j->k->reply_mu);
     free(out);
     free(j->body);
     conn_put(j->k);
@@ -2066,6 +2073,7 @@ static void *accept_main(void *arg) {
             continue;
         }
         ava1_conn_init(&k->io, fd);
+        pthread_mutex_init(&k->reply_mu, NULL);
         k->refs = 1;
         k->ip = ip;
         k->ip_held = 1;
@@ -2303,6 +2311,7 @@ static conn_t *conn_new_outbound(int fd) {
         return NULL;
     }
     ava1_conn_init(&k->io, fd);
+    pthread_mutex_init(&k->reply_mu, NULL);
     k->refs = 1;
     k->member = -1;
     return k;

@@ -988,17 +988,18 @@ async fn control(
                     } else {
                         reply
                     };
-                    // Waits for room (bounded: a stuck peer ends the link, which fails this).
+                    // Waits for room (bounded: a stuck peer ends the link, which fails this). The slot
+                    // is free before the reply leaves: a peer that has read it may call again at once.
                     let _ = outbox
-                        .send(
+                        .send_after(
                             channel,
                             &RpcResponse {
                                 status: reply.status,
                                 body: reply.body,
                             },
+                            || drop(permit),
                         )
                         .await;
-                    drop(permit);
                 });
             }
             PairPakeClient::TYPE => {

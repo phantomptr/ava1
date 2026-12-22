@@ -3,6 +3,11 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## Unreleased
+
+- A call made right after reading a reply could be refused as "busy" when the device already had 8 calls running,
+  although one had just ended. The place is now free before the reply is sent. (C; the same order in Rust)
+
 ## 1.0.21
 
 One addition to the C library. The wire format and the journal are unchanged.
