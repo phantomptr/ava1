@@ -574,7 +574,8 @@ void ava1_apply_fail(ava1_job_t *j, uint16_t status, const char *what, int err, 
     while (first && j->commits_inflight && !j->stopping) pthread_cond_wait(&j->cv, &j->mu);
     pthread_mutex_unlock(&j->mu);
     if (!first) return;
-    ava1_log_job_event(status == AVA1_STATUS_OK ? "done" : "fail", j, status);
+    if (!j->replay_done) /* else it ended before, and was logged then */
+        ava1_log_job_event(status == AVA1_STATUS_OK ? "done" : "fail", j, status);
     if (j->start_us) { /* the apply engine ran: where its time went (a download or a move has none) */
         char line[1024];
         (void)ava1_apply_summary(j, line, sizeof line);

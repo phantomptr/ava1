@@ -12,6 +12,8 @@ journal are unchanged.
   that everything was there. Files that are still there are left alone, also when they were edited. (C and Rust)
 - A finished upload to a new folder that is sent again later with a changed file list no longer fails at its end: the
   changes are made in the folder. (C)
+- Both also work at once: a finished upload that is run again is taken up from its journal, where 1.0.19 answered
+  "try again" for about 10 s when the files had changed. Older senders get this too, with an updated node. (C)
 - A receiver too busy to read for a while no longer takes the other device for gone. (Rust)
 - A piece of a file that arrives twice no longer leaves a stray `.ava-part` file beside the finished one. (Rust)
 

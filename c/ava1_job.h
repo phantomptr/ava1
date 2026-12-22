@@ -367,6 +367,9 @@ void ava1_job_free_one(const uint8_t id[16]);      /* unlists it and drops the t
  * it and frees it now (its threads joined, its files closed) and returns 0; otherwise drops
  * the caller's reference and returns -1 (someone else may still be running it). */
 int ava1_job_retire(ava1_job_t *j);
+/* The same for a transfer that has ended and settled, whether or not its session is still there: 0 = freed,
+ * the caller's reference with it; -1 = not such a job (or somebody else holds it), the reference is kept. */
+int ava1_job_retire_ended(ava1_job_t *j);
 /* ava1_job_retire for a job no session drives (#444: another device takes it over). Takes the
  * caller's reference. 0 = retired; -1 = a session is attached to it; -2 = someone else holds
  * it for the moment or its files are still settling (try again). */

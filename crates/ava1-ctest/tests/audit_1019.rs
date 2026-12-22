@@ -11,9 +11,12 @@ use ava1::conn::{FrameReader, FrameWriter};
 use ava1::gen::{self, ClientInfo, HelloInfo, Hs1, Hs2, Hs3, JobCopy, JobMap, JobOpen, JobOpenAck};
 use ava1::gen::{FileRange, JobRef, ManifestEnd, ServerInfo, SkipProgress, Welcome};
 use ava1::keys::{self, Handshake, Identity};
+use ava1::manifest;
 use ava1::peers::PeerStore;
 use ava1::router::{Inbound, JobLink};
+use ava1::send::{send_job, SendOptions};
 use ava1::session::connect;
+use ava1::source::LocalSource;
 use ava1::wire::{FrameMessage, Message};
 use ava1_ctest::CServer;
 use common::*;
@@ -82,6 +85,39 @@ async fn knock(addr: &str, me: &Identity, token: [u8; 16]) -> u8 {
     w.set_key(keys::control_key(&k.c2s));
     r.set_key(keys::control_key(&k.s2c));
     r.recv().await.unwrap().ty
+}
+
+/// The same job again right after it ended, on the same session, with files deleted and then with the source
+/// changed: each run succeeds at once. (A sender gives a "try again" to its user.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_upload_run_again_at_once_sends_what_is_missing_or_changed() {
+    let d = dir("again");
+    let src = d.join("src");
+    write_tree(&src, 30, |i| if i == 0 { 3 << 20 } else { 2000 });
+    let (me, mine) = paired_client(&d.join("peers"));
+    let srv = data_server(&d);
+    let s = connect(&srv.addr(), me, mine, "rust", calm())
+        .await
+        .unwrap();
+    let at = d.join("dest");
+    let run = || async {
+        let source = LocalSource::new(src.clone());
+        let m = Arc::new(manifest::walk(&source, &|_: &str| false).unwrap());
+        let o = SendOptions::upload(at.to_str().unwrap());
+        let mut link = s.job([0x37; 16]);
+        let r = send_job(&mut link, m, Arc::new(source), o).await.unwrap();
+        assert_eq!(r.status, 0);
+        assert!(same_tree(&src, &at));
+    };
+    run().await;
+    for i in 0..10 {
+        std::fs::remove_file(at.join(format!("d{i:02}/f{i:05}"))).unwrap();
+    }
+    run().await;
+    std::fs::write(src.join("d05/f00005"), b"changed").unwrap();
+    std::fs::write(src.join("d05/new"), b"new").unwrap();
+    run().await;
+    run().await;
 }
 
 /// A download's totals are in `job.list`, and a node without `CAP_SHARED_JOBS` lets no other device read or

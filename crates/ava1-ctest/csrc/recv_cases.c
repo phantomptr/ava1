@@ -516,14 +516,16 @@ static const char *deleted_whole(void) {
 static const char *deleted_while_listed(void) {
     ava1_job_t *j;
     TRY(send_tree());
-    CHECK(rm("/b") == 0);
-    counts_reset();
-    CHECK((j = open_job(0, NULL)) != NULL);
-    manifest(j, TREE, 3);
-    WAIT(GET(n_maps), 30000);
-    CHECK(GET(map_status) == AVA1_ERR_BUSY && !GET(n_dones));
+    CHECK((j = ava1_job_find(ID)) != NULL); /* still in the table */
     ava1_job_put(j);
-    return NULL;
+    CHECK(rm("/b") == 0);
+    TRY(offer(TREE, 3, &j)); /* at the first try: a sender does not try again by itself */
+    CHECK(j->files_done == 2 && !GET(n_dones));
+    send_small(j, 0, 'B', 4000);
+    WAIT(GET(n_dones), 30000);
+    CHECK(GET(done_status) == AVA1_STATUS_OK);
+    ava1_job_put(j);
+    return tree_whole();
 }
 
 static const char *changed_after_the_end(void) {

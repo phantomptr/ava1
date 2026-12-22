@@ -642,6 +642,16 @@ ava1_job_t *ava1_recv_open(const ava1_recv_spec_t *s, ava1_job_open_ack_t *ack, 
         if (dead && ava1_job_retire(j) != 0)
             return refuse(ack, AVA1_ERR_BUSY, msg, cap, "the job's previous session is still closing");
         if (dead) j = NULL;
+        /* A finished upload is taken up from its journal, not from memory: its files may have been deleted
+         * or its source changed since, and only that way does this very open ask for what is missing. */
+        else if (s->kind == AVA1_JOB_UPLOAD && j->finished && j->final_status == AVA1_STATUS_OK) {
+            int tries = 0;
+            /* Just ended, it may still be settling: a moment for that, then its own answer has to do. */
+            while (j && tries++ < 200) {
+                if (ava1_job_retire_ended(j) == 0) j = NULL; /* freed */
+                else ava1_platform_sleep_ms(10);
+            }
+        }
     }
     if (j) { /* re-attach: a new session for a job still in memory */
         pthread_mutex_lock(&j->mu);
