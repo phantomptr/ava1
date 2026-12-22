@@ -70,6 +70,9 @@ fn set_key_is_called_only_where_a_connection_is_keyed() {
     let mut sites = Vec::new();
     for e in std::fs::read_dir(&src).unwrap() {
         let p = e.unwrap().path();
+        if p.extension().is_none_or(|x| x != "rs") {
+            continue; // an editor's or a tool's own folder
+        }
         let text = std::fs::read_to_string(&p).unwrap();
         // Production code only: drop the file's `#[cfg(test)] mod tests { .. }` block (a test-only
         // accessor earlier in the file must not hide the code after it).
