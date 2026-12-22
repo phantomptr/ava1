@@ -1458,9 +1458,11 @@ static uint16_t adopt(ava1_job_t *j, ava1_mstore_t *in, const uint8_t hash[32], 
         ava1_apply_crash(j); /* tests: the renames are done, the manifest and journal are not */
         return AVA1_STATUS_OK;
     }
+    pthread_mutex_lock(&j->mu); /* a status reader looks at them */
     memcpy(j->manifest_hash, hash, 32);
     j->have_manifest = 1;
     j->replay_done = 0;
+    pthread_mutex_unlock(&j->mu);
     if (ava1_mstore_blob(&j->m, &blob, &len) != 0) {
         ava1_bits_free(&changed);
         snprintf(msg, cap, "out of memory");

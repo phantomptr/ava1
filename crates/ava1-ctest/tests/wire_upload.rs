@@ -696,8 +696,10 @@ async fn a_lane_frame_checked_before_a_new_manifest_is_queued_before_it_replaces
     let tx = link.lane(lane).unwrap().tx;
     // The job thread takes its time before re-preparing; the feeder, in that time, checks a
     // chunk for file 1 against manifest A and is slow to queue it.
-    srv.knob("reprep_delay_ms", 300);
-    srv.knob("feed_check_delay_ms", 700);
+    // A sanitized build needs far longer to seal and open the chunk's 1 MiB.
+    let slow = if cfg!(ava1_ctest_sanitize) { 8 } else { 1 };
+    srv.knob("reprep_delay_ms", 300 * slow);
+    srv.knob("feed_check_delay_ms", 700 * slow);
     let b = Manifest {
         entries: vec![file("a", big.len() as u64)],
     };

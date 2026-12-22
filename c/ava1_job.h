@@ -288,7 +288,7 @@ struct ava1_job {
     uint8_t end_hash[32];
     void (*on_events)(ava1_job_t *j);  /* set by the receiver */
     void (*on_tick)(ava1_job_t *j);    /* set by the sender roles (Tasks 18-19) */
-    void *role;                     /* the sender state of JOB_DOWNLOAD / JOB_COPY */
+    _Atomic(void *) role;                     /* the sender state of JOB_DOWNLOAD / JOB_COPY */
     void (*role_free)(ava1_job_t *j);
     pthread_t thread;               /* the job thread: events, sync batches, commits, status */
     int thread_started;
