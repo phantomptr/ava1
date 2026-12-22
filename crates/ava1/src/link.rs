@@ -28,6 +28,26 @@ pub(crate) const DELIVER_DEPTH: usize = 64;
 /// The default slowest one frame may arrive or leave (after a `dead_after` grace) before
 /// the peer counts as gone: slow links are fine, a peer dripping a frame forever is not.
 pub(crate) const MIN_FRAME_RATE: u32 = 8 * 1024;
+/// Set while the reader waits for its owner to take a frame. It reads nothing then, so the peer's
+/// silence is our own doing. Cleared after `last_rx` is stamped: the peer gets a full `dead_after`
+/// from the moment we listen again.
+struct Delivering<'a> {
+    waiting: &'a AtomicBool,
+    last_rx: &'a AtomicU64,
+}
+impl<'a> Delivering<'a> {
+    fn new(waiting: &'a AtomicBool, last_rx: &'a AtomicU64) -> Self {
+        waiting.store(true, Ordering::SeqCst);
+        Self { waiting, last_rx }
+    }
+}
+impl Drop for Delivering<'_> {
+    fn drop(&mut self) {
+        self.last_rx.store(now_us(), Ordering::SeqCst);
+        self.waiting.store(false, Ordering::SeqCst);
+    }
+}
+
 /// How many heartbeat ticks in a row may put off declaring the peer dead because this
 /// process overslept. A machine that keeps stalling must not keep a dead link forever.
 pub(crate) const MAX_DEFERRALS: u32 = 2;
@@ -272,6 +292,7 @@ where
     let (tx, rx) = watch::channel(None::<String>);
     let tasks: Arc<Mutex<Vec<AbortHandle>>> = Arc::default();
     let last_rx = Arc::new(AtomicU64::new(now_us()));
+    let waiting = Arc::new(AtomicBool::new(false));
     let rtt = Arc::new(AtomicU64::new(0));
     // The stamps of the first and the latest Ping written: a Pong's echo outside them
     // answers no Ping of ours (it is in the future, or older than any), and is ignored.
@@ -381,6 +402,7 @@ where
     let reader_task = {
         let (outbox, close, rtt) = (outbox.clone(), close.clone(), rtt.clone());
         let pinged = pinged.clone();
+        let (waiting, last_rx) = (waiting.clone(), last_rx.clone());
         tokio::spawn(async move {
             loop {
                 let f = match reader.recv().await {
@@ -425,7 +447,14 @@ where
                         return close(why);
                     }
                     _ => {
-                        if deliver.send(f).await.is_err() {
+                        let sent = match deliver.try_send(f) {
+                            Err(mpsc::error::TrySendError::Full(f)) => {
+                                let _waiting = Delivering::new(&waiting, &last_rx);
+                                deliver.send(f).await.is_ok()
+                            }
+                            r => r.is_ok(),
+                        };
+                        if !sent {
                             return close("session ended".into());
                         }
                     }
@@ -436,6 +465,7 @@ where
 
     let heartbeat_task = {
         let (outbox, close, last_rx) = (outbox.clone(), close.clone(), last_rx.clone());
+        let waiting = waiting.clone();
         tokio::spawn(async move {
             let mut iv = tokio::time::interval(timing.ping_every);
             iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -453,10 +483,12 @@ where
                 let overslept =
                     Duration::from_micros(now.saturating_sub(prev_tick)) > timing.ping_every * 3;
                 prev_tick = now;
+                // Read before `last_rx`, which is stamped before this is cleared.
+                let not_reading = waiting.load(Ordering::SeqCst);
                 // Any byte counts: a large frame still arriving is proof of life.
                 let quiet =
-                    Duration::from_micros(now.saturating_sub(last_rx.load(Ordering::Relaxed)));
-                if quiet <= timing.dead_after {
+                    Duration::from_micros(now.saturating_sub(last_rx.load(Ordering::SeqCst)));
+                if quiet <= timing.dead_after || not_reading {
                     deferred = 0;
                 } else if overslept && deferred < MAX_DEFERRALS {
                     deferred += 1;
@@ -643,6 +675,39 @@ mod tests {
             "stamped {} us after it was queued",
             ping.t_us.saturating_sub(queued_at)
         );
+    }
+
+    /// An owner that takes no frame for longer than `dead_after` stops the reader, not the peer: the
+    /// link stays. Once the owner reads on, a peer that is silent is found dead as ever.
+    #[tokio::test]
+    async fn a_full_inbox_is_not_a_dead_peer() {
+        let timing = Timing {
+            ping_every: Duration::from_millis(50),
+            dead_after: Duration::from_millis(400),
+            handshake: Duration::from_secs(1),
+            min_frame_rate: MIN_FRAME_RATE,
+        };
+        let (a, b) = duplex(1 << 20);
+        let ((ar, aw), (_br, bw)) = (split(a), split(b));
+        let (tx, mut rx) = mpsc::channel(1);
+        let (link, _outbox) = drive(FrameReader::new(ar), FrameWriter::new(aw), timing, tx);
+        let mut peer_w = FrameWriter::new(bw);
+        let m = RpcResponse {
+            status: 0,
+            body: vec![1],
+        };
+        for _ in 0..3 {
+            peer_w.send_msg(0, &m).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!link.is_closed(), "closed: {}", link.reason());
+        for _ in 0..3 {
+            assert_eq!(rx.recv().await.unwrap().ty, RpcResponse::TYPE);
+        }
+        let why = tokio::time::timeout(Duration::from_secs(20), link.closed())
+            .await
+            .expect("a silent peer is still found dead");
+        assert!(why.contains("stopped answering"), "{why}");
     }
 
     #[tokio::test]

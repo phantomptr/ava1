@@ -508,6 +508,20 @@ int ava1_job_retire(ava1_job_t *j) {
     return 0;
 }
 
+int ava1_job_retire_ended(ava1_job_t *j) {
+    int ok;
+    pthread_mutex_lock(&T.mu);
+    ok = listed_locked(j) && j->refs == 2 && transfer_ended(j);
+    if (ok) {
+        unlist(j);
+        j->refs = 1;
+    }
+    pthread_mutex_unlock(&T.mu);
+    if (!ok) return -1;
+    ava1_job_put(j); /* the last reference: its threads are joined now */
+    return 0;
+}
+
 int ava1_job_retire_parked(ava1_job_t *j) {
     int rc;
     pthread_mutex_lock(&T.mu);

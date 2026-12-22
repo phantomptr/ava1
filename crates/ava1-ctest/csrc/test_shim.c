@@ -201,6 +201,9 @@ size_t ava1_test_sizeof_opts(void) { return sizeof(ava1_test_opts_t); }
 /* The key the server's `refused` hook blocks (ava1_test_refuse_key; all zero: none, which no
  * peer's public key is). */
 static uint8_t g_refused_key[32];
+/* The next data server is started without CAP_SHARED_JOBS. */
+static int g_no_shared_jobs;
+void ava1_test_no_shared_jobs(int on) { g_no_shared_jobs = on; }
 static pthread_mutex_t g_refused_mu = PTHREAD_MUTEX_INITIALIZER;
 static int t_refused(const uint8_t key[32]) {
     static const uint8_t zero[32];
@@ -2311,7 +2314,9 @@ int ava1_test_server_start_data(const uint8_t secret[32], const char *peers_path
     cfg.rpc = data_rpc; /* the data plane's methods, then node.info */
     cfg.data = ava1_data_hooks();
     cfg.on_end = on_end;
-    cfg.caps = AVA1_CAP_DATA_PLANE | AVA1_CAP_SHARED_JOBS | AVA1_CAP_JOB_RECOVERY; /* what an application embedding the node does */
+    ava1_test_refuse_key(NULL);
+    cfg.refused = t_refused;
+    cfg.caps = AVA1_CAP_DATA_PLANE | (g_no_shared_jobs ? 0 : AVA1_CAP_SHARED_JOBS) | AVA1_CAP_JOB_RECOVERY; /* what an application embedding the node does */
     rc = ava1_server_start(&cfg);
     if (rc != 0) {
         ava1_data_stop();

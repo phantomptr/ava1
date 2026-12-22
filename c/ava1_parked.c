@@ -18,6 +18,7 @@
 #include "ava1_job.h"
 #include "ava1_journal.h"
 #include "ava1_manifest.h"
+#include "ava1_platform.h"
 #include "ava1_ranges.h"
 #include "blake3.h"
 
@@ -421,6 +422,8 @@ static void drop_merge_parts(const char *dir, const char *root) {
     free(p);
 }
 
+uint32_t ava1_parked_test_discard_delay_ms;
+
 int ava1_parked_discard(const uint8_t peer[32], const uint8_t *body, uint32_t len, uint8_t *out, size_t cap,
                         size_t *out_len) {
     const ava1_data_cfg_t *cfg = ava1_data_cfg();
@@ -467,6 +470,10 @@ int ava1_parked_discard(const uint8_t peer[32], const uint8_t *body, uint32_t le
     if (!(hold = ava1_job_create(r.job_id, no_owner))) {
         rc = AVA1_ERR_BUSY;
         goto out;
+    }
+    {
+        uint32_t ms = __atomic_load_n(&ava1_parked_test_discard_delay_ms, __ATOMIC_RELAXED);
+        if (ms) ava1_platform_sleep_ms(ms);
     }
     if (ava1_staged_part_of(dir, part, AVA1_MAX_PATH + 16)) {
         const char *self = strrchr(dir, '/');

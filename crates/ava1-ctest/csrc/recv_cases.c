@@ -9,7 +9,9 @@
 
 #include "ava1_apply.h"
 #include "ava1_b3.h"
+#include "ava1_copy.h"
 #include "ava1_data.h"
+#include "ava1_op.h"
 #include "ava1_parked.h"
 #include "ava1_platform.h"
 #include "ava1_recv.h"
@@ -19,7 +21,8 @@ typedef struct {
     uint64_t size, mtime;
 } ent_t;
 
-static const uint8_t ID[16] = { 7, 7, 7 }, OWNER[32] = { 9 };
+static uint8_t ID[16] = { 7, 7, 7 }; /* and the case: one that fails with its job open does not fail the next */
+static const uint8_t OWNER[32] = { 9 };
 static int n_maps, map_status, n_dones, done_status;
 static ava1_data_cfg_t cfg;
 static char root[256];
@@ -30,6 +33,10 @@ static int slow_no_space;      /* a preallocation takes a while and then finds t
 #define SET(v, x) __atomic_store_n(&(v), (x), __ATOMIC_SEQ_CST)
 
 static int yes(const char *p) { return p != NULL; }
+static int may_read(const char *p, int unsafe_read) {
+    (void)unsafe_read;
+    return p != NULL;
+}
 static int same(const char *a, const char *b) { return a && b; }
 
 static void emit(ava1_job_t *j, uint8_t type, uint8_t flags, const uint8_t *b, size_t n) {
@@ -385,6 +392,273 @@ static const char *an_edited_file_is_not_written_over(void) {
     return NULL;
 }
 
+static void restart(void) {
+    ava1_data_stop();
+    if (ava1_data_start(&cfg) != 0) abort();
+    counts_reset();
+}
+
+static int there(const char *suffix) {
+    char p[600];
+    struct stat st;
+    snprintf(p, sizeof p, "%s%s", root, suffix);
+    return lstat(p, &st) == 0;
+}
+
+static int rm(const char *suffix) {
+    char p[600];
+    snprintf(p, sizeof p, "%s%s", root, suffix);
+    return ava1_rm_tree(p);
+}
+
+/* Opens the job, offers `e`, and waits for its map: NULL, or what went wrong. *out holds a reference. */
+static const char *offer(const ent_t *e, uint32_t n, ava1_job_t **out) {
+    counts_reset();
+    CHECK((*out = open_job(0, NULL)) != NULL);
+    manifest(*out, e, n);
+    WAIT(GET(n_maps), 30000);
+    CHECK(GET(map_status) == AVA1_STATUS_OK);
+    return NULL;
+}
+
+#define TRY(x)                \
+    do {                      \
+        const char *e_ = (x); \
+        if (e_) return e_;    \
+    } while (0)
+
+/* c, the game's metadata (held back under another name until the end) and a file of several groups. */
+static const ent_t TREE[3] = { { "b", 4000, 5 }, { "sce_sys/param.json", 4000, 5 }, { "z", 262144, 5 } };
+
+static void send_root(ava1_job_t *j, uint32_t id, size_t n) {
+    uint8_t *z = calloc(1, n), r[32];
+    if (!z) abort();
+    ava1_b3_hash(z, n, r);
+    free(z);
+    (void)ava1_apply_root(j, id, r);
+}
+
+static const char *send_tree(void) {
+    ava1_job_t *j;
+    TRY(offer(TREE, 3, &j));
+    send_small(j, 0, 'B', 4000);
+    send_small(j, 1, 'P', 4000);
+    send_root(j, 2, 262144);
+    send_chunk(j, 2, 262144);
+    WAIT(GET(n_dones), 30000);
+    CHECK(GET(done_status) == AVA1_STATUS_OK);
+    ava1_job_put(j);
+    return NULL;
+}
+
+static const char *tree_whole(void) {
+    char p[600];
+    struct stat st;
+    CHECK(is_file("b", 'B', 4000) && is_file("sce_sys/param.json", 'P', 4000));
+    snprintf(p, sizeof p, "%s/z", root);
+    CHECK(lstat(p, &st) == 0 && st.st_size == 262144);
+    CHECK(!there(".ava-part") && !there("/z.ava-part") && !there("/sce_sys/param.json.ava-hold"));
+    return NULL;
+}
+
+static const char *deleted_then_again(void) {
+    ava1_job_t *j;
+    TRY(send_tree());
+    TRY(tree_whole());
+    /* nothing deleted: the answer is the old one, at once */
+    restart();
+    TRY(offer(TREE, 3, &j));
+    WAIT(GET(n_dones), 30000);
+    CHECK(GET(done_status) == AVA1_STATUS_OK);
+    ava1_job_put(j);
+    ava1_data_stop();
+    CHECK(rm("/b") == 0 && rm("/z") == 0);
+    CHECK(ava1_data_start(&cfg) == 0);
+    TRY(offer(TREE, 3, &j));
+    CHECK(j->files_done == 1 && !GET(n_dones));
+    send_small(j, 0, 'B', 4000);
+    WAIT(j->files_done == 2, 30000);
+    ava1_job_put(j);
+    restart(); /* interrupted: the next run goes on from there */
+    TRY(offer(TREE, 3, &j));
+    CHECK(j->files_done == 2 && !GET(n_dones));
+    send_root(j, 2, 262144);
+    send_chunk(j, 2, 262144);
+    WAIT(GET(n_dones), 30000);
+    CHECK(GET(done_status) == AVA1_STATUS_OK);
+    ava1_job_put(j);
+    TRY(tree_whole());
+    ava1_data_stop();
+    CHECK(rm("/sce_sys") == 0);
+    CHECK(ava1_data_start(&cfg) == 0);
+    TRY(offer(TREE, 3, &j));
+    CHECK(j->files_done == 2 && !GET(n_dones));
+    send_small(j, 1, 'P', 4000);
+    WAIT(GET(n_dones), 30000);
+    CHECK(GET(done_status) == AVA1_STATUS_OK);
+    ava1_job_put(j);
+    return tree_whole();
+}
+
+static const char *deleted_from_a_merge(void) {
+    (void)mkdir(root, 0755);
+    return deleted_then_again();
+}
+
+static const char *deleted_whole(void) {
+    TRY(send_tree());
+    ava1_data_stop();
+    CHECK(rm("") == 0);
+    CHECK(ava1_data_start(&cfg) == 0);
+    TRY(send_tree());
+    return tree_whole();
+}
+
+static const char *deleted_while_listed(void) {
+    ava1_job_t *j;
+    TRY(send_tree());
+    CHECK((j = ava1_job_find(ID)) != NULL); /* still in the table */
+    ava1_job_put(j);
+    CHECK(rm("/b") == 0);
+    TRY(offer(TREE, 3, &j)); /* at the first try: a sender does not try again by itself */
+    CHECK(j->files_done == 2 && !GET(n_dones));
+    send_small(j, 0, 'B', 4000);
+    WAIT(GET(n_dones), 30000);
+    CHECK(GET(done_status) == AVA1_STATUS_OK);
+    ava1_job_put(j);
+    return tree_whole();
+}
+
+static const char *changed_after_the_end(void) {
+    static const ent_t now[4] = { { "a", 4000, 5 }, { "b", 4000, 6 }, { "sce_sys/param.json", 4000, 5 }, { "z", 262144, 5 } };
+    ava1_job_t *j;
+    TRY(send_tree());
+    restart();
+    TRY(offer(now, 4, &j));
+    CHECK(j->files_done == 2);
+    send_small(j, 0, 'A', 4000);
+    send_small(j, 1, 'b', 4000);
+    WAIT(GET(n_dones), 30000);
+    if (GET(done_status) != AVA1_STATUS_OK) return "the changed job failed";
+    ava1_job_put(j);
+    CHECK(is_file("a", 'A', 4000) && is_file("b", 'b', 4000) && is_file("sce_sys/param.json", 'P', 4000));
+    CHECK(there("/z") && !there(".ava-part"));
+    return NULL;
+}
+
+static const char *part_deleted_midway(void) {
+    ava1_job_t *j;
+    TRY(offer(TREE, 3, &j));
+    send_small(j, 0, 'B', 4000);
+    WAIT(j->files_done == 1, 30000);
+    ava1_job_put(j);
+    restart();
+    WAIT(!has_log(), 30000); /* settled in place: the log would make it again */
+    ava1_data_stop();
+    CHECK(rm(".ava-part") == 0);
+    CHECK(ava1_data_start(&cfg) == 0);
+    TRY(send_tree());
+    return tree_whole();
+}
+
+static int discard_rc;
+static void *discard(void *arg) {
+    ava1_job_ref_t r;
+    uint8_t in[32], out[200];
+    size_t n;
+    ava1_w_t w;
+    (void)arg;
+    memcpy(r.job_id, ID, 16);
+    ava1_w_init(&w, in, sizeof in);
+    (void)ava1_job_ref_encode(&r, &w);
+    SET(discard_rc, ava1_parked_discard(OWNER, in, (uint32_t)w.len, out, sizeof out, &n));
+    return NULL;
+}
+
+static const char *discard_holds_the_job(void) {
+    ava1_job_t *j;
+    pthread_t t;
+    uint16_t st = 0;
+    TRY(offer(TREE, 3, &j));
+    send_small(j, 0, 'B', 4000);
+    WAIT(j->files_done == 1, 30000);
+    ava1_job_put(j);
+    restart(); /* on the disk alone, as after a stop */
+    WAIT(ava1_data_boot_recovered() && !has_log(), 30000); /* recovery holds the job while it settles its files */
+    SET(ava1_parked_test_discard_delay_ms, 1500);
+    SET(discard_rc, -1);
+    CHECK(pthread_create(&t, NULL, discard, NULL) == 0);
+    ava1_platform_sleep_ms(300);
+    j = open_job(0, &st); /* its files are about to go */
+    (void)pthread_join(t, NULL);
+    SET(ava1_parked_test_discard_delay_ms, 0);
+    CHECK(GET(discard_rc) == AVA1_STATUS_OK && !there(".ava-part"));
+    CHECK(!j && st == AVA1_ERR_BUSY);
+    TRY(send_tree());
+    return tree_whole();
+}
+
+static const char *copy_with_the_smallest_grant(void) {
+    char src[300], msg[200];
+    ava1_job_copy_t c;
+    ava1_job_t *j;
+    uint16_t st = 0;
+    struct stat a;
+    FILE *f;
+    snprintf(src, sizeof src, "%s.src", root);
+    CHECK((f = fopen(src, "w")) != NULL);
+    CHECK(ftruncate(fileno(f), 40 << 20) == 0);
+    fclose(f);
+    memset(&c, 0, sizeof c);
+    memcpy(c.job_id, ID, 16);
+    c.src = (const uint8_t *)src;
+    c.src_len = (uint16_t)strlen(src);
+    c.dest = (const uint8_t *)root;
+    c.dest_len = (uint16_t)strlen(root);
+    CHECK((j = ava1_copy_open(&c, OWNER, NULL, &st, msg, sizeof msg)) != NULL);
+    CHECK(j->credit == 8u << 20);
+    WAIT(j->finished, 60000);
+    CHECK(j->final_status == AVA1_STATUS_OK);
+    ava1_job_put(j);
+    CHECK(lstat(root, &a) == 0 && a.st_size == 40 << 20);
+    return NULL;
+}
+
+static int nothing(void *arg, ava1_op_ctx_t *c, const uint8_t *args, size_t n) {
+    (void)arg, (void)c, (void)args, (void)n;
+    return AVA1_STATUS_OK;
+}
+
+static const char *run_op(uint8_t op, uint8_t id, uint64_t want) {
+    ava1_job_run_t r;
+    uint8_t in[64], out[1024];
+    size_t n = 0;
+    ava1_w_t w;
+    ava1_job_t *j;
+    memset(&r, 0, sizeof r);
+    r.job_id[0] = id;
+    r.op = op;
+    ava1_w_init(&w, in, sizeof in);
+    CHECK(ava1_job_run_encode(&r, &w) == 0);
+    CHECK(ava1_op_run_rpc(in, (uint32_t)w.len, OWNER, out, sizeof out, &n) == AVA1_STATUS_OK);
+    CHECK((j = ava1_job_find(r.job_id)) != NULL);
+    WAIT(j->finished, 30000);
+    ava1_op_status_delivered(j, 1); /* its end has been read */
+    CHECK(ava1_op_keep_job_ms(j) == want);
+    ava1_job_put(j);
+    return NULL;
+}
+
+static const char *once_only_is_kept(void) {
+    const char *e;
+    CHECK(ava1_op_register(200, nothing, NULL) == 0);
+    CHECK(ava1_op_register_ex(201, nothing, NULL, AVA1_OP_ONCE) == 0);
+    e = run_op(200, 1, AVA1_OP_GRACE_MS);
+    if (!e) e = run_op(201, 2, cfg.park_ms);
+    ava1_op_unregister_all();
+    return e;
+}
+
 const char *ava1_test_recv_case(int n, const char *base) {
     static const char *(*const cases[])(void) = {
         recovery_keeps_the_log,
@@ -394,17 +668,30 @@ const char *ava1_test_recv_case(int n, const char *base) {
         a_settled_merge_is_not_parked,
         a_root_of_the_old_session_does_not_block_the_new,
         an_edited_file_is_not_written_over,
+        deleted_from_a_merge,
+        deleted_then_again,
+        deleted_whole,
+        deleted_while_listed,
+        changed_after_the_end,
+        part_deleted_midway,
+        discard_holds_the_job,
+        copy_with_the_smallest_grant,
+        once_only_is_kept,
     };
     int (*was)(ava1_job_t *, int, uint32_t) = ava1_apply_fault;
     const char *r;
+    ID[3] = (uint8_t)(n + 1);
     memset(&cfg, 0, sizeof cfg);
     snprintf(cfg.jobs_dir, sizeof cfg.jobs_dir, "%s/jobs", base);
     snprintf(root, sizeof root, "%s/dst", base);
     (void)mkdir(cfg.jobs_dir, 0755);
     cfg.may_write = yes;
+    cfg.may_read = may_read;
     cfg.same_device = same;
     cfg.sweep_age_ms = n == 3 ? 600000 : 60000;
-    if (n == 4) cfg.sweep_age_ms = 0;
+    if (n == 4 || (n >= 7 && n <= 13)) cfg.sweep_age_ms = 0;
+    if (n == 14) cfg.budget = 8u << 20;
+    if (n == 15) cfg.park_ms = 300000;
     cfg.recover_every_ms = 1000;
     if (n == 1) cfg.recover_every_ms = 600000; /* only the boot pass and the JobOpen recover */
     SET(fail_sweep_of, -2);

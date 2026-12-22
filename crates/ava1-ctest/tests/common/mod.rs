@@ -99,6 +99,11 @@ pub async fn upload(
             Ok(Err(SendError::Disconnected(_))) => {
                 tokio::time::sleep(Duration::from_millis(200)).await
             }
+            // The source changed under this attempt (a test that does so on purpose may get here before
+            // the lost connection is noticed): like a client, look at it again and go on.
+            Ok(Err(SendError::Source(e))) if e.to_string().contains("changed while") => {
+                tokio::time::sleep(Duration::from_millis(200)).await
+            }
             Ok(Err(e)) => panic!("upload failed: {e}"),
             Err(_) => panic!("upload: the job did not finish within {UPLOAD_DEADLINE:?}"),
         }
