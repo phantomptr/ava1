@@ -1076,6 +1076,7 @@ ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], con
         snprintf(msg, cap, "%s: %s", root, strerror(errno));
         return NULL;
     }
+    if (ava1_data_test_open_work_delay_ms) ava1_platform_sleep_ms(ava1_data_test_open_work_delay_ms);
     pthread_mutex_lock(&g_take_mu);
     if (sid && !ava1_server_alive(sid)) {
         pthread_mutex_unlock(&g_take_mu);

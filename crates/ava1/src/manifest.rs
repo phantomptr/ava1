@@ -62,17 +62,30 @@ pub fn part_name_clash(m: &Manifest) -> Option<(u32, u32)> {
                 && e.path.is_char_boundary(e.path.len() - n)
                 && e.path[e.path.len() - n..].eq_ignore_ascii_case(PART_SUFFIX)
         })
-        .map(|(i, e)| (e.path[..e.path.len() - n].to_ascii_lowercase(), i as u32))
+        .map(|(i, e)| (e.path[..e.path.len() - n].to_lowercase(), i as u32))
         .collect();
     if parts.is_empty() {
         return None;
     }
     m.entries.iter().enumerate().find_map(|(i, e)| {
         (e.kind == ENTRY_FILE)
-            .then(|| parts.get(&e.path.to_ascii_lowercase()))
+            .then(|| parts.get(&e.path.to_lowercase()))
             .flatten()
             .map(|&q| (i as u32, q))
     })
+}
+
+/// The first two entries with the same path under `key`, as (earlier, later): with
+/// it lowercased, the names a case-folding drive makes one.
+pub(crate) fn name_clash<K: std::hash::Hash + Eq>(
+    entries: &[Entry],
+    key: impl Fn(&str) -> K,
+) -> Option<(u32, u32)> {
+    let mut seen = std::collections::HashMap::with_capacity(entries.len());
+    entries
+        .iter()
+        .enumerate()
+        .find_map(|(i, e)| seen.insert(key(&e.path), i as u32).map(|q| (q, i as u32)))
 }
 
 /// Checks `p` against the manifest path rules of SPEC.md §11.2; a receiver runs it on
@@ -225,6 +238,12 @@ impl Manifest {
             });
         }
         pages
+    }
+
+    /// Whether two entries have the same path.
+    pub(crate) fn has_twins(&self) -> bool {
+        let mut seen = std::collections::HashSet::with_capacity(self.entries.len());
+        !self.entries.iter().all(|e| seen.insert(e.path.as_str()))
     }
 
     /// Reassembles pages, checking ids are consecutive from 0, there are at most

@@ -138,13 +138,24 @@ impl Source for LocalSource {
             // Symlinks are followed (metadata, not symlink_metadata), as the older uploader did: a link
             // to a file elsewhere is read under its in-tree name, a dangling one fails the
             // walk, and a cycle fails at the OS's symlink limit (MAX_PATH at the latest).
-            out.push((name, meta_of(&std::fs::metadata(e.path())?)));
+            let m = std::fs::metadata(e.path())?;
+            // A pipe, socket or device is not a file to send: opening one can block for ever.
+            if m.is_dir() || m.is_file() {
+                out.push((name, meta_of(&m)));
+            }
         }
         Ok(out)
     }
 
     fn stat(&self, rel: &str) -> io::Result<SourceMeta> {
-        Ok(meta_of(&std::fs::metadata(self.path(rel))?))
+        let m = std::fs::metadata(self.path(rel))?;
+        if !m.is_dir() && !m.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a file or a folder",
+            ));
+        }
+        Ok(meta_of(&m))
     }
 }
 

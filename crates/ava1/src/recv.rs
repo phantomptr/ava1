@@ -454,15 +454,27 @@ fn is_path_refused(e: &io::Error) -> bool {
 /// root, prefix, `.` or `..`. `manifest::check_path` splits on '/' only, which is the whole
 /// story on unix; on Windows '\\' is a separator too, `C:` a drive and `name:stream` an
 /// alternate data stream, so a path holding either character is refused there outright.
-fn plain_relative(rel: &str) -> bool {
+pub(crate) fn plain_relative(rel: &str) -> bool {
+    // Windows drops a trailing dot or space from a name, so `x.` would be written over `x`.
     #[cfg(windows)]
-    if rel.contains(['\\', ':']) {
+    if rel.contains(['\\', ':']) || rel.split('/').any(|c| c.ends_with(['.', ' '])) {
         return false;
     }
     !rel.is_empty()
         && Path::new(rel)
             .components()
             .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Whether the drive `dir` is on takes two spellings of a name for one: a file made under one is there
+/// under the other.
+fn folds_case(dir: &Path) -> io::Result<bool> {
+    let tag = format!("{}-{:?}", std::process::id(), std::thread::current().id());
+    let probe = dir.join(format!(".ava1-Case-{tag}"));
+    drop(std::fs::File::create(&probe)?);
+    let folds = dir.join(format!(".ava1-cASE-{tag}")).exists();
+    std::fs::remove_file(&probe)?;
+    Ok(folds)
 }
 
 /// Refuses `rel` (a folder path under `base`) when any of its folders that already exists is a
@@ -679,6 +691,14 @@ impl Sink for LocalSink {
                 }
             }
             std::fs::create_dir_all(&base)?;
+            if let Some((a, b)) = manifest::name_clash(&m.entries, str::to_lowercase) {
+                if folds_case(&base)? {
+                    return Err(path_refused(format!(
+                        "{:.100} and {:.100} are the same name on this drive",
+                        m.entries[a as usize].path, m.entries[b as usize].path
+                    )));
+                }
+            }
             for e in m.entries.iter().filter(|e| e.kind == gen::ENTRY_DIR) {
                 std::fs::create_dir_all(base.join(&e.path))?;
             }
@@ -934,7 +954,26 @@ impl Sink for LocalSink {
             }
             std::fs::rename(self.base(), &self.root)?; // same directory by construction
         }
-        Ok(())
+        // The rename, and the folders made on the way: a file's own folder was synced with its batch, the
+        // names of new folders in theirs were not, and the journal is about to say all of it is durable.
+        let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        dirs.extend(self.root.parent().map(Path::to_path_buf));
+        if let (false, Some(m)) = (self.single, &st.m) {
+            for e in &m.entries {
+                let mut at = Path::new(&e.path);
+                if e.kind != gen::ENTRY_DIR {
+                    at = at.parent().unwrap_or(Path::new(""));
+                }
+                while let Some(up) = at.parent() {
+                    if !dirs.insert(self.root.join(up)) {
+                        break; // and so are the ones above it
+                    }
+                    at = up;
+                }
+            }
+        }
+        dirs.retain(|d| !d.as_os_str().is_empty());
+        sync_dirs(&dirs)
     }
 
     fn resume_key(&self) -> Option<(String, bool)> {
@@ -1087,6 +1126,12 @@ async fn read_manifest(
                         "the manifest does not match its end".into(),
                     ));
                 }
+                // Both would be written to one file, and both reported received.
+                if m.has_twins() {
+                    return Err(SendError::Protocol(
+                        "the manifest names a path twice".into(),
+                    ));
+                }
                 return Ok(m);
             }
             JobOpenAck::TYPE => {
@@ -1099,15 +1144,39 @@ async fn read_manifest(
                 }
                 deadline = tokio::time::Instant::now() + silent;
             }
-            JobCancel::TYPE => {
-                return Err(SendError::Refused {
-                    status: gen::ERR_CANCELLED,
-                    message: "the sender cancelled".into(),
-                });
+            JobCancel::TYPE | JobDone::TYPE => {
+                if let Some(e) = ended_by_sender(&f)? {
+                    return Err(e);
+                }
             }
             _ => {}
         }
     }
+}
+
+/// How the sender ended the job: a `JobCancel` with its reason, or a `JobDone` that is not OK (the C
+/// sender's way to say it could not read the source).
+fn ended_by_sender(f: &crate::conn::Frame) -> Result<Option<SendError>, SendError> {
+    if f.ty == JobDone::TYPE {
+        let d: JobDone = f.decode().map_err(proto)?;
+        return Ok((d.status != gen::STATUS_OK).then(|| SendError::Refused {
+            status: d.status,
+            message: d
+                .message
+                .unwrap_or_else(|| "the sender ended the job".into()),
+        }));
+    }
+    let c: JobCancel = f.decode().map_err(proto)?;
+    Ok(Some(match c.reason {
+        gen::STATUS_OK | gen::ERR_CANCELLED => SendError::Refused {
+            status: gen::ERR_CANCELLED,
+            message: "the sender cancelled".into(),
+        },
+        status => SendError::Refused {
+            status,
+            message: "the sender ended the job".into(),
+        },
+    }))
 }
 
 /// The opener side of a download (SPEC.md §11.5): JobOpen{JOB_DOWNLOAD, root = the source
@@ -1575,33 +1644,61 @@ async fn run(
         _in_process: in_process,
     });
     let mut batch_handle: Option<tokio::task::JoinHandle<Result<BatchDone, SendError>>> = None;
-    let outcome = run_loop(link, m, need_hint, sink, o, &mut batch_handle, &dir_lock).await;
+    let mut peer_ended = false;
+    let outcome = run_loop(
+        link,
+        m,
+        need_hint,
+        sink,
+        o,
+        &mut batch_handle,
+        &dir_lock,
+        &mut peer_ended,
+    )
+    .await;
     if let Some(h) = batch_handle.take() {
         let _ = h.await;
     }
-    match outcome {
-        // A path the sink will not write through (a symlink or a non-folder in the way, a path
-        // that is not plain here) is the sender's to hear about, as for a bad manifest path:
-        // `ERR_PATH` in a JobDone, not a session that just goes quiet.
-        Err(SendError::Source(e)) if is_path_refused(&e) => {
-            let message = e.to_string();
-            let _ = link
-                .control
-                .send(&JobDone {
-                    job_id: link.job_id,
-                    status: gen::ERR_PATH,
-                    files: 0,
-                    bytes: 0,
-                    message: Some(message.clone()),
-                    settling: None,
-                })
-                .await;
-            Err(SendError::Refused {
-                status: gen::ERR_PATH,
-                message,
-            })
-        }
-        o => o,
+    let Err(e) = outcome else { return outcome };
+    // Why this side ended the job is the sender's to hear about: a JobDone with the cause, not a session
+    // that just goes quiet until the sender gives up on it.
+    if let Some(status) = own_failure(&e).filter(|_| !peer_ended) {
+        let message = match &e {
+            SendError::Refused { message, .. } => message.clone(),
+            SendError::Source(e) => e.to_string(),
+            e => e.to_string(),
+        };
+        let done = JobDone {
+            job_id: link.job_id,
+            status,
+            files: 0,
+            bytes: 0,
+            message: Some(message),
+            settling: None,
+        };
+        // Bounded: a peer that has stopped reading must not hold the job's directory.
+        let _ = tokio::time::timeout(Duration::from_secs(2), link.control.send(&done)).await;
+    }
+    Err(match e {
+        // A path the sink will not write through (a symlink or a non-folder in the way, a path that is
+        // not plain here), as for a bad manifest path.
+        SendError::Source(e) if is_path_refused(&e) => SendError::Refused {
+            status: gen::ERR_PATH,
+            message: e.to_string(),
+        },
+        e => e,
+    })
+}
+
+/// The status a failure of this side is reported under; `None` when the session or the caller ended it.
+fn own_failure(e: &SendError) -> Option<u16> {
+    match e {
+        SendError::Source(e) if is_path_refused(e) => Some(gen::ERR_PATH),
+        SendError::Source(e) if e.kind() == io::ErrorKind::StorageFull => Some(gen::ERR_NO_SPACE),
+        SendError::Source(_) => Some(gen::ERR_IO),
+        SendError::Protocol(_) => Some(gen::ERR_PROTOCOL),
+        SendError::Refused { status, .. } => Some(*status),
+        _ => None,
     }
 }
 
@@ -1718,6 +1815,7 @@ async fn send_need(link: &mut JobLink, job_id: [u8; 16], need: &Need) -> Result<
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // the last three are what `run` cleans up or reports by
 async fn run_loop(
     link: &mut JobLink,
     m: Arc<Manifest>,
@@ -1726,6 +1824,7 @@ async fn run_loop(
     o: RecvOptions,
     batch_handle: &mut Option<tokio::task::JoinHandle<Result<BatchDone, SendError>>>,
     dir_lock: &DirLock,
+    peer_ended: &mut bool,
 ) -> Result<RecvReport, SendError> {
     let job_id = link.job_id;
     let mut tm = StageTimes::new();
@@ -1752,6 +1851,15 @@ async fn run_loop(
         root: dest_root.clone(),
         owner: None,
     };
+    // One file was asked for, and every entry would be written to its one path.
+    if o.flags & gen::JF_SINGLE_FILE != 0
+        && !(m.entries.len() == 1 && m.entries[0].kind == gen::ENTRY_FILE)
+    {
+        return Err(SendError::Refused {
+            status: gen::ERR_PROTOCOL,
+            message: "the source is not a single file".into(),
+        });
+    }
     // What the sink refuses of the manifest is refused before its journal and its stored copy
     // are written: a refused job leaves nothing on disk.
     sink.check(&m)?;
@@ -2056,6 +2164,15 @@ async fn run_loop(
     let write_gate = Arc::new(tokio::sync::Semaphore::new(WRITE_PAR));
     // The files a running batch reset (`BatchJob::resets`), started over here as they come.
     let (reset_tx, mut reset_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+    // A download's lanes are this side's to join: the count it started with is kept up.
+    let lanes_wanted = link
+        .lanes()
+        .len()
+        .min(crate::governor::START_LANES as usize);
+    let mut lane_opening: Option<tokio::task::JoinHandle<()>> = None;
+    let mut lane_tried = Instant::now();
+    let mut no_lane_since: Option<Instant> = None;
+    let mut told_status = Instant::now();
     loop {
         if o.cancel.load(Ordering::Relaxed) {
             let _ = link
@@ -2437,11 +2554,11 @@ async fn run_loop(
                         large.get_mut(&r.file_id).expect("inserted above").root = Some(r.root);
                     }
                 }
-                JobCancel::TYPE => {
-                    return Err(SendError::Refused {
-                        status: gen::ERR_CANCELLED,
-                        message: "the sender cancelled".into(),
-                    });
+                JobCancel::TYPE | JobDone::TYPE => {
+                    if let Some(e) = ended_by_sender(&f)? {
+                        *peer_ended = true;
+                        return Err(e);
+                    }
                 }
                 // The sender is reading past data this job already holds (SPEC.md §12.8):
                 // progress, and nothing else.
@@ -2463,8 +2580,41 @@ async fn run_loop(
         // there is its problem, not a reason to hold this job open forever.
         // No lane up: the sender is not sending yet (or its lanes are being rebuilt), the same
         // as the console, which arms only while a session is attached.
-        if idle && link.lanes().is_empty() {
+        // Not for ever, though: a sender whose lanes never come back would hold the job open.
+        if !link.lanes().is_empty() {
+            no_lane_since = None;
+        } else if idle && no_lane_since.get_or_insert_with(Instant::now).elapsed() < NO_LANE_LIMIT {
             last_progress = Instant::now();
+        }
+        if idle
+            && link.lanes().len() < lanes_wanted
+            && lane_tried.elapsed() >= LANE_RETRY
+            && lane_opening.as_ref().is_none_or(|h| h.is_finished())
+        {
+            lane_tried = Instant::now();
+            // Beside the loop: a join can take as long as a handshake may.
+            lane_opening = link.opener().cloned().map(|op| {
+                tokio::spawn(async move {
+                    let _ = op.open().await;
+                })
+            });
+        }
+        // A sender that hears nothing at all about the job takes the receiver for lost (SPEC.md §16.9).
+        if idle && told_status.elapsed() >= STATUS_EVERY {
+            told_status = Instant::now();
+            link.control
+                .send(&gen::Status {
+                    job_id,
+                    files_done: done.len() as u32,
+                    files_total: total_files as u32,
+                    bytes_total: m.bytes(),
+                    bottleneck: gen::BN_NONE,
+                    workers: 4, // as in the JobOpenAck
+                    lanes: link.lanes().len() as u8,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| SendError::Disconnected(e.to_string()))?;
         }
         if idle
             && last_progress.elapsed() > progress_deadline
@@ -2605,6 +2755,15 @@ async fn run_loop(
 /// network share) keeps the link alive indefinitely. 3 x the SPEC default
 /// `dead_after` (12 s): generous, so a slow-but-moving link or drive is never cut.
 pub const PROGRESS_DEADLINE: Duration = Duration::from_secs(36);
+
+/// How long a receiver waits with no lane up before the time counts as a stall.
+const NO_LANE_LIMIT: Duration = RECEIVER_SILENT_FATAL;
+
+/// How long after one try a download joins a lost lane again.
+const LANE_RETRY: Duration = Duration::from_secs(1);
+
+/// How often this receiver tells the sender it is still there; far more often than a sender gives up.
+const STATUS_EVERY: Duration = Duration::from_secs(5);
 
 /// The deadline for a job: the override (tests, tuning) or the default, and a resumed job waits
 /// `RESUME_FACTOR` times as long (the default 36 s becomes the 15 minutes below).

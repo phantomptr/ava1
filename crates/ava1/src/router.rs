@@ -347,7 +347,7 @@ impl Router {
         if closed {
             return gen;
         }
-        lanes.insert(
+        let old = lanes.insert(
             id,
             LaneTx {
                 id,
@@ -356,6 +356,12 @@ impl Router {
                 closer: Arc::default(),
             },
         );
+        // Joined again before the old connection was seen to be dead: its own end will not be
+        // reported any more (`lane_down` knows the newer generation), and a sender must requeue
+        // what it had in flight there.
+        if old.is_some() {
+            self.broadcast(|| Inbound::LaneDown(id));
+        }
         self.broadcast(|| Inbound::LaneUp(id));
         drop(lanes);
         gen
