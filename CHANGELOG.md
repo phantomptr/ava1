@@ -5,7 +5,7 @@ see [README](README.md#versions).
 
 ## 1.0.19
 
-An audit of the C library and the Rust crate. Every fix that could be driven from a test has one that fails without it.
+An audit of the C library and the Rust crate. The main fixes have regression tests; some of the smaller ones do not.
 
 C library, lost or wrong data:
 
