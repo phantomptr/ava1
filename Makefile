@@ -110,7 +110,7 @@ sanitize:
 TSAN_TARGET ?= $(shell rustc -vV | sed -n 's/^host: //p')
 tsan:
 	AVA1_CTEST_SANITIZE=thread RUSTFLAGS="-Zsanitizer=thread $$RUSTFLAGS" CARGO_TARGET_DIR=target/tsan \
-		TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1 $$TSAN_OPTIONS" \
+		TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1 suppressions=$(CURDIR)/crates/ava1-ctest/tsan.supp $$TSAN_OPTIONS" \
 		cargo +nightly test -Zbuild-std --target $(TSAN_TARGET) -p ava1-ctest $(TEST_ARGS) -- --test-threads=1
 
 # AVA1_SOAK_MINUTES=60 make soak

@@ -329,10 +329,10 @@ async fn a_dropped_upload_stops_sending() {
     let s = with_host(Arc::new(Counter(n.clone()))).await;
     {
         let src = d.join("src");
-        let run = upload(&s, 10, &src, "in", Some(8 << 20));
-        let _ = tokio::time::timeout(Duration::from_secs(2), run).await;
+        let run = upload(&s, 10, &src, "in", Some(2 << 20));
+        let _ = tokio::time::timeout(Duration::from_secs(4), run).await;
     }
-    tokio::time::sleep(Duration::from_millis(1500)).await; // a frame per lane may be on its way
+    tokio::time::sleep(Duration::from_millis(500)).await; // what was on its way has arrived
     let then = n.load(Ordering::SeqCst);
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(

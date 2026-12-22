@@ -24,7 +24,7 @@ typedef struct {
     ava1_rset_t **durable;
     uint32_t n; /* entries of `durable`: the copied manifest's, which the job's own is only once adopted */
     int have_map, reader_started, move;
-    volatile int stop;
+    _Atomic int stop;
     pthread_t reader;
 } cp_t;
 
@@ -195,7 +195,7 @@ void ava1_copy_emit(ava1_job_t *j, uint8_t type, uint8_t flags, const uint8_t *b
              * Every finished copy gets the full park age from here; the delete
              * below may run on this call, so the stamp goes first. */
             int left = 0;
-            __atomic_store_n(&j->parked_at_ms, ava1_mono_ms(), __ATOMIC_RELEASE);
+            j->parked_at_ms = ava1_mono_ms();
             if (__atomic_load_n(&ava1_copy_test_crash_before_delete, __ATOMIC_ACQUIRE)) {
                 /* Tests: the payload died after the journaled Done and before the delete. */
                 __atomic_store_n(&ava1_copy_test_delete_active, 1, __ATOMIC_RELEASE);
@@ -215,8 +215,8 @@ void ava1_copy_emit(ava1_job_t *j, uint8_t type, uint8_t flags, const uint8_t *b
                 j->final_status = AVA1_ERR_IO;
                 snprintf(j->message, sizeof j->message, "source deletion left %d paths", left);
             }
-            __atomic_store_n(&j->parked_at_ms, ava1_mono_ms(), __ATOMIC_RELEASE);
-            __atomic_store_n(&j->copy_delete_done, 1, __ATOMIC_RELEASE);
+            j->parked_at_ms = ava1_mono_ms();
+            j->copy_delete_done = 1;
             pthread_mutex_unlock(&j->mu);
         }
     } else if (type == AVA1_TYPE_FILE_RETRY) {
@@ -448,9 +448,9 @@ ava1_job_t *ava1_copy_open(const ava1_job_copy_t *in, const uint8_t owner[32],
     c->move = (in->flags & AVA1_JF_MOVE) != 0;
     pthread_mutex_lock(&j->mu);
     j->role = c;
-    __atomic_store_n(&j->copy_move, c->move, __ATOMIC_RELEASE);
+    j->copy_move = c->move;
     j->copy_flags = in->flags & ~(uint32_t)AVA1_JF_READBACK; /* a re-issue may turn the read-back on or off */
-    __atomic_store_n(&j->copy_delete_done, !c->move, __ATOMIC_RELEASE);
+    j->copy_delete_done = !c->move;
     j->role_free = cp_free;
     j->on_tick = cp_tick;
     j->end_files = j->m_in.files;

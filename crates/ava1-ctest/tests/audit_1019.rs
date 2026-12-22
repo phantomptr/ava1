@@ -323,4 +323,13 @@ async fn a_file_the_node_cannot_read_ends_the_download_with_the_cause() {
     let r = download_job(&mut link, src.to_str().unwrap(), 0, sink, o).await;
     let told = matches!(&r, Err(SendError::Refused { status, .. }) if *status == gen::ERR_IO);
     assert!(told, "{r:?}");
+    // On the wire it is a JobCancel with the reason, which every receiver understands.
+    let job = [0x36; 16];
+    let mut raw = s.job(job);
+    let _lane = raw.opener().unwrap().open().await.unwrap();
+    open_download(&mut raw, job, src.to_str().unwrap(), 16 << 20).await;
+    control(&mut raw, ManifestEnd::TYPE).await;
+    answer_map(&raw, job, vec![]).await;
+    let c = control(&mut raw, gen::JobCancel::TYPE).await;
+    assert_eq!(c.decode::<gen::JobCancel>().unwrap().reason, gen::ERR_IO);
 }

@@ -117,7 +117,7 @@ static struct {
     uint16_t port;
     pthread_t accept_thread;
     int accept_started;
-    volatile int stopping;
+    _Atomic int stopping;
     sess_t sessions[MAX_SESSIONS];
     int conns;
     uint64_t pairing_until_ms;

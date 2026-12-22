@@ -28,7 +28,7 @@ typedef struct {
     void (*root)(void *ctx, uint32_t id, const uint8_t root[32]);
     void (*skipped)(void *ctx, uint64_t n); /* n bytes read past that the receiver has (may be NULL) */
     void *ctx;
-    volatile int *stop;
+    _Atomic int *stop;
 } ava1_reader_t;
 
 /* ids == NULL: every file (a first pass). Otherwise the named ids, re-read in full. */

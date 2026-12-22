@@ -282,14 +282,14 @@ static const char *manifest_change_while_a_write_fails(void) {
     WAIT(GET(n_maps), 30000);
     send_small(j, 0, 'B', 4000);
     send_small(j, 1, 'C', 4000);
-    WAIT(GET(j->files_done) == 2, 30000);
+    WAIT(j->files_done == 2, 30000);
     SET(slow_no_space, 1);
     send_chunk(j, 2, 262144);
     ava1_platform_sleep_ms(50);
     manifest(j, now, 4); /* every id moves by one */
     WAIT(GET(n_dones), 30000);
     CHECK(GET(done_status) != AVA1_STATUS_OK);
-    WAIT(!GET(j->unswept_n), 30000);
+    WAIT(!j->unswept_n, 30000);
     CHECK(!is_file("a", 'B', 4000)); /* b's bytes under another name */
     CHECK(is_file("b", 'B', 4000) && is_file("c", 'C', 4000));
     ava1_job_put(j);
@@ -310,7 +310,7 @@ static const char *a_settled_merge_is_not_parked(void) {
     send_small(j, 0, 'B', 4000);
     send_small(j, 1, 'C', 4000);
     WAIT(GET(n_dones), 30000);
-    WAIT(GET(j->settled), 30000);
+    WAIT(j->settled, 30000);
     memset(&l, 0, sizeof l);
     ava1_w_init(&w, in, sizeof in);
     CHECK(ava1_job_parked_list_encode(&l, &w) == 0);

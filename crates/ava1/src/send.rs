@@ -1496,6 +1496,10 @@ async fn lane_task(
         };
         if let Some(p) = &pacer {
             p.pace(body.len() as u64).await; // plaintext bytes, as before
+                                             // Its turn can take seconds under a low cap: the job may be over by then.
+            if sh.sched.lock().unwrap().ended {
+                return;
+            }
         }
         // Queued whole or not at all (the outbox), so this task may be cancelled here
         // without leaving half a sealed frame on the lane. A failed send is not

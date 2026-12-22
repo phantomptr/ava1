@@ -365,7 +365,8 @@ typedef struct {
     uint64_t map_ids, map_ranges; /* what the map's pages named so far: bounded by the manifest */
     sframe_t *ready, *ready_tail, *inflight;
     uint32_t next_page;
-    int pages_done, have_map, reading, stop, unsafe_read, single;
+    int pages_done, have_map, reading;
+    _Atomic int stop, unsafe_read, single;
     ava1_bits_t skip;
     ava1_rset_t **durable;
     uint32_t *retry;
@@ -966,11 +967,11 @@ static int on_frame(ava1_job_t *j, uint8_t type, const uint8_t *body, size_t len
                 j->final_status = AVA1_ERR_CANCELLED;
                 snprintf(j->message, sizeof j->message, "cancelled by the receiver");
             }
-            __atomic_store_n(&j->parked_at_ms, ava1_mono_ms(), __ATOMIC_RELEASE);
+            j->parked_at_ms = ava1_mono_ms();
         }
         s->stop = 1;
         j->finished = 1;
-        __atomic_store_n(&j->concluded_ms, ava1_mono_ms() | 1u, __ATOMIC_RELEASE); /* the peer ended it: the table may let it go */
+        j->concluded_ms = ava1_mono_ms() | 1u; /* the peer ended it: the table may let it go */
         pthread_cond_broadcast(&j->cv);
         pthread_mutex_unlock(&j->mu);
         return 0;

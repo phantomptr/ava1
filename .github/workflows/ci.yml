@@ -150,6 +150,26 @@ jobs:
           mapfile -t args < <(python3 .github/scripts/ctest-shard.py "$SHARD" 2)
           cargo test -p ava1-ctest "${args[@]}" -- --test-threads=1
 
+  tsan:
+    name: C interop, TSan ${{ matrix.shard }}/2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: sudo apt-get update && sudo apt-get install -y clang
+      - run: rustup toolchain install nightly --profile minimal --component rust-src
+      - name: make tsan (C and Rust instrumented, serial)
+        env:
+          SHARD: ${{ matrix.shard }}
+          CC: clang
+        run: |
+          mapfile -t args < <(python3 .github/scripts/ctest-shard.py "$SHARD" 2)
+          make tsan TEST_ARGS="${args[*]}"
+
   c:
     name: C library (gcc, clang) and the examples end to end
     runs-on: ubuntu-24.04
@@ -195,7 +215,7 @@ jobs:
   gate:
     name: ci gate
     if: always()
-    needs: [lint, test, windows, msrv, ctest, sanitize, c, fuzz, package]
+    needs: [lint, test, windows, msrv, ctest, sanitize, tsan, c, fuzz, package]
     runs-on: ubuntu-24.04
     steps:
       - name: Every job passed

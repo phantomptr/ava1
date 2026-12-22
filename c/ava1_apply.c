@@ -403,6 +403,16 @@ static void emit_done(ava1_job_t *j) {
     }
     ava1_w_init(&w, b, sizeof b);
     if (ava1_job_done_encode(&d, &w) == 0) ava1_job_emit(j, AVA1_TYPE_JOB_DONE, 0, b, w.len);
+    if (j->kind == AVA1_JOB_DOWNLOAD && d.status != AVA1_STATUS_OK) {
+        /* A sender ends a job with JobCancel (SPEC.md 11.7): a receiver need not look at the JobDone before it,
+         * which only adds the cause as text. */
+        ava1_job_cancel_t c;
+        memset(&c, 0, sizeof c);
+        memcpy(c.job_id, j->id, 16);
+        c.reason = d.status;
+        ava1_w_init(&w, b, sizeof b);
+        if (ava1_job_cancel_encode(&c, &w) == 0) ava1_job_emit(j, AVA1_TYPE_JOB_CANCEL, 0, b, w.len);
+    }
 }
 
 /* Durable{files, ranges}, split so each message stays under a control frame. */
@@ -596,7 +606,7 @@ void ava1_apply_fail(ava1_job_t *j, uint16_t status, const char *what, int err, 
     }
     pthread_mutex_unlock(&j->mu);
     emit_done(j);
-    __atomic_store_n(&j->concluded_ms, ava1_mono_ms() | 1u, __ATOMIC_RELEASE); /* the table may now let it go (ava1_job.c) */
+    j->concluded_ms = ava1_mono_ms() | 1u; /* the table may now let it go (ava1_job.c) */
 }
 
 void ava1_apply_done_again(ava1_job_t *j) {
@@ -3312,7 +3322,7 @@ static int pread_full(int fd, uint8_t *p, size_t len, uint64_t off, size_t *have
 void (*ava1_apply_rb_hook)(ava1_job_t *j, uint32_t id, uint64_t off, uint64_t len, int fd, int live);
 
 static int rb_ending(ava1_job_t *j) {
-    return is_stopping(j) || __atomic_load_n(&j->finished, __ATOMIC_RELAXED) || __atomic_load_n(&j->final_status, __ATOMIC_RELAXED);
+    return is_stopping(j) || j->finished || j->final_status;
 }
 
 /* ---- reading from the drive ----

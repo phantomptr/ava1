@@ -50,7 +50,7 @@ static struct {
     uint64_t admitted; /* lane bytes between their header and on_lane */
     int bg;            /* ava1_data_spawn threads running */
     int fb;            /* Received waiting-sends spawned (bounded, see RECV_FB_MAX) */
-    volatile int running;
+    _Atomic int running;
     pthread_t house, recover;
     int boot_recovered; /* the start-time recovery pass has run (recover_main) */
 } D = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
@@ -124,7 +124,7 @@ uint64_t ava1_unswept_total(void) { return __atomic_load_n(&g_unswept_total, __A
 /* 1 once the start-time recovery pass (recover_main) has run; a JobOpen for a job with a log is BUSY before. */
 int ava1_data_boot_recovered(void) { return __atomic_load_n(&D.boot_recovered, __ATOMIC_SEQ_CST); }
 
-int ava1_data_running(void) { return __atomic_load_n(&D.running, __ATOMIC_RELAXED); }
+int ava1_data_running(void) { return D.running; }
 
 unsigned ava1_house_ticks;
 
@@ -955,7 +955,7 @@ int ava1_job_attach(ava1_job_t *j, const uint8_t sid[16], uint64_t credit) {
     }
     if (!j->on_frame && !j->feeder_started) start = j->feeder_started = 1;
     pthread_mutex_unlock(&j->cmu);
-    __atomic_store_n(&j->lanes, (uint8_t)nl, __ATOMIC_RELAXED);
+    j->lanes = (uint8_t)nl;
     inbox_free(ctl);
     while (drop) {
         f = drop->next;
@@ -1008,7 +1008,7 @@ static void root_each(ava1_job_t *j, void *ctx) {
     root_q_t *q = ctx;
     if (memcmp(j->id, q->id, 16) != 0 && (j->kind == AVA1_JOB_UPLOAD || j->kind == AVA1_JOB_COPY) &&
         (ava1_copy_paths_overlap(j->root, q->root) ||
-         (j->kind == AVA1_JOB_COPY && __atomic_load_n(&j->copy_move, __ATOMIC_ACQUIRE) &&
+         (j->kind == AVA1_JOB_COPY && j->copy_move &&
           ava1_copy_paths_overlap(j->src, q->root)))) {
         j->refs++;
         q->hit[q->n++] = j;
@@ -1046,7 +1046,7 @@ static void upload_root_each(ava1_job_t *j, void *ctx) {
     size_t len;
     if (r->n >= r->max || j->kind != AVA1_JOB_UPLOAD || !j->attached) return; /* parked: nobody is sending */
     if (memcmp(j->owner, zero_owner, 32) == 0) return; /* a start-time recovery placeholder */
-    if (__atomic_load_n(&j->finished, __ATOMIC_ACQUIRE) || __atomic_load_n(&j->stopping, __ATOMIC_ACQUIRE)) return;
+    if (j->finished || j->stopping) return;
     len = strnlen(j->root, AVA1_MAX_PATH);
     if (!len) return;
     memcpy(r->roots[r->n], j->root, len);
@@ -1978,8 +1978,8 @@ typedef struct {
 static void lane_each(ava1_job_t *j, void *ctx) {
     lane_ev_t *e = ctx;
     if (!j->attached || memcmp(j->sid, e->sid, 16) != 0) return;
-    if (e->up) __atomic_add_fetch(&j->lanes, 1, __ATOMIC_RELAXED);
-    else if (__atomic_load_n(&j->lanes, __ATOMIC_RELAXED)) __atomic_sub_fetch(&j->lanes, 1, __ATOMIC_RELAXED);
+    if (e->up) ++j->lanes;
+    else if (j->lanes) --j->lanes;
     if (j->on_lane_change) j->on_lane_change(j, e->lane, e->up);
 }
 

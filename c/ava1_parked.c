@@ -292,7 +292,7 @@ static int running_now(const uint8_t id[16]) {
     ava1_job_t *j = ava1_job_find(id);
     int r = 0;
     if (j) {
-        r = __atomic_load_n(&j->attached, __ATOMIC_RELAXED) != 0 && !__atomic_load_n(&j->finished, __ATOMIC_ACQUIRE);
+        r = __atomic_load_n(&j->attached, __ATOMIC_RELAXED) != 0 && !j->finished;
         ava1_job_put(j);
     }
     return r;
