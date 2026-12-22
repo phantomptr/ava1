@@ -5950,20 +5950,23 @@ mod tests {
     /// this is the receiver's own guard on what it joins onto its base.
     #[test]
     fn only_plain_relative_paths_are_joined_onto_the_destination() {
-        for ok in ["a", "a/b", "a b/c.txt", "..a/b.."] {
+        for ok in ["a", "a/b", "a b/c.txt", "..a/b"] {
             assert!(plain_relative(ok), "{ok}");
         }
         for bad in ["", "/abs", "a/../b", "..", "./a"] {
             assert!(!plain_relative(bad), "{bad}");
         }
         // On Windows '\\' is a separator, `C:` a drive and `name:stream` an alternate data
-        // stream; on unix they are plain characters of a name, as the sender allows them.
+        // stream, and a trailing dot or space is dropped from a name; on unix they are plain
+        // characters of a name, as the sender allows them.
         for win in [
             "a\\..\\..\\x",
             "C:x",
             "C:\\x",
             "file:stream",
             "\\\\server\\share",
+            "a/b..",
+            "a /b",
         ] {
             assert_eq!(plain_relative(win), cfg!(not(windows)), "{win}");
         }
