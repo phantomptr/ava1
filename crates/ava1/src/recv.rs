@@ -111,6 +111,11 @@ pub trait Sink: Send + Sync {
     fn resume_key(&self) -> Option<(String, bool)> {
         None
     }
+    /// The job starts over (its manifest changed) and what an earlier run staged is this job's alone: it
+    /// goes, or the final rename would deliver files the new manifest does not have. Before `prepare`.
+    fn discard_staged(&self) -> io::Result<()> {
+        Ok(())
+    }
     /// A resume, before `prepare`: `journaled` is the staging decision the journal's Open
     /// recorded, `all_done` whether the journal calls every file done. The sink settles its
     /// own decision (taken when it was built, possibly before an earlier run's final rename)
@@ -130,6 +135,31 @@ pub trait Sink: Send + Sync {
     ) -> io::Result<()> {
         Ok(())
     }
+}
+
+/// The file at `p` was changed after its record was logged (`logged`, the log's last write): by the user, or
+/// by a newer transfer to the same place, and is not ours to write over (SPEC.md §15.7). A file a crash
+/// damaged was last touched before that, whatever its bytes are now. 2 s: exFAT counts in steps of two.
+fn changed_since(p: &Path, logged: Option<std::time::SystemTime>) -> bool {
+    let (Some(logged), Ok(md)) = (logged, std::fs::symlink_metadata(p)) else {
+        return false;
+    };
+    if !md.is_file() {
+        return false;
+    }
+    let after = |t: std::time::SystemTime| {
+        t.duration_since(logged)
+            .is_ok_and(|d| d > Duration::from_secs(2))
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let changed = u64::try_from(md.ctime()).unwrap_or(0);
+        if after(std::time::UNIX_EPOCH + Duration::from_secs(changed)) {
+            return true;
+        }
+    }
+    md.modified().is_ok_and(after)
 }
 
 /// The root of a file of at most one group, as the sink now holds it. A zero-length file is the
@@ -295,15 +325,19 @@ impl LocalSink {
             let open = || open_nofollow(std::fs::OpenOptions::new().write(true), &p);
             let f = match open() {
                 Ok(f) if f.metadata().map(|md| md.len() == size).unwrap_or(false) => f,
-                _ => {
-                    let rec = {
+                other => {
+                    let (rec, logged) = {
                         let g = self.pack.lock().unwrap();
-                        g.as_ref()
-                            .ok_or_else(|| io::Error::other("no pack log"))?
-                            .read(l)?
+                        let p = g.as_ref().ok_or_else(|| io::Error::other("no pack log"))?;
+                        (p.read(l)?, p.logged_at(l))
                     };
-                    self.make_file(l.id, &rec.data)?;
-                    open()?
+                    match other {
+                        Ok(f) if changed_since(&p, logged) => f, // synced as it is
+                        _ => {
+                            self.make_file(l.id, &rec.data)?;
+                            open()?
+                        }
+                    }
                 }
             };
             sys_fsync(&f)?;
@@ -844,7 +878,7 @@ impl Sink for LocalSink {
             return Ok(Vec::new());
         };
         let m = m.ok_or_else(|| io::Error::other("recovery before prepare"))?;
-        p.recover(st, |rec| {
+        p.recover(st, |rec, logged| {
             let Some(e) = m.entry(rec.file_id) else {
                 return Ok(false);
             };
@@ -862,7 +896,7 @@ impl Sink for LocalSink {
                 })
                 .map(|b| *blake3::hash(&b).as_bytes() == rec.root)
                 .unwrap_or(false);
-            if !same {
+            if !same && !changed_since(&path, logged) {
                 self.make_file(rec.file_id, &rec.data)?;
             }
             Ok(true)
@@ -1004,6 +1038,17 @@ impl Sink for LocalSink {
         ))
     }
 
+    fn discard_staged(&self) -> io::Result<()> {
+        if self.single {
+            return Ok(());
+        }
+        let part = PathBuf::from(format!("{}.ava-part", self.root.display()));
+        match std::fs::symlink_metadata(&part) {
+            Ok(md) if md.is_dir() => std::fs::remove_dir_all(&part),
+            _ => Ok(()),
+        }
+    }
+
     fn resume_staged(&self, journaled: bool, all_done: bool) {
         if self.single {
             return;
@@ -1106,6 +1151,7 @@ async fn read_manifest(
     link: &mut JobLink,
     silent: Duration,
     after_ack: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Manifest, SendError> {
     let mut pages = Vec::new();
     let mut entries = 0usize;
@@ -1116,7 +1162,22 @@ async fn read_manifest(
         tokio::time::Instant::now() + silent
     };
     loop {
-        let Ok(f) = tokio::time::timeout_at(deadline, next_ctl(link)).await else {
+        let got = tokio::select! {
+            f = tokio::time::timeout_at(deadline, next_ctl(link)) => Some(f),
+            () = cancelled(cancel) => None,
+        };
+        let Some(got) = got else {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                link.control.send(&JobCancel {
+                    job_id: link.job_id,
+                    reason: gen::ERR_CANCELLED,
+                }),
+            )
+            .await;
+            return Err(SendError::Cancelled);
+        };
+        let Ok(f) = got else {
             let why = format!(
                 "the manifest stalled: nothing for {:.1} s while the sender is still connected",
                 silent.as_secs_f64()
@@ -1175,6 +1236,16 @@ async fn read_manifest(
     }
 }
 
+/// Returns once `cancel` is set (never without one). Polled, as the data phase does each tick.
+async fn cancelled(cancel: Option<&AtomicBool>) {
+    let Some(c) = cancel else {
+        return std::future::pending().await;
+    };
+    while !c.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// How the sender ended the job: a `JobCancel` with its reason, or a `JobDone` that is not OK (the C
 /// sender's way to say it could not read the source).
 fn ended_by_sender(f: &crate::conn::Frame) -> Result<Option<SendError>, SendError> {
@@ -1209,6 +1280,17 @@ pub async fn download_open(
     flags: u32,
     credit: u64,
 ) -> Result<Arc<Manifest>, SendError> {
+    download_open_until(link, src_root, flags, credit, None).await
+}
+
+/// `download_open` that a `cancel` ends too: the other side may take long to walk its source.
+async fn download_open_until(
+    link: &mut JobLink,
+    src_root: &str,
+    flags: u32,
+    credit: u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<Arc<Manifest>, SendError> {
     if let Some(op) = link.opener().cloned() {
         while link.lanes().len() < crate::governor::START_LANES as usize {
             op.open()
@@ -1229,7 +1311,7 @@ pub async fn download_open(
         .await
         .map_err(|e| SendError::Disconnected(e.to_string()))?;
     Ok(Arc::new(
-        read_manifest(link, RECEIVER_SILENT_FATAL, true).await?,
+        read_manifest(link, RECEIVER_SILENT_FATAL, true, cancel).await?,
     ))
 }
 
@@ -1254,7 +1336,7 @@ pub async fn download_job(
 ) -> Result<RecvReport, SendError> {
     let credit = o.credit;
     let t0 = Instant::now();
-    let m = download_open(link, src_root, flags, credit).await?;
+    let m = download_open_until(link, src_root, flags, credit, Some(&o.cancel)).await?;
     if std::env::var_os("AVA1_TIMING").is_some() {
         crate::diag::line(format_args!(
             "ava1 download open (lanes, JobOpen, manifest): {:.0}ms",
@@ -1321,7 +1403,7 @@ pub async fn receive_job(
     // The manifest phase's silence limit: the caller's progress deadline when it set one (tests),
     // else the sender's own limit for a silent receiver.
     let silent = o.progress_deadline.unwrap_or(RECEIVER_SILENT_FATAL);
-    let m = match read_manifest(link, silent, false).await {
+    let m = match read_manifest(link, silent, false, Some(&o.cancel)).await {
         Ok(m) => m,
         Err(e) => {
             // The ack is already out; the sender learns about a bad manifest through the
@@ -1331,7 +1413,7 @@ pub async fn receive_job(
                 SendError::Refused { status, .. } if *status == gen::ERR_CANCELLED => {
                     return Err(e)
                 }
-                SendError::Disconnected(_) => return Err(e),
+                SendError::Disconnected(_) | SendError::Cancelled => return Err(e),
                 SendError::Refused { status, .. } => *status,
                 _ => gen::ERR_PROTOCOL,
             };
@@ -1929,6 +2011,15 @@ async fn run_loop(
                 }
                 None => {
                     drop(j); // one writer per directory: a different job
+                    let staged = st.open.take().is_some_and(|jo| {
+                        jo.kind == gen::JOB_DOWNLOAD && jo.staged & 1 != 0 && jo.root == dest_root
+                    });
+                    if staged {
+                        let s2 = sink.clone();
+                        tokio::task::spawn_blocking(move || s2.discard_staged())
+                            .await
+                            .map_err(proto)??;
+                    }
                     st = State::default(); // start over
                     if early_map {
                         send_need(link, job_id, &Need::default()).await?;

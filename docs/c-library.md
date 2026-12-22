@@ -34,8 +34,10 @@ Optional build-time switches:
 
 ## The platform layer
 
-Four functions in [`ava1_platform.h`](../c/ava1_platform.h): secure random bytes, sleep, file
-preallocation, and setting a file's modification time. `platform_posix.c` implements them for
+Eight functions in [`ava1_platform.h`](../c/ava1_platform.h): secure random bytes, sleep, file
+preallocation and whether the file must be opened again after it, the name of a file's filesystem,
+setting a file's modification time, and two for read-back (dropping a file's cached pages, opening it
+past the cache). Each comment there says what a platform without the feature returns. `platform_posix.c` implements them for
 Linux, macOS and the BSDs; `platform_ps5.c` is the PlayStation 5 one. A new platform needs only
 these.
 

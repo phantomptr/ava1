@@ -394,6 +394,9 @@ void ava1_job_park_session(const uint8_t sid[16]) {
     pthread_mutex_unlock(&T.mu);
 }
 
+/* The caller read `now` before it had the table: a job stamped since is 0 ms old, not 2^64. */
+static uint64_t parked_for(uint64_t now, uint64_t at) { return now > at ? now - at : 0; }
+
 void ava1_job_reap(uint64_t now_ms) {
     ava1_job_t *gone[AVA1_MAX_JOBS];
     int i, n = 0;
@@ -424,7 +427,7 @@ void ava1_job_reap(uint64_t now_ms) {
         fin = j->finished;
         /* Files still settling (durable-by-log) keep their job alive for the full park age: it owns the
          * sweep, and the engine polls its Status for `unswept`. */
-        if (fin && j->unswept_n && now_ms - j->parked_at_ms <= age) continue;
+        if (fin && j->unswept_n && parked_for(now_ms, j->parked_at_ms) <= age) continue;
         /* past the park age a settling job is destroyed anyway (a stuck one must not hold a table slot
          * forever): its directory and log stay, and housekeeping's recovery pass finishes it. */
         /* The receiver marks finished before the copy role removes its source. A move
@@ -438,12 +441,12 @@ void ava1_job_reap(uint64_t now_ms) {
         /* An operation job (job.run, ava1_op.c) is the same: stamped when it ends, so its result
          * can be read for the full park age. */
         if (j->kind == AVA1_JOB_OPKIND
-                ? (fin && now_ms - j->parked_at_ms > ava1_op_keep_job_ms(j))
+                ? (fin && parked_for(now_ms, j->parked_at_ms) > ava1_op_keep_job_ms(j))
                 : j->kind == AVA1_JOB_COPY || j->c2c
                 /* a copy the console page has seen finished (ava1_jobs_release_seen) keeps only the grace */
-                ? (fin && now_ms - j->parked_at_ms >
+                ? (fin && parked_for(now_ms, j->parked_at_ms) >
                               (j->op_delivered ? ava1_op_keep_ms(1) : age))
-                : (now_ms - j->parked_at_ms > age || (fin && now_ms - j->parked_at_ms > done_age))) {
+                : (parked_for(now_ms, j->parked_at_ms) > age || (fin && parked_for(now_ms, j->parked_at_ms) > done_age))) {
             gone[n++] = j;
             unlist(j);
         }

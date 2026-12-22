@@ -389,7 +389,8 @@ impl ServerCtx {
     }
 
     /// An additional owner veto on a PairConfirm. The typed code is always checked first;
-    /// with no hook the code alone decides.
+    /// with no hook the code alone decides. Runs on a blocking thread, so it may wait on a person;
+    /// the client waits [`PAIRING_ANSWER`](crate::session::PAIRING_ANSWER).
     pub fn with_approve(mut self, f: PairHook) -> Self {
         self.approve = Some(f);
         self
@@ -886,10 +887,22 @@ async fn control(
     });
     entry.adopt(slot);
     let mut ended = entry.ended.subscribe();
-    ctx.sessions
-        .lock()
-        .unwrap()
-        .insert(est.session_id, entry.clone());
+    // One session per device (SPEC.md §8): another handshake of this key may have been admitted since this
+    // one ended the key's sessions, and registered first.
+    let twins: Vec<Arc<SessionEntry>> = {
+        let mut map = ctx.sessions.lock().unwrap();
+        let ids: Vec<[u8; 16]> = map
+            .iter()
+            .filter(|(_, e)| e.peer_key == est.peer_key)
+            .map(|(id, _)| *id)
+            .collect();
+        let old = ids.iter().filter_map(|id| map.remove(id)).collect();
+        map.insert(est.session_id, entry.clone());
+        old
+    };
+    for e in twins {
+        e.end();
+    }
     if est.pairing.is_some() {
         ctx.notify_session(&req);
     }
@@ -1084,7 +1097,13 @@ async fn control(
                 } else {
                     None
                 };
-                let accepted = already || ctx.accept_pairing(&req, proof, reserved);
+                // On a blocking thread: the owner's hook may wait on a person.
+                let accepted = already || {
+                    let (ctx, req) = (ctx.clone(), req.clone());
+                    tokio::task::spawn_blocking(move || ctx.accept_pairing(&req, proof, reserved))
+                        .await
+                        .unwrap_or(false)
+                };
                 entry.paired.store(accepted, Ordering::SeqCst);
                 if accepted && !already {
                     entry.unpaired.lock().unwrap().take();

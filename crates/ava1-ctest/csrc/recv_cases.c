@@ -400,6 +400,8 @@ static const char *an_edited_file_is_not_written_over(void) {
 static void restart(void) {
     ava1_data_stop();
     if (ava1_data_start(&cfg) != 0) abort();
+    /* until its recovery is through, a job is refused BUSY: a sender tries again, these tests open once */
+    for (int i = 0; i < 3000 && !ava1_data_boot_recovered(); i++) ava1_platform_sleep_ms(10);
     counts_reset();
 }
 

@@ -25,6 +25,9 @@ use crate::Ava1Error;
 
 /// The longest an RPC waits for its reply when the caller names no bound.
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long [`Session::confirm_pairing`] waits for each of the console's two answers: long enough for an
+/// owner who is asked to approve the device.
+pub const PAIRING_ANSWER: Duration = Duration::from_secs(120);
 
 /// `disk.calibrate` writes and fsyncs up to 20,000 files five times over.
 const CALIBRATE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -171,8 +174,8 @@ pub async fn connect_expecting(
     .map_err(|_| Ava1Error::Timeout)??;
     if est.launched {
         // The helper we launched (SPEC.md §5.2): remember it like a confirmed pairing.
-        // A key that cannot be stored still leaves this session paired — the proof
-        // holds — and the token pairs the next session too until it expires.
+        // A key that cannot be stored still leaves this session paired: the proof holds. The next
+        // one is not (a token counts once): it asks for the code.
         let _ = peers.lock().unwrap().add(est.peer_key, &est.peer_name);
     }
     // Replies up to `RPC_REPLY_MAX` arrive on this connection (SPEC.md §7.4).
@@ -417,16 +420,33 @@ impl Session {
     /// side stores the console only if the console's proof verifies (so a fake console that
     /// does not know the code is refused here). A refusal ends the session: the next try
     /// is a new handshake with a new code on the console. A server that already trusts us
-    /// (the launch path) needs no code: use `confirm_trusted`.
+    /// (the launch path) shows no code: that is an error here, use `confirm_trusted` if the console
+    /// is known to be yours.
+    ///
+    /// A console that does not answer within [`PAIRING_ANSWER`] is an [`Ava1Error::Timeout`].
     pub async fn confirm_pairing(&mut self, typed: u32) -> Result<(), Ava1Error> {
+        self.confirm_pairing_within(typed, PAIRING_ANSWER).await
+    }
+
+    /// [`confirm_pairing`](Self::confirm_pairing) with another bound for each answer.
+    pub async fn confirm_pairing_within(
+        &mut self,
+        typed: u32,
+        limit: Duration,
+    ) -> Result<(), Ava1Error> {
         let Some(p) = self.est.pairing else {
             return Ok(());
         };
-        if p.server_must_confirm {
-            let wrong = |why: &str| Ava1Error::Refused {
-                code: gen::ERR_PAIRING_CODE,
-                message: why.into(),
-            };
+        let wrong = |why: &str| Ava1Error::Refused {
+            code: gen::ERR_PAIRING_CODE,
+            message: why.into(),
+        };
+        if !p.server_must_confirm {
+            // Any code would do: storing it would let an impostor that says "I know you" be trusted
+            // by a user who believes a code was checked.
+            return Err(wrong("the console did not ask for a code"));
+        }
+        {
             if typed >= 1_000_000 {
                 return Err(wrong("the code is six digits"));
             }
@@ -435,13 +455,20 @@ impl Session {
             // Wiped on every path out, including a failed request.
             let x = zeroize::Zeroizing::new(keys::random_bytes::<32>()?);
             let ya = cpace::public(&x, &g).ok_or_else(|| wrong("degenerate pairing value"))?;
-            let yb: PairPakeServer = self.request(PairPakeClient { y: ya }).await?.decode()?;
+            let yb: PairPakeServer =
+                tokio::time::timeout(limit, self.request(PairPakeClient { y: ya }))
+                    .await
+                    .map_err(|_| Ava1Error::Timeout)??
+                    .decode()?;
             let k = cpace::key(&h, &x, &yb.y, &ya, &yb.y)
                 .map(zeroize::Zeroizing::new)
                 .ok_or_else(|| wrong("degenerate pairing value"))?;
             drop(x);
             let mac = cpace::mac(&k, b"client", &h);
-            let r: PairResult = self.request(PairConfirm { mac }).await?.decode()?;
+            let r: PairResult = tokio::time::timeout(limit, self.request(PairConfirm { mac }))
+                .await
+                .map_err(|_| Ava1Error::Timeout)??
+                .decode()?;
             if r.accepted == 0 {
                 return Err(wrong("the console did not accept that code"));
             }

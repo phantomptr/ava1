@@ -3,10 +3,59 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
-## Unreleased
+## 1.0.22
 
-- A call made right after reading a reply could be refused as "busy" when the device already had 8 calls running,
-  although one had just ended. The place is now free before the reply is sent. (C; the same order in Rust)
+A second audit, of the C library and the Rust crate. Most fixes have a test that fails without them. The wire
+format and the journal are unchanged.
+
+Lost or wrong data:
+
+- An upload resumed after its source had changed at the same size could end as a mix of the old and the new file and be
+  reported as good. It took a source without modification times, or an archive resumed with `JF_REVERIFY`. (Rust sender)
+- A folder being moved could be uploaded into while its files were still being deleted: the new files went with them. (C)
+- A changed file list whose journal could not be written (a full drive) was used all the same; a power cut could then
+  lose finished files. The job now fails and can be run again. (C)
+- After a power cut, a drive that could not be read for a moment cost the only copy of files not yet written back. The
+  copy is kept and read again later. (C)
+- A small file that arrived twice could, with a power cut at the wrong moment, be left empty. (C)
+- Resuming a merge put back a small file the user had edited since. (Rust)
+
+Files that should not be there, or were missing:
+
+- A game merged into a folder left a stray `param.json.ava-hold` beside `param.json`. (C)
+- A finished game folder could be left without its `param.json` when syncing the folder above it failed. (C)
+- Files removed from the source during a stop were still delivered when the upload was resumed, and one that had become
+  a folder (or the other way round) made every retry fail. (C and Rust)
+- A single-file upload to the shared folder itself wrote beside the share. It is refused. (Rust)
+
+Hangs and lost jobs:
+
+- An upload from an archive hung when the receiver asked for a file again. (Rust)
+- A failed job could hang without telling the sender, with the small-file log off. (C)
+- A job opened right after its own cancel could be accepted and then vanish; a late cancel from an ended connection
+  could end the new connection's download; a job could be dropped the moment it finished. (C)
+- A call made right after reading a reply could be refused as "busy". (C; the same order in Rust)
+- A download can be cancelled while the other side is still listing its files. (Rust)
+- A `Resume` that arrived while the job's previous run was still writing could cost it recorded progress. (Rust)
+- An empty owner file, left by a full drive, locked a job out for its own device. (Rust)
+- Progress text cut inside a character made an operation's status unreadable. (C)
+
+Sessions and pairing:
+
+- A device that was just removed could still open the pairing window with calls already sent. (C)
+- Two connections made at once left two sessions for one device. (Rust)
+- `Session::confirm_pairing` no longer accepts any code from a node that did not ask for one: it returns an error, and
+  `confirm_trusted` is the way to accept such a node. It also gives up after two minutes without an answer;
+  `confirm_pairing_within` takes another limit. (Rust)
+- A device's name is cut to one short line before it is shown or logged. (Rust)
+- An approval hook may wait for a person without holding up the node. (Rust)
+
+`ava1-gen` refuses structs that contain each other: their decoders could be made to overflow the stack.
+
+New in the Rust API: `Sink::discard_staged`, with a default, and `Journal::read`.
+
+Checks: publishing needs a green CI run of the same commit on main; the ThreadSanitizer job also fails on a crash; the
+C library is built on macOS and the Rust unit tests run on Windows. Not tested on a PS5 yet.
 
 ## 1.0.21
 

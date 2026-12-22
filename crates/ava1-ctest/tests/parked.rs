@@ -426,3 +426,69 @@ async fn a_job_taken_over_by_another_device_is_listed_to_the_new_one_alone() {
     }
     assert_eq!(parked(&sb).await.len(), 1, "the job is still there");
 }
+
+/// A forward-only source of one file.
+struct OneFile(std::path::PathBuf);
+impl ava1::seq::SeqSource for OneFile {
+    fn pass(
+        &self,
+        _from: ava1::seq::Restart,
+        want: &mut dyn FnMut(&str, u64) -> ava1::seq::Keep,
+        sink: &mut dyn ava1::seq::EntrySink,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> std::io::Result<()> {
+        let b = std::fs::read(self.0.join("big.bin"))?;
+        if want("big.bin", b.len() as u64) == ava1::seq::Keep::Skip {
+            return Ok(());
+        }
+        sink.begin("big.bin")?;
+        for c in b.chunks(65536) {
+            sink.data(c)?;
+        }
+        sink.end()
+    }
+    fn restart_for(&self, _id: u32) -> ava1::seq::Restart {
+        ava1::seq::Restart::START
+    }
+}
+
+/// JF_REVERIFY from an archive: another copy of the same size, whose first MiB differs. The hashes kept of
+/// the first copy must not vouch for a mix of the two.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reverified_sequential_source_is_never_spliced() {
+    let d = dir("splice-seq");
+    let (src, src2, persist) = (d.join("src"), d.join("src2"), d.join("send"));
+    fill(&src.join("big.bin"), 96 * MIB, 0x77);
+    copy_dir(&src, &src2);
+    let mut b = std::fs::read(src2.join("big.bin")).unwrap();
+    b[..MIB].fill(0xEE);
+    std::fs::write(src2.join("big.bin"), &b).unwrap();
+    let peers = d.join("peers");
+    let (me, mine) = paired_client(&peers);
+    let srv = CServer::start_data(SECRET, &peers, &d.join("jobs"), 200, 2000, 2000, 1500);
+    let root = d.join("dest");
+    let r = root.to_str().unwrap().to_string();
+    let job = [0x39; 16];
+    let s = session(&srv.addr(), me, mine).await;
+    let (r1, p) = (r.clone(), persist.clone());
+    let set = move |o: &mut SendOptions| {
+        o.policy = gen::POLICY_VERIFY;
+        o.root = r1;
+        o.persist = Some(p);
+    };
+    let (a, _) = send_once(&s, job, walk(&src), &src, set, Some(20 * MIB as u64)).await;
+    assert!(matches!(a, Err(SendError::Cancelled)));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let flags = parked(&s).await[0].flags | gen::JF_REVERIFY;
+    let (m2, sq) = (with_roots(&src2, walk(&src2)), src2.clone());
+    let set = move |o: &mut SendOptions| {
+        o.root = r;
+        o.flags = flags;
+        o.policy = gen::POLICY_VERIFY;
+        o.persist = Some(persist);
+        o.seq = Some(Arc::new(OneFile(sq)));
+    };
+    let (z, _) = send_once(&s, job, m2, &src2, set, None).await;
+    assert_eq!(z.unwrap().status, gen::STATUS_OK);
+    assert!(std::fs::read(root.join("big.bin")).unwrap() == b);
+}

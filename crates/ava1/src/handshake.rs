@@ -222,7 +222,7 @@ where
         keys,
         session_id: info.session_id,
         peer_key,
-        peer_name: info.name.unwrap_or_default(),
+        peer_name: crate::peers::clean_name(&info.name.unwrap_or_default()),
         peer_caps: info.caps,
         pairing,
         launched,
@@ -349,7 +349,7 @@ where
         keys,
         session_id,
         peer_key,
-        peer_name: ci.name.unwrap_or_default(),
+        peer_name: crate::peers::clean_name(&ci.name.unwrap_or_default()),
         peer_caps: hello.caps,
         launched: false,
     })

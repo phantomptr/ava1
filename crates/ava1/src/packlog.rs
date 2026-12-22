@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::crc32c::crc32c;
 use crate::gen::BundleRecord;
@@ -379,21 +379,23 @@ impl PackLog {
     /// Crash recovery (SPEC.md §15.7 "Recovery"): the done files `st` says are unswept are
     /// found again in the pack ranges it kept and handed to `remake`, which makes the file
     /// right in place (it returns whether the record was usable); each found file joins the
-    /// sweep queue, due at once. Returns the files whose record could not be found.
+    /// sweep queue, due at once. Returns the files whose record could not be found. `remake` is also
+    /// told when the record's segment was last written.
     ///
     /// Every re-opened segment is closed (opened read-only, never appended to): it goes as soon
     /// as its found files are swept, and the next `append` starts a segment past all of them.
     pub fn recover(
         &mut self,
         st: &State,
-        mut remake: impl FnMut(&BundleRecord) -> io::Result<bool>,
+        mut remake: impl FnMut(&BundleRecord, Option<SystemTime>) -> io::Result<bool>,
     ) -> io::Result<Vec<u32>> {
         let mut found: BTreeSet<u32> = BTreeSet::new();
         for p in &st.packs {
             let Ok(f) = File::open(pack_name(&self.dir, p.segment)) else {
                 continue;
             };
-            let flen = f.metadata()?.len();
+            let md = f.metadata()?;
+            let (flen, logged) = (md.len(), md.modified().ok());
             let n = p.segment as usize;
             while self.segs.len() <= n {
                 self.segs.push(Seg {
@@ -431,7 +433,7 @@ impl PackLog {
                 if st.unswept.contains(&rec.file_id)
                     && !found.contains(&rec.file_id)
                     && *blake3::hash(&rec.data).as_bytes() == rec.root
-                    && remake(&rec)?
+                    && remake(&rec, logged)?
                 {
                     found.insert(rec.file_id);
                     let loc = Loc {
@@ -457,6 +459,12 @@ impl PackLog {
             .copied()
             .filter(|i| !found.contains(i))
             .collect())
+    }
+
+    /// When the segment `l` sits in was last written.
+    pub fn logged_at(&self, l: &Loc) -> Option<SystemTime> {
+        let f = self.segs.get(l.seg as usize)?.f.as_ref()?;
+        f.metadata().ok()?.modified().ok()
     }
 
     /// Nothing is unswept any more: every pack file in the job directory goes (a crashed run's
@@ -604,7 +612,7 @@ mod tests {
         let mut q = PackLog::new(&d, PackOpts::default());
         let mut remade = vec![];
         let lost = q
-            .recover(&st, |r| {
+            .recover(&st, |r, _| {
                 remade.push(r.file_id);
                 Ok(true)
             })
@@ -650,7 +658,7 @@ mod tests {
     fn recovered_segments_go_once_swept_without_waiting_for_cleanup() {
         let (d, st) = two_segments("rec-free");
         let mut q = PackLog::new(&d, PackOpts::default());
-        assert!(q.recover(&st, |_| Ok(true)).unwrap().is_empty());
+        assert!(q.recover(&st, |_, _| Ok(true)).unwrap().is_empty());
         let due = q.due(true, 10);
         assert_eq!(due.len(), 3);
         q.swept(&due.iter().map(|l| l.id).collect::<Vec<_>>());
@@ -664,7 +672,7 @@ mod tests {
         let (d, st) = two_segments("rec-append");
         let before = std::fs::read(pack_name(&d, 1)).unwrap();
         let mut q = PackLog::new(&d, PackOpts::default());
-        assert!(q.recover(&st, |_| Ok(true)).unwrap().is_empty());
+        assert!(q.recover(&st, |_, _| Ok(true)).unwrap().is_empty());
         let l = q.append(&rec(9, b"new")).unwrap();
         assert_eq!(l.seg, 2, "never into a recovered segment");
         assert_eq!(q.read(&l).unwrap().data, b"new");
@@ -725,7 +733,7 @@ mod tests {
         let mut q = PackLog::new(&d, PackOpts::default());
         let mut remade = vec![];
         let lost = q
-            .recover(st, |r| {
+            .recover(st, |r, _| {
                 assert_eq!(*blake3::hash(&r.data).as_bytes(), r.root, "a remade record");
                 remade.push(r.file_id);
                 Ok(true)
