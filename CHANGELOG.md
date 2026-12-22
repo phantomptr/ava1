@@ -55,7 +55,9 @@ Sessions and pairing:
 New in the Rust API: `Sink::discard_staged`, with a default, and `Journal::read`.
 
 Checks: publishing needs a green CI run of the same commit on main; the ThreadSanitizer job also fails on a crash; the
-C library is built on macOS and the Rust unit tests run on Windows. Not tested on a PS5 yet.
+C library is built on macOS and the Rust unit tests run on Windows. Passed on a PS5 (firmware 13.60): a game merged into a
+folder, the same game as a new folder, an upload stopped, changed and resumed, deleted files sent again, 3,000 small
+files. The power-cut cases were only simulated.
 
 ## 1.0.21
 
