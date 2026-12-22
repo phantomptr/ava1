@@ -854,7 +854,8 @@ static int remap(ava1_job_t *j, ava1_mstore_t *in, ava1_bits_t *changed) {
         for (; (o = slot[h]) != 0; h = (h + 1) & (cap - 1)) {
             const ava1_ment_t *oe = &j->m.e[o - 1];
             if (strcmp(ava1_mstore_path(&j->m, o - 1), path) != 0) continue;
-            ava1_bits_set(&seen, o - 1);
+            /* In our own tree a folder that is a file now goes like an entry that is gone (below). */
+            if (!(ours && oe->kind == AVA1_ENTRY_DIR && ne->kind == AVA1_ENTRY_FILE)) ava1_bits_set(&seen, o - 1);
             /* JF_REVERIFY: the mtime says nothing (the source moved); the size must still agree. A finished
              * file stays on the drive but is not done until prepare hashes it to its new root; a partial
              * one keeps its durable ranges, which the commit checks against the sender's root. */
@@ -880,7 +881,8 @@ static int remap(ava1_job_t *j, ava1_mstore_t *in, ava1_bits_t *changed) {
                     snprintf(b, sizeof b, "%s/%u.ob.m", j->dir, i);
                     (void)rename(a, b); /* same directory */
                 }
-            } else if (oe->kind == AVA1_ENTRY_FILE && (j->lf[o - 1] || ava1_bits_get(&j->done, o - 1))) {
+            } else if (oe->kind == AVA1_ENTRY_FILE &&
+                       (j->lf[o - 1] || ava1_bits_get(&j->done, o - 1) || ne->kind != AVA1_ENTRY_FILE)) {
                 /* Never splice old and new bytes: the old part file goes now. */
                 free_lf(j, o - 1, j->lf[o - 1]);
                 j->lf[o - 1] = NULL;
@@ -897,10 +899,9 @@ static int remap(ava1_job_t *j, ava1_mstore_t *in, ava1_bits_t *changed) {
     for (i = j->m.n; i-- > 0;) {
         if (ava1_bits_get(&seen, i)) continue;
         if (j->m.e[i].kind == AVA1_ENTRY_FILE) {
-            if (j->lf[i]) {
-                ava1_apply_path(j, i, 1, p, sizeof p);
-                drop_path(p, 0, d, &nd);
-            }
+            /* Also without a state: a file written or preallocated just before a restart is in no journal. */
+            ava1_apply_path(j, i, 1, p, sizeof p);
+            drop_path(p, 0, d, &nd);
             if (ours && ava1_bits_get(&j->done, i)) {
                 ava1_apply_path(j, i, 0, p, sizeof p);
                 drop_path(p, 0, d, &nd);
@@ -994,7 +995,12 @@ static uint16_t take_dest(ava1_job_t *j, int fresh, char *msg, size_t cap) {
     }
     if (!j->dest_held) {
         j->dest_held = 1;
-        if (!fresh) ava1_apply_compact(j); /* records the hold */
+        if (!fresh && ava1_apply_compact(j) != 0) { /* records the hold: unrecorded, it would look like someone else's */
+            j->dest_held = 0;
+            (void)rmdir(j->root);
+            snprintf(msg, cap, "writing the job's journal failed");
+            return AVA1_ERR_IO;
+        }
     }
     return AVA1_STATUS_OK;
 }
@@ -1495,8 +1501,11 @@ static uint16_t resend_missing(ava1_job_t *j, char *msg, size_t cap) {
             recount(j);
             pthread_mutex_unlock(&j->mu);
             /* One step: without the files, without the Done, with the staging as it is now. Should it fail, the
-             * old journal stands and the next resume finds the same files missing. */
-            (void)ava1_apply_compact(j);
+             * old journal stands, nothing may be added to it, and the next resume finds the same files missing. */
+            if (ava1_apply_compact(j) != 0) {
+                snprintf(msg, cap, "writing the job's journal failed");
+                status = AVA1_ERR_IO;
+            }
         }
     }
     ava1_bits_free(&a.p.hit);
@@ -1628,7 +1637,13 @@ static uint16_t adopt(ava1_job_t *j, ava1_mstore_t *in, const uint8_t hash[32], 
             return AVA1_ERR_IO;
         }
     } else {
-        ava1_apply_compact(j); /* Open (the new hash) + Snapshot of the carried state */
+        /* Open (the new hash) + Snapshot of the carried state. Records with the new ids in a journal that still
+         * names the old manifest would make a recovery give up the log, the only copy of files not yet swept. */
+        if (ava1_apply_compact(j) != 0) {
+            ava1_bits_free(&changed);
+            snprintf(msg, cap, "writing the job's journal failed");
+            return AVA1_ERR_IO;
+        }
         for (i = 0; i < changed.n; i++)
             if (ava1_bits_get(&changed, i)) {
                 ava1_lfile_t *lf;

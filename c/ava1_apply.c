@@ -108,6 +108,14 @@ void ava1_apply_path(const ava1_job_t *j, uint32_t id, int part, char *out, size
     if (cap && (n < 0 || (size_t)n >= cap)) out[0] = 0;
 }
 
+static int has_held(const ava1_job_t *j) {
+    uint32_t i;
+    if (j->flags & AVA1_JF_SINGLE_FILE) return 0;
+    for (i = 0; i < j->m.n; i++)
+        if (j->m.e[i].kind == AVA1_ENTRY_FILE && ava1_apply_held_rel(ava1_mstore_path(&j->m, i))) return 1;
+    return 0;
+}
+
 /* Renames each held file of the finished tree at `tree` into place (same folder, so never across
  * drives). A missing .ava-hold is one already released, or a file this job did not write. */
 static int release_held(ava1_job_t *j, const char *tree) {
@@ -567,6 +575,7 @@ void ava1_apply_fail(ava1_job_t *j, uint16_t status, const char *what, int err, 
         credit = j->credit;
         j->credit = 0;
         pthread_cond_broadcast(&j->rb_cv); /* the live read-back threads end */
+        pthread_cond_broadcast(&j->cv);    /* so does a worker's wait in pend_add: no batch will make room */
     }
     /* Commits already queued or running must finish (a queued one starts, sees `finished` and
      * returns) before Done is appended and JobDone sent: nothing may be journaled or acknowledged
@@ -622,6 +631,7 @@ static void worker_fail(ava1_job_t *j, uint16_t status, const char *what, int er
     if (!j->finished && !j->final_status) {
         j->final_status = status;
         snprintf(j->message, sizeof j->message, "%s%s%s", what, err ? ": " : "", err ? strerror(err) : "");
+        pthread_cond_broadcast(&j->cv);
     }
     pthread_mutex_unlock(&j->mu);
 }
@@ -1545,7 +1555,7 @@ static int pend_gate_stopping(void *a) {
     ava1_job_t *j = a;
     int st;
     pthread_mutex_lock(&j->mu);
-    st = j->stopping;
+    st = j->stopping || j->finished || j->final_status; /* an ended job runs no batch: no slot comes free */
     pthread_mutex_unlock(&j->mu);
     return st;
 }
@@ -1574,7 +1584,7 @@ static void pend_gate_idle(void *a) {
 /* Small files wait here (holding their fd) until a sync batch covers them. */
 static void pend_add(ava1_job_t *j, uint32_t id, int fd, const uint8_t root[32], const ava1_ploc_t *loc) {
     pthread_mutex_lock(&j->mu);
-    while (j->pend_n >= AVA1_PEND_MAX && !j->stopping) {
+    while (j->pend_n >= AVA1_PEND_MAX && !j->stopping && !j->finished && !j->final_status) {
         /* Run sync stripes ourselves: if every worker waited here, nobody would. */
         ava1_work_t *w = j->q_head;
         if (w && w->kind == AVA1_W_CALL) {
@@ -1675,11 +1685,34 @@ fail:
  * Positive so it can never collide with a -errno. */
 #define BAD_RECORD 1
 
+/* A small file one worker is writing. From here until it is pending (then in a batch, then done) a duplicate
+ * of it is dropped: its O_TRUNC could otherwise empty a file that has become durable in the meantime. */
+typedef struct ava1_claim {
+    uint32_t id;
+    struct ava1_claim *next;
+} ava1_claim_t;
+
+/* Caller holds j->mu. The file is durable, or on its way there. */
+static int small_taken_locked(const ava1_job_t *j, uint32_t id) {
+    const ava1_claim_t *c;
+    uint32_t i;
+    if (ava1_bits_get(&j->done, id)) return 1;
+    for (i = 0; i < j->pend_n; i++)
+        if (j->pend_small[i] == id) return 1;
+    for (i = 0; i < j->batch_n; i++)
+        if (j->batch_ids[i] == id) return 1;
+    for (c = j->claims; c; c = c->next)
+        if (c->id == id) return 1;
+    return 0;
+}
+
+static int apply_claimed(ava1_job_t *j, const ava1_bundle_record_t *r, const ava1_ment_t *e, const uint8_t root[32]);
+
 static int apply_record(ava1_job_t *j, const ava1_bundle_record_t *r) {
     const ava1_ment_t *e;
     uint8_t root[32];
-    char path[PATH_CAP];
-    int fd, rc;
+    ava1_claim_t me, **at;
+    int rc;
     if (r->file_id >= j->m.n || j->m.e[r->file_id].kind != AVA1_ENTRY_FILE) return BAD_RECORD;
     e = &j->m.e[r->file_id];
     if (r->data_len != e->size) {
@@ -1691,14 +1724,27 @@ static int apply_record(ava1_job_t *j, const ava1_bundle_record_t *r) {
         emit_retry(j, r->file_id, AVA1_RETRY_VERIFY);
         return 0;
     }
-    ava1_apply_path(j, r->file_id, 0, path, sizeof path);
-    /* Right before the O_TRUNC: a duplicate must not truncate a file that is already
-     * durable, or written and waiting for its batch. */
     pthread_mutex_lock(&j->mu);
-    rc = ava1_bits_get(&j->done, r->file_id);
-    for (fd = 0; !rc && (uint32_t)fd < j->pend_n; fd++) rc = j->pend_small[fd] == r->file_id;
+    if (small_taken_locked(j, r->file_id)) {
+        pthread_mutex_unlock(&j->mu);
+        return 0;
+    }
+    me.id = r->file_id;
+    me.next = j->claims;
+    j->claims = &me;
     pthread_mutex_unlock(&j->mu);
-    if (rc) return 0;
+    rc = apply_claimed(j, r, e, root);
+    pthread_mutex_lock(&j->mu);
+    for (at = &j->claims; *at != &me; at = &(*at)->next) {}
+    *at = me.next;
+    pthread_mutex_unlock(&j->mu);
+    return rc;
+}
+
+static int apply_claimed(ava1_job_t *j, const ava1_bundle_record_t *r, const ava1_ment_t *e, const uint8_t root[32]) {
+    char path[PATH_CAP];
+    int fd, rc;
+    ava1_apply_path(j, r->file_id, 0, path, sizeof path);
     if (j->log_small) return apply_record_logged(j, r, e, path, root);
     if (!ava1_pend_reserve(pend_gate_stopping, pend_gate_idle, j)) return 0; /* stopping */
     fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
@@ -2024,12 +2070,18 @@ int ava1_sync_dirset(ava1_job_t *j, ava1_dirent_t *d, uint32_t n, int hook_point
 /* ---- durable-by-log: sweep and recovery --------------------------------------------- */
 
 /* Reads the record at (seg, off, len) from the pack, checks its frame and decodes it. `*buf` (malloc'd,
- * the caller frees) owns `r`'s data. 0, or an errno. */
-static int pack_read(ava1_job_t *j, uint32_t seg, uint64_t off, uint32_t len, uint8_t **buf, ava1_bundle_record_t *r) {
+ * the caller frees) owns `r`'s data. 0, or an errno; `*bad` (may be NULL) is then 1 when what is there was read
+ * and is no whole record, 0 when it could not be read. */
+static int pack_read(ava1_job_t *j, uint32_t seg, uint64_t off, uint32_t len, uint8_t **buf, ava1_bundle_record_t *r,
+                     int *bad) {
     int fd;
     uint8_t *b;
     uint32_t body;
+    int none;
+    if (!bad) bad = &none;
+    *bad = 1;
     if (len < 9 || len > PACK_REC_MAX) return EIO;
+    *bad = 0;
     pthread_mutex_lock(&j->mu);
     fd = seg < j->npsegs ? j->psegs[seg].fd : -1;
     pthread_mutex_unlock(&j->mu);
@@ -2041,8 +2093,10 @@ static int pack_read(ava1_job_t *j, uint32_t seg, uint64_t off, uint32_t len, ui
             ssize_t k = pread(fd, b + got, len - got, (off_t)(off + got));
             if (k < 0 && errno == EINTR) continue;
             if (k <= 0) {
+                int err = k < 0 ? errno : EIO;
+                *bad = k == 0; /* the file ends inside it */
                 free(b);
-                return k < 0 ? errno : EIO;
+                return err;
             }
             got += (size_t)k;
         }
@@ -2050,6 +2104,7 @@ static int pack_read(ava1_job_t *j, uint32_t seg, uint64_t off, uint32_t len, ui
     body = get32le(b);
     if (body + 8u != len || b[4] != 1 || get32le(b + 4 + body) != ava1_crc32c(b + 4, body) ||
         ava1_bundle_record_decode(b + 5, body - 1, r) != 0) {
+        *bad = 1;
         free(b);
         return EIO;
     }
@@ -2138,7 +2193,7 @@ static int sweep_one(ava1_job_t *j, const ava1_usw_t *u) {
              *. A record that cannot be read here skips the check; it never fails a sound file. */
             ava1_bundle_record_t cr;
             uint8_t *cbuf = NULL;
-            if (pack_read(j, u->seg, u->off, u->len, &cbuf, &cr) == 0) {
+            if (pack_read(j, u->seg, u->off, u->len, &cbuf, &cr, NULL) == 0) {
                 bad = cr.file_id != u->id || !small_matches(path, e->size, cr.root);
                 free(cbuf);
             }
@@ -2152,7 +2207,7 @@ static int sweep_one(ava1_job_t *j, const ava1_usw_t *u) {
                 return rc;
             }
             if (fd >= 0) close(fd);
-            if ((rc = pack_read(j, u->seg, u->off, u->len, &buf, &r)) != 0) return rc;
+            if ((rc = pack_read(j, u->seg, u->off, u->len, &buf, &r, NULL)) != 0) return rc;
             if (r.file_id != u->id) rc = EIO;
             else rc = write_small(j, e, u->id, &r);
             free(buf);
@@ -2415,15 +2470,27 @@ int ava1_pack_recover(ava1_job_t *j, const ava1_bits_t *unswept, const ava1_pack
             uint8_t hdr[4], *buf = NULL;
             ava1_bundle_record_t rec;
             uint32_t body;
-            int fd2, e;
+            int fd2, e, bad = 0;
+            ssize_t got;
             pthread_mutex_lock(&j->mu);
             fd2 = j->psegs[seg].fd;
             pthread_mutex_unlock(&j->mu);
-            if (fd2 < 0 || pread(fd2, hdr, 4, (off_t)pos) != 4) break;
+            if (fd2 < 0) break;
+            do got = pread(fd2, hdr, 4, (off_t)pos);
+            while (got < 0 && errno == EINTR);
+            if (got < 0) e = errno;
+            else e = ava1_apply_fault ? ava1_apply_fault(j, AVA1_HOOK_RECOVER_READ, UINT32_MAX) : 0;
+            if (e) { /* it is there and cannot be read now: nothing is given up */
+                fprintf(stderr, "[ava1] job %02x%02x%02x%02x: the log cannot be read yet: %s\n", j->id[0], j->id[1], j->id[2],
+                        j->id[3], strerror(e));
+                rc = -1;
+                break;
+            }
+            if (got != 4) break;
             body = get32le(hdr);
             if (body < 1 || body > PACK_REC_MAX || pos + 8u + body > end) break;
-            if ((e = pack_read(j, seg, pos, body + 8u, &buf, &rec)) != 0) {
-                if (e == ENOMEM) rc = -1;
+            if ((e = pack_read(j, seg, pos, body + 8u, &buf, &rec, &bad)) != 0) {
+                if (!bad) rc = -1; /* out of memory, or a read error: the record may still be whole */
                 break; /* the torn tail ends the range */
             }
             if (rec.file_id < j->m.n && ava1_bits_get(unswept, rec.file_id) && !ava1_bits_get(&found, rec.file_id)) {
@@ -2577,7 +2644,7 @@ static int reread_pack_batch(ava1_job_t *j, const uint32_t *ids, const ava1_ploc
         uint8_t *buf = NULL, h[32];
         int rc;
         if (!loc[i].len) continue;
-        if ((rc = pack_read(j, loc[i].seg, loc[i].off, loc[i].len, &buf, &r)) != 0) return rc;
+        if ((rc = pack_read(j, loc[i].seg, loc[i].off, loc[i].len, &buf, &r, NULL)) != 0) return rc;
         ava1_b3_hash(r.data, r.data_len, h);
         rc = (r.file_id != ids[i] || memcmp(h, roots[i], 32) != 0) ? EIO : 0;
         free(buf);
@@ -2678,6 +2745,10 @@ static void sync_batch(ava1_job_t *j) {
     j->pend_root = NULL;
     j->pend_loc = NULL;
     j->pend_n = j->pend_cap = 0;
+    if (n_small && (j->batch_ids = malloc((size_t)n_small * sizeof *ids)) != NULL) {
+        memcpy(j->batch_ids, ids, (size_t)n_small * sizeof *ids); /* a copy: `ids` is sorted without j->mu */
+        j->batch_n = n_small;
+    }
     held = j->pend_n_fd; /* every pending fd holds a reservation; `nfd` is only set once the lists exist */
     j->pend_n_fd = 0;
     logmode = n_small && ploc && ploc[0].len;
@@ -2685,7 +2756,8 @@ static void sync_batch(ava1_job_t *j) {
         if (j->psegs[k].dirty && !j->psegs[k].removed) ndirty++;
     bytes_in = j->bytes_received;
     snap = lfl_snapshot(j, &nsnap);
-    if (nsnap == UINT32_MAX) {
+    if (nsnap == UINT32_MAX || (n_small && !j->batch_n)) {
+        if (nsnap == UINT32_MAX) nsnap = 0;
         pthread_mutex_unlock(&j->mu);
         ava1_apply_fail(j, AVA1_ERR_IO, "out of memory in a sync batch", ENOMEM, 0);
         goto out;
@@ -3018,6 +3090,9 @@ static void sync_batch(ava1_job_t *j) {
 out:
     pthread_mutex_lock(&j->mu);
     j->syncing = 0;
+    free(j->batch_ids); /* done by now, or the job ended or is stopping */
+    j->batch_ids = NULL;
+    j->batch_n = 0;
     pthread_mutex_unlock(&j->mu);
     for (i = 0; i < n_small; i++)
         if (sfds[i] >= 0) close(sfds[i]);
@@ -3047,6 +3122,7 @@ int ava1_apply_compact(ava1_job_t *j) {
     uint32_t *snap, nsnap, k;
     uint8_t ob[1200], *fb, *rb, *tb, *sb, *ub, *sg;
     size_t extra;
+    int rc = -1;
     memset(&o, 0, sizeof o);
     memcpy(o.job_id, j->id, 16);
     memcpy(o.manifest_hash, j->manifest_hash, 32);
@@ -3190,7 +3266,7 @@ int ava1_apply_compact(ava1_job_t *j) {
         s.roots = tb;
         s.roots_len = (uint32_t)tw.len;
         ava1_w_init(&sw, sb, cap + 32u * nr + 48u * (size_t)j->m.n + 64 + extra);
-        if (ava1_jnl_snapshot_encode(&s, &sw) == 0) (void)ava1_jnl_compact(&j->jnl, ob, ow.len, sb, sw.len, NULL, 0);
+        if (ava1_jnl_snapshot_encode(&s, &sw) == 0 && ava1_jnl_compact(&j->jnl, ob, ow.len, sb, sw.len, NULL, 0) == 0) rc = 0;
     }
     pthread_mutex_unlock(&j->mu);
     pthread_mutex_unlock(&j->jnl_mu);
@@ -3201,7 +3277,7 @@ int ava1_apply_compact(ava1_job_t *j) {
     free(sb);
     free(ub);
     free(sg);
-    return 0;
+    return rc;
 }
 
 /* ---- commit ------------------------------------------------------------------------ */
@@ -4551,6 +4627,11 @@ static void finish(ava1_job_t *j) {
         e = ava1_apply_fault ? ava1_apply_fault(j, AVA1_HOOK_DIR_SYNCED, UINT32_MAX) : 0;
         if (!e) e = sync_dir(parent);
         if (e) {
+            int held = release_held(j, j->root); /* the game's metadata too, or the finished game is never seen */
+            if (held) {
+                ava1_apply_fail(j, AVA1_ERR_IO, "placing the game's param file failed", held, 1);
+                return;
+            }
             /* The tree is in place and complete; only the rename's own durability is in
              * doubt. Reporting ERR_IO would make the sender resend a finished tree. */
             ava1_apply_fail(j, j->kind == AVA1_JOB_COPY ? AVA1_ERR_IO : AVA1_STATUS_OK,
@@ -4562,6 +4643,12 @@ static void finish(ava1_job_t *j) {
             ava1_apply_crash(j);
             return;
         }
+    }
+    /* The sweep knows a held file by its .ava-hold name: a merge that has one settles before the rename, or
+     * the sweep would make the file again under that name and never sync the one in place. */
+    if (!j->staged && has_held(j) && (e = ava1_pack_drain(j)) != 0) {
+        if (e != EINTR) ava1_apply_fail(j, AVA1_ERR_IO, "making the last files durable failed", e, 1);
+        return;
     }
     /* Last, with every other file in place: the game's metadata (see ava1_apply_held_rel). A staged
      * tree has just been renamed to the root; a merge wrote into it all along. */

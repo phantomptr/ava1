@@ -272,6 +272,7 @@ static void job_destroy(ava1_job_t *j) {
     free(j->usw);
     free(j->pend_loc);
     free(j->pend_small);
+    free(j->batch_ids);
     free(j->pend_fd);
     free(j->pend_root);
     free(j->last_ranges);

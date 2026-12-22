@@ -93,3 +93,43 @@ fn a_copy_with_the_smallest_grant_finishes() {
 fn a_once_only_operation_is_kept_the_whole_park_age() {
     case(15, "once");
 }
+
+#[test]
+fn a_merged_game_leaves_no_held_file() {
+    case(16, "heldmerge");
+}
+
+#[test]
+fn a_game_whose_landing_sync_failed_is_still_released() {
+    case(17, "landing");
+}
+
+#[test]
+fn a_changed_manifest_without_its_journal_fails() {
+    case(18, "nojournal");
+}
+
+#[test]
+fn a_failed_job_ends_with_its_workers_waiting() {
+    case(19, "waiting");
+}
+
+#[test]
+fn files_in_flight_and_then_dropped_are_not_delivered() {
+    case(20, "dropped");
+}
+
+#[test]
+fn a_folder_that_became_a_file() {
+    case(21, "dirtofile");
+}
+
+#[test]
+fn a_log_that_cannot_be_read_now_is_kept() {
+    case(22, "logread");
+}
+
+#[test]
+fn a_duplicate_does_not_rewrite_a_file_being_synced() {
+    case(23, "dup");
+}

@@ -62,7 +62,7 @@ void ava1_apply_status(ava1_job_t *j);                  /* emit one Status now *
 void ava1_apply_reset(ava1_job_t *j, uint32_t id, uint16_t reason);
 /* Rewrite the journal as Open + Snapshot of the job's state (mid-job: no Done). */
 /* 0 when compacted, -1 when skipped (a commit is in flight, or out of memory: it is retried). */
-int ava1_apply_compact(ava1_job_t *j);
+int ava1_apply_compact(ava1_job_t *j); /* 0, or -1: the old journal may still be the one in use */
 /* Job thread only: waits until no work is queued or running, then makes what was applied
  * durable (one sync batch) and drops what could not be, so the manifest can change. */
 int ava1_apply_quiesce(ava1_job_t *j); /* 0, or an errno when the unswept files could not be made durable */
@@ -108,6 +108,7 @@ void ava1_apply_finish_landed(ava1_job_t *j);
 #define AVA1_HOOK_PREP_DIR_SYNCED 10 /* one directory prepare synced (job thread's wait, workers' sync) */
 #define AVA1_HOOK_SWEEP_FILE 12     /* a sweep is about to sync file `id`: ava1_apply_fault may fail it (tests) */
 #define AVA1_HOOK_SWEPT 11          /* a JnlSweep was appended (the files are durable in place) */
+#define AVA1_HOOK_RECOVER_READ 17   /* recovery is about to read a log record: ava1_apply_fault may fail the read (tests) */
 #define AVA1_HOOK_BATCH_ALLOC 13    /* a sync batch is about to allocate its work lists: a nonzero ava1_apply_fault is "out of memory" (tests) */
 #define AVA1_HOOK_PREALLOC 9        /* a part file is about to be preallocated (job mutex NOT held) */
 #define AVA1_HOOK_PREALLOC_REOPEN 15 /* a preallocated part file was synced and closed, and is about to be
