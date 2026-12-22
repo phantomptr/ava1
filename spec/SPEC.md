@@ -538,7 +538,7 @@ the end of §7.3 has them). The generic rule is the last sentence of the first p
 method that moves more than one request or reply holds is a sequence of bounded calls.
 
 ## 8. Limits
-A server accepts at most 64 connections, 12 from one source address, and 16
+A server accepts at most 64 connections, 24 from one source address (the C node; both can be configured), and 16
 sessions (2 of them unconfirmed, §5); past any of these it sends
 `Error(ERR_BUSY)` and closes. The accept loop never stops on an accept error.
 

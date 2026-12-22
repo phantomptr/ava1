@@ -437,7 +437,7 @@ void ava1_job_reap(uint64_t now_ms) {
         /* An operation job (job.run, ava1_op.c) is the same: stamped when it ends, so its result
          * can be read for the full park age. */
         if (j->kind == AVA1_JOB_OPKIND
-                ? (fin && now_ms - j->parked_at_ms > ava1_op_keep_ms(__atomic_load_n(&j->op_delivered, __ATOMIC_ACQUIRE)))
+                ? (fin && now_ms - j->parked_at_ms > ava1_op_keep_job_ms(j))
                 : j->kind == AVA1_JOB_COPY || j->c2c
                 /* a copy the console page has seen finished (ava1_jobs_release_seen) keeps only the grace */
                 ? (fin && now_ms - j->parked_at_ms >

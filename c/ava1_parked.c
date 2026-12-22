@@ -106,7 +106,7 @@ static int end_visit(void *ctx, uint8_t kind, const uint8_t *body, size_t len) {
     if (kind == AVA1_JNL_DONE) {
         ava1_jnl_done_t d;
         e->done = ava1_jnl_done_decode(body, len, &d) == 0 && final_status(d.status);
-    } else {
+    } else if (kind != AVA1_JNL_SWEEP) { /* a sweep only settles files the Done already counted */
         e->done = 0;
     }
     return 0;
@@ -426,7 +426,8 @@ int ava1_parked_discard(const uint8_t peer[32], const uint8_t *body, uint32_t le
     const ava1_data_cfg_t *cfg = ava1_data_cfg();
     ava1_job_ref_t r;
     ava1_jnl_open_t o;
-    ava1_job_t *j;
+    ava1_job_t *j, *hold = NULL;
+    static const uint8_t no_owner[32]; /* like recovery's: a JobOpen for it is answered BUSY */
     uint8_t *ob;
     char *dir, *root, *part;
     int rc = AVA1_STATUS_OK;
@@ -462,6 +463,11 @@ int ava1_parked_discard(const uint8_t peer[32], const uint8_t *body, uint32_t le
             goto out;
         }
     }
+    /* Its id is held while the files go, so no JobOpen (nor recovery) starts on the same directory. */
+    if (!(hold = ava1_job_create(r.job_id, no_owner))) {
+        rc = AVA1_ERR_BUSY;
+        goto out;
+    }
     if (ava1_staged_part_of(dir, part, AVA1_MAX_PATH + 16)) {
         const char *self = strrchr(dir, '/');
         if (!ava1_part_shared(cfg->jobs_dir, self ? self + 1 : dir, part)) (void)ava1_rm_tree(part);
@@ -476,6 +482,10 @@ int ava1_parked_discard(const uint8_t peer[32], const uint8_t *body, uint32_t le
     }
     if (ava1_rm_tree(dir) != 0) rc = AVA1_ERR_IO;
 out:
+    if (hold) {
+        ava1_job_free_one(hold->id);
+        ava1_job_put(hold);
+    }
     free(ob);
     free(dir);
     free(root);

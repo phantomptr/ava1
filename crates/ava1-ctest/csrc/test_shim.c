@@ -2170,7 +2170,7 @@ int ava1_test_recv_restart(int crash_at) {
 int ava1_test_recv_page(const uint8_t *page, size_t len) {
     ava1_manifest_page_t p;
     int rc = ava1_manifest_page_decode(page, len, &p);
-    return rc ? rc : ava1_recv_page(g_job, &p);
+    return rc ? rc : ava1_recv_page(g_job, &p, 0);
 }
 
 int ava1_test_recv_end(uint32_t files, uint64_t bytes, const uint8_t hash[32]) {
@@ -2180,10 +2180,10 @@ int ava1_test_recv_end(uint32_t files, uint64_t bytes, const uint8_t hash[32]) {
     e.files = files;
     e.bytes = bytes;
     memcpy(e.manifest_hash, hash, 32);
-    return ava1_recv_end(g_job, &e);
+    return ava1_recv_end(g_job, &e, 0);
 }
 
-int ava1_test_recv_resume(const uint8_t hash[32]) { return ava1_recv_resume(g_job, hash); }
+int ava1_test_recv_resume(const uint8_t hash[32]) { return ava1_recv_resume(g_job, hash, 0); }
 
 /* Holds job.run's reply until the operation it started has finished: the race where an op ends
  * while its "running" reply is being built (it must stay listed for the next job.status). */
@@ -2566,6 +2566,8 @@ int ava1_test_data_knob(const char *name, uint32_t v) {
     ava1_data_cfg_t *c = (ava1_data_cfg_t *)ava1_data_cfg(); /* a static, not const: tests only */
     if (!strcmp(name, "ack_fail")) ava1_data_test_ack_fail = (int)v ? -(int)v : 0;
     else if (!strcmp(name, "feeder_fail")) ava1_data_test_feeder_fail = (int)v;
+    else if (!strcmp(name, "ctl_delay_ms")) ava1_data_test_ctl_delay_ms = v;
+    else if (!strcmp(name, "skip_every_ms")) ava1_send_skip_every_ms = v;
     else if (!strcmp(name, "feed_delay_ms")) ava1_data_test_feed_delay_ms = v;
     else if (!strcmp(name, "feed_check_delay_ms")) ava1_data_test_feed_check_delay_ms = v;
     else if (!strcmp(name, "reprep_delay_ms")) ava1_data_test_reprep_delay_ms = v;

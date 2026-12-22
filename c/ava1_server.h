@@ -100,7 +100,7 @@ typedef struct ava1_server_cfg {
     /* Pairing opens by itself for this long after start, but only while the peers
      * file is empty (SPEC.md §5 item 6). 0 = never by itself. */
     uint32_t pairing_window_s;
-    /* Connections one source address may hold; 0 = 12. */
+    /* Connections one source address may hold; 0 = 24. */
     uint32_t max_conns_per_ip;
     /* Sessions welcomed during a pairing window but not yet confirmed; 0 = 2. */
     uint32_t max_unpaired;
@@ -213,6 +213,8 @@ int ava1_server_lanes(const uint8_t sid[16], uint16_t out[AVA1_MAX_LANES]);
 /* Console to console (SPEC.md §18). On the receiving console: a ticket for `key` to send one
  * job `job` into `root`, acting for `owner` (the device asking); the token goes to the sender.
  * 0, or -1. */
+/* Whether this node advertises capability `cap` (cfg.caps). */
+int ava1_server_has_cap(uint64_t cap);
 int ava1_server_c2c_allow(const uint8_t key[32], const uint8_t job[16], const uint8_t owner[32], const char *root,
                           uint8_t token[16]);
 /* On the sending console: dials host:port, proves the peer is `expect`, shows `token`, joins up

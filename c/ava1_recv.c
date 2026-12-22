@@ -1,4 +1,5 @@
 #include "ava1_recv.h"
+#include "ava1_server.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -208,6 +209,7 @@ static int replay(void *ctx, uint8_t kind, const uint8_t *body, size_t len) {
         if (x.file_id < j->m.n) {
             forget_file(j, x.file_id);
             ava1_bits_clear(&r->unswept, x.file_id);
+            j->replay_done = 0; /* after a Done: a recovery lost this file, so the job is not done */
         }
         return 0;
     }
@@ -312,8 +314,10 @@ static int done_is_final(uint16_t status) {
     return status == AVA1_STATUS_OK || status == AVA1_ERR_EXISTS || status == AVA1_ERR_CROSS_DEVICE;
 }
 
+#define LOAD_UNRECOVERED (-2) /* load_from_disk: its log could not be recovered now; the directory must stay */
+
 /* Loads <dir>/manifest and replays <dir>/journal. 0 when a usable earlier job was found:
- * the journal opens for this job and root, and was written for exactly this manifest. */
+ * the journal opens for this job and root, and was written for exactly this manifest. -1 when there is none. */
 static int load_from_disk(ava1_job_t *j) {
     uint8_t *blob, hash[32];
     size_t len;
@@ -348,7 +352,7 @@ static int load_from_disk(ava1_job_t *j) {
     snprintf(j->base, sizeof j->base, "%s%s", j->root, j->staged ? ".ava-part" : "");
     if (ava1_pack_recover(j, &r.unswept, r.refs, r.nrefs) != 0) {
         replay_free(&r);
-        return -1;
+        return LOAD_UNRECOVERED;
     }
     replay_free(&r);
     recount(j);
@@ -478,7 +482,13 @@ static void emit_map(ava1_job_t *j, uint16_t status, const char *msg) {
     uint32_t i = 0, gi = 0;
     size_t gk = 0;
     uint64_t held = 0;
+    char text[161] = "";
     if (!fb || !rb || !out) goto done;
+    if (msg) { /* a name cut to fit may end inside a character, and a reader refuses a string like that */
+        snprintf(text, sizeof text, "%s", msg);
+        ava1_text_clean(text);
+        msg = text;
+    }
     if (status == AVA1_STATUS_OK) held = held_bytes(j);
     for (;;) {
         ava1_w_t fw, rw, w;
@@ -582,7 +592,7 @@ ava1_job_t *ava1_recv_open(const ava1_recv_spec_t *s, ava1_job_open_ack_t *ack, 
     const ava1_data_cfg_t *cfg = ava1_data_cfg();
     ava1_job_t *j;
     struct stat st;
-    int peeked;
+    int peeked, loaded;
     uint8_t peek_staged;
     memset(ack, 0, sizeof *ack);
     memcpy(ack->job_id, s->id, 16);
@@ -608,7 +618,7 @@ ava1_job_t *ava1_recv_open(const ava1_recv_spec_t *s, ava1_job_open_ack_t *ack, 
          * handed it over, #444): the journal is keyed by the job alone, so it moves to this
          * device, reopened below from disk. One a session still drives stays its owner's. */
         int rc = -1;
-        if (j->kind == AVA1_JOB_UPLOAD) rc = ava1_job_retire_parked(j);
+        if (j->kind == AVA1_JOB_UPLOAD && (!s->sid || ava1_server_has_cap(AVA1_CAP_SHARED_JOBS))) rc = ava1_job_retire_parked(j);
         else ava1_job_put(j);
         if (rc == -1) return refuse(ack, AVA1_ERR_UNKNOWN_JOB, msg, cap, "this job belongs to another device");
         if (rc != 0) return refuse(ack, AVA1_ERR_BUSY, msg, cap, "the job's previous session is still closing; try again");
@@ -640,6 +650,7 @@ ava1_job_t *ava1_recv_open(const ava1_recv_spec_t *s, ava1_job_open_ack_t *ack, 
         j->policy = s->policy;
         __atomic_store_n(&j->readback, (s->flags & AVA1_JF_READBACK) != 0, __ATOMIC_RELAXED);
         j->reverify = (s->flags & AVA1_JF_REVERIFY) != 0;
+        ava1_data_inbox_void(j); /* control frames of the session before name its manifest */
         ava1_mstore_free(&j->m_in);
         if (s->entries) (void)ava1_mstore_reserve(&j->m_in, s->entries);
         j->ev_end = j->ev_resume = 0;
@@ -680,7 +691,14 @@ ava1_job_t *ava1_recv_open(const ava1_recv_spec_t *s, ava1_job_open_ack_t *ack, 
     snprintf(j->root, sizeof j->root, "%s", s->root);
     (void)ava1_mkdirs(cfg->jobs_dir, 0);
     ava1_job_dir(cfg->jobs_dir, s->id, j->dir, sizeof j->dir);
-    if (load_from_disk(j) != 0) {
+    loaded = load_from_disk(j);
+    if (loaded == LOAD_UNRECOVERED) {
+        /* Its log holds the only copy of files it called done: never a new job over it. */
+        ava1_job_free_one(j->id);
+        ava1_job_put(j);
+        return refuse(ack, AVA1_ERR_BUSY, msg, cap, "files of this job could not be recovered on the console; try again");
+    }
+    if (loaded != 0) {
         drop_state(j); /* no usable progress on disk: a new job */
         if (peeked) {
             /* Its journal is this job's, only its progress is not usable (a crash between
@@ -722,16 +740,22 @@ ava1_job_t *ava1_recv_open(const ava1_recv_spec_t *s, ava1_job_open_ack_t *ack, 
     return j;
 }
 
-int ava1_recv_page(ava1_job_t *j, const ava1_manifest_page_t *p) {
+/* `gen`: the attach the frame came under (0: a local caller, always current). Checked under j->mu, which
+ * ava1_recv_open holds while it starts a new session's manifest, so an old page never lands in it. */
+int ava1_recv_page(ava1_job_t *j, const ava1_manifest_page_t *p, uint64_t gen) {
     int rc;
     pthread_mutex_lock(&j->mu);
-    rc = ava1_mstore_add_page(&j->m_in, p);
+    rc = ava1_data_ctl_current(j, gen) ? ava1_mstore_add_page(&j->m_in, p) : 0;
     pthread_mutex_unlock(&j->mu);
     return rc;
 }
 
-int ava1_recv_end(ava1_job_t *j, const ava1_manifest_end_t *e) {
+int ava1_recv_end(ava1_job_t *j, const ava1_manifest_end_t *e, uint64_t gen) {
     pthread_mutex_lock(&j->mu);
+    if (!ava1_data_ctl_current(j, gen)) {
+        pthread_mutex_unlock(&j->mu);
+        return 0;
+    }
     j->end_files = e->files;
     j->end_bytes = e->bytes;
     memcpy(j->end_hash, e->manifest_hash, 32);
@@ -740,8 +764,12 @@ int ava1_recv_end(ava1_job_t *j, const ava1_manifest_end_t *e) {
     return 0;
 }
 
-int ava1_recv_resume(ava1_job_t *j, const uint8_t hash[32]) {
+int ava1_recv_resume(ava1_job_t *j, const uint8_t hash[32], uint64_t gen) {
     pthread_mutex_lock(&j->mu);
+    if (!ava1_data_ctl_current(j, gen)) {
+        pthread_mutex_unlock(&j->mu);
+        return 0;
+    }
     memcpy(j->end_hash, hash, 32);
     j->ev_resume = 1;
     pthread_mutex_unlock(&j->mu);
@@ -1520,6 +1548,13 @@ static void recv_events_take(ava1_job_t *j) {
     pthread_mutex_unlock(&j->mu);
     if (!end) ava1_mstore_free(&in);
     if (j->finished) { /* an ended job answers with how it ended */
+        if (end && j->have_manifest && j->final_status == AVA1_STATUS_OK && memcmp(ehash, j->manifest_hash, 32) != 0) {
+            /* The source changed since: this job's answer is about other files. It leaves the table shortly
+             * after its end; the next JobOpen then takes the changes up from the journal. */
+            ava1_mstore_free(&in);
+            emit_map(j, AVA1_ERR_BUSY, "the previous run of this job is still closing; try again");
+            return;
+        }
         ava1_mstore_free(&in);
         emit_map(j, j->final_status, j->message);
         ava1_apply_done_again(j);
@@ -1569,14 +1604,16 @@ static void recv_events_take(ava1_job_t *j) {
         ava1_data_feed_hold(j, 1);
         if (ava1_apply_quiesce(j) != 0) {
             ava1_data_feed_hold(j, 0);
+            snprintf(msg, sizeof msg, "files are still being made durable on the console; try again");
             pthread_mutex_lock(&j->mu);
             stopped = j->stopping;
+            st = j->final_status ? j->final_status : AVA1_ERR_IO; /* a worker failed meanwhile: its reason */
+            if (j->final_status) snprintf(msg, sizeof msg, "%s", j->message);
             pthread_mutex_unlock(&j->mu);
             ava1_mstore_free(&in);
             if (stopped) return; /* a stop or a test crash point */
-            snprintf(msg, sizeof msg, "files are still being made durable on the console; try again");
-            emit_map(j, AVA1_ERR_IO, msg);
-            ava1_apply_fail(j, AVA1_ERR_IO, msg, 0, 0);
+            emit_map(j, st, msg);
+            ava1_apply_fail(j, st, msg, 0, 0);
             return;
         }
         st = adopt(j, &in, hash, msg, sizeof msg);

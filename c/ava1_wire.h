@@ -64,5 +64,8 @@ int ava1_r_finish(const ava1_r_t *r);
 
 /* Strict UTF-8 (rejects overlongs, surrogates, > U+10FFFF) — same as Rust's. */
 int ava1_utf8_valid(const uint8_t *s, size_t n);
+/* Makes a message valid UTF-8 in place: a byte that is part of no whole character (a name cut to fit a
+ * buffer) becomes '?'. A frame whose string is not valid is refused whole, its status with it. */
+void ava1_text_clean(char *s);
 
 #endif

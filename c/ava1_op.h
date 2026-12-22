@@ -100,5 +100,8 @@ void ava1_op_status_delivered(ava1_job_t *j, int was_finished);
 /* The reaper's keep time for a finished operation (ms): the grace once delivered, else the done-age;
  * both are capped by the configured park age. */
 uint64_t ava1_op_keep_ms(int delivered);
+/* The same for one operation job: an AVA1_OP_ONCE one is kept the whole park age, read or not, because a
+ * repeat of its job.run would do the work again (SPEC.md 7.1.1). */
+uint64_t ava1_op_keep_job_ms(ava1_job_t *j);
 
 #endif

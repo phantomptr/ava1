@@ -45,6 +45,13 @@ fn small(n: usize, extra_unsent: bool) -> Manifest {
     Manifest { entries }
 }
 
+/// A crash damages a file without touching its times; a newer mtime would be somebody's edit, which stays.
+fn as_a_crash_left_it(p: &Path) {
+    let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    let f = std::fs::File::options().write(true).open(p).unwrap();
+    f.set_modified(t).unwrap();
+}
+
 fn body(i: usize) -> Vec<u8> {
     format!("{i:04}").into_bytes()
 }
@@ -739,8 +746,11 @@ fn a_corrupt_record_in_the_middle_of_a_range_ends_the_scan_and_resends_the_rest(
 #[test]
 fn a_same_size_file_with_the_wrong_bytes_is_rewritten_from_the_log() {
     let (r, t, m) = crash_then("samesize", 2, false, 20, |t| {
-        std::fs::write(files_dir(t, false).join("5"), b"ZZZZ").unwrap();
-        std::fs::write(files_dir(t, false).join("6"), b"").unwrap();
+        for (name, bytes) in [("5", &b"ZZZZ"[..]), ("6", b"")] {
+            let p = files_dir(t, false).join(name);
+            std::fs::write(&p, bytes).unwrap();
+            as_a_crash_left_it(&p);
+        }
     });
     let r = r.restart(0);
     r.manifest(&m);

@@ -274,6 +274,7 @@ static int read_large(ava1_reader_t *r, uint32_t id, int fd, uint8_t *buf) {
         }
         if (n < 2) ava1_b3_hash(d, len, root);
         if (send) rc = send_chunk(r, id, off, d, len);
+        else if (r->skipped) r->skipped(r->ctx, len);
         seen += len;
         if (a) ahead_give(a);
     }
@@ -382,6 +383,7 @@ typedef struct {
     pthread_mutex_t pump_mu; /* serialises the tick's and the map's thread starts and page emission */
     uint64_t t_open, walk_us, t_first_send, t_last_send, reader_end, reader_wait_us;
     uint64_t send_us, idle_us, sent_frames, sent_bytes;
+    uint64_t skipped, skip_told_us; /* reader thread only: bytes read past, when that was last sent */
 } snd_t;
 
 static snd_t *S_(ava1_job_t *j) { return (snd_t *)j->role; }
@@ -460,6 +462,27 @@ static void put_root(void *ctx, uint32_t id, const uint8_t root[32]) {
     if (ava1_file_root_encode(&r, &w) == 0) ava1_job_emit(j, AVA1_TYPE_FILE_ROOT, 0, b, w.len);
 }
 
+uint32_t ava1_send_skip_every_ms = 5000;
+
+/* The reader passed data the receiver already holds: nothing goes out while it does, so the receiver hears of it
+ * now and then, or it would take a long resume for a stalled sender (SPEC.md 12.8). */
+static void skip_progress(void *ctx, uint64_t n) {
+    ava1_job_t *j = ctx;
+    snd_t *s = S_(j);
+    ava1_skip_progress_t m;
+    uint8_t b[64];
+    ava1_w_t w;
+    uint64_t now = now_us();
+    s->skipped += n;
+    if (now - s->skip_told_us < (uint64_t)ava1_send_skip_every_ms * 1000u) return;
+    s->skip_told_us = now;
+    memset(&m, 0, sizeof m);
+    memcpy(m.job_id, j->id, 16);
+    m.bytes_skipped = s->skipped;
+    ava1_w_init(&w, b, sizeof b);
+    if (ava1_skip_progress_encode(&m, &w) == 0) ava1_job_emit(j, AVA1_TYPE_SKIP_PROGRESS, 0, b, w.len);
+}
+
 static void *reader_main(void *arg) {
     ava1_job_t *j = arg;
     snd_t *s = S_(j);
@@ -477,6 +500,8 @@ static void *reader_main(void *arg) {
     r.durable = s->durable;
     r.put = put_frame;
     r.root = put_root;
+    r.skipped = skip_progress;
+    s->skip_told_us = now_us();
     r.ctx = j;
     r.stop = &s->stop;
     rc = ava1_read_files(&r, NULL, 0);
@@ -1016,8 +1041,12 @@ static void role_free(ava1_job_t *j) {
     j->role = NULL;
 }
 
-ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], ava1_job_open_ack_t *ack, char *msg,
-                           size_t cap) {
+/* One download open at a time from the check that its session lives until its job is listed: an open whose
+ * session ended while it waited for the drive must not end the job the device's next session opened. */
+static pthread_mutex_t g_take_mu = PTHREAD_MUTEX_INITIALIZER;
+
+ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], const uint8_t *sid,
+                           ava1_job_open_ack_t *ack, char *msg, size_t cap) {
     const ava1_data_cfg_t *cfg = ava1_data_cfg();
     ava1_job_t *j;
     snd_t *s;
@@ -1047,6 +1076,13 @@ ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], ava
         snprintf(msg, cap, "%s: %s", root, strerror(errno));
         return NULL;
     }
+    pthread_mutex_lock(&g_take_mu);
+    if (sid && !ava1_server_alive(sid)) {
+        pthread_mutex_unlock(&g_take_mu);
+        ack->status = AVA1_ERR_BUSY;
+        snprintf(msg, cap, "the session has ended");
+        return NULL;
+    }
     /* A sender's state lives only in memory: a download of this id starts over. Only a download,
      * and only this device's or one no session drives (as an upload moves to another device, #444):
      * any other job under the id (an upload, a copy, a send to another console, a download another
@@ -1057,8 +1093,10 @@ ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], ava
         download = j->kind == AVA1_JOB_DOWNLOAD && !j->c2c;
         mine = memcmp(j->owner, peer, 32) == 0;
         pthread_mutex_unlock(&j->mu);
-        rc = download ? ava1_job_unlist(j, !mine) : 1;
+        if (download && !mine && !ava1_server_has_cap(AVA1_CAP_SHARED_JOBS)) rc = -1;
+        else rc = download ? ava1_job_unlist(j, !mine) : 1;
         ava1_job_put(j);
+        if (rc == 1 || rc == -1) pthread_mutex_unlock(&g_take_mu);
         if (rc == 1) {
             ack->status = AVA1_ERR_PROTOCOL;
             snprintf(msg, cap, "another job is running under this id");
@@ -1071,6 +1109,7 @@ ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], ava
         }
     }
     j = ava1_job_create(o->job_id, peer);
+    pthread_mutex_unlock(&g_take_mu);
     s = j ? calloc(1, sizeof *s) : NULL;
     if (s) pthread_mutex_init(&s->pump_mu, NULL);
     if (!j || !s) {

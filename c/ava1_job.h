@@ -41,6 +41,7 @@ typedef struct ava1_inframe {
     uint32_t seq;
     size_t len;
     uint8_t *body;
+    uint64_t gen; /* a control frame: the attach (att_gen) it came under */
     size_t cap; /* 0: malloc'd; else the pool capacity ava1_frame_free takes */
 } ava1_inframe_t;
 

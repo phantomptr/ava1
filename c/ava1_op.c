@@ -227,12 +227,18 @@ void ava1_op_cancel(ava1_job_t *j) {
 /* The operations whose repeat gives the same outcome: their finished job is released as soon as
  * its terminal status was read (the client has the answer; keeping 8 or 32 of them would let a
  * loop of hashes fill the job table). One registered AVA1_OP_ONCE (a backup, say) is kept for the
- * done-age instead, because a re-run after a lost reply would do its work a second time. */
+ * park age instead, because a re-run after a lost reply would do its work a second time. */
 static int releasable(const op_t *o) { return (o->flags & AVA1_OP_ONCE) == 0; }
 
 void (*ava1_op_test_pre_encode)(ava1_job_t *j);
 
 int ava1_op_finished_before(ava1_job_t *j) { return __atomic_load_n(&j->finished, __ATOMIC_ACQUIRE) != 0; }
+
+uint64_t ava1_op_keep_job_ms(ava1_job_t *j) {
+    op_t *o = op_of(j);
+    if (o && !releasable(o)) return ava1_data_cfg()->park_ms ? ava1_data_cfg()->park_ms : AVA1_PARK_MS;
+    return ava1_op_keep_ms(__atomic_load_n(&j->op_delivered, __ATOMIC_ACQUIRE));
+}
 
 uint64_t ava1_op_keep_ms(int delivered) {
     uint64_t age = ava1_data_cfg()->park_ms ? ava1_data_cfg()->park_ms : AVA1_PARK_MS;
@@ -420,9 +426,10 @@ static void list_one(ava1_job_t *j, void *ctx) {
          * under the table lock and must not wait for that one (it can be held across disk I/O).
          * A value a moment old is fine for a listing. */
         e->files_done = __atomic_load_n(&j->files_done, __ATOMIC_RELAXED);
-        e->files_total = j->have_manifest ? j->m.files : j->m_in.files;
+        /* a sender's manifest is its own walk (it never arrives in pages) */
+        e->files_total = j->have_manifest || j->kind == AVA1_JOB_DOWNLOAD ? j->m.files : j->m_in.files;
         e->bytes_done = __atomic_load_n(&j->bytes_durable, __ATOMIC_RELAXED);
-        e->bytes_total = j->have_manifest ? j->m.bytes : j->m_in.bytes;
+        e->bytes_total = j->have_manifest || j->kind == AVA1_JOB_DOWNLOAD ? j->m.bytes : j->m_in.bytes;
         if (j->kind == AVA1_JOB_COPY && __atomic_load_n(&j->copy_move, __ATOMIC_ACQUIRE) &&
             !__atomic_load_n(&j->copy_delete_done, __ATOMIC_ACQUIRE))
             fin = 0; /* a move is running until its source is gone */

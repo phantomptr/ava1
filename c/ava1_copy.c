@@ -22,6 +22,7 @@
 typedef struct {
     ava1_bits_t skip;
     ava1_rset_t **durable;
+    uint32_t n; /* entries of `durable`: the copied manifest's, which the job's own is only once adopted */
     int have_map, reader_started, move;
     volatile int stop;
     pthread_t reader;
@@ -97,13 +98,18 @@ static void *cp_reader(void *arg) {
     const ava1_data_cfg_t *cfg = ava1_data_cfg();
     ava1_reader_t r;
     struct stat st;
+    uint64_t credit;
     int rc;
     memset(&r, 0, sizeof r);
     r.j = j;
     r.src_root = j->src;
     r.single = stat(j->src, &st) == 0 && !S_ISDIR(st.st_mode);
     r.cutoff = cfg->cutoff ? cfg->cutoff : 256u << 10; /* must equal the receiver's */
-    r.chunk = 8u << 20;
+    /* A chunk travels as one message with its header: one larger than the job's whole credit would wait for ever. */
+    pthread_mutex_lock(&j->mu);
+    credit = j->credit;
+    pthread_mutex_unlock(&j->mu);
+    for (r.chunk = 8u << 20; r.chunk > (1u << 20) && r.chunk + 256u > credit;) r.chunk /= 2;
     r.bundle = 1u << 20;
     r.skip = &c->skip;
     r.durable = c->durable;
@@ -240,7 +246,7 @@ static void cp_free(ava1_job_t *j) {
     if (!c) return;
     c->stop = 1;
     if (c->reader_started) pthread_join(c->reader, NULL);
-    for (i = 0; c->durable && i < j->m.n; i++)
+    for (i = 0; c->durable && i < c->n; i++)
         if (c->durable[i]) {
             ava1_rset_clear(c->durable[i]);
             free(c->durable[i]);
@@ -412,6 +418,7 @@ ava1_job_t *ava1_copy_open(const ava1_job_copy_t *in, const uint8_t owner[32],
         ava1_job_put(j);
         return NULL;
     }
+    c->n = j->m_in.n;
     /* C14: without JF_OVERWRITE, refuse an existing destination with ERR_EXISTS before
      * anything is written (the receiver writes nothing until the manifest is adopted, which
      * needs the ev_end set at the end of this function, so this check is the last word).
