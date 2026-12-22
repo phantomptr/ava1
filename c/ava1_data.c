@@ -23,8 +23,8 @@
 #include "ava1_send.h"
 #include "ava1_thread.h"
 
-#define IN_MAX (32u << 20)   /* control bytes one job's inbox holds */
-#define OPEN_MAX (16u << 20) /* control bytes queued behind one JobOpen still opening */
+#define IN_MAX (32u << 20)       /* control bytes one job's inbox holds */
+#define OPEN_CTL_MAX (16u << 20) /* control bytes queued behind one JobOpen still opening */
 
 uint32_t ava1_data_test_open_delay_ms;
 uint32_t ava1_data_test_open_work_delay_ms;
@@ -1655,7 +1655,7 @@ static void *open_main(void *arg) {
  * own bound). On -2 nothing was charged. */
 static int open_append(opening_t *o, uint8_t type, const uint8_t *body, size_t len) {
     ava1_inframe_t *f;
-    if (o->bytes + len > OPEN_MAX || ava1_ctl_take(len) != 0) return -2;
+    if (o->bytes + len > OPEN_CTL_MAX || ava1_ctl_take(len) != 0) return -2;
     if (!(f = calloc(1, sizeof *f))) {
         ava1_ctl_give(len);
         return -1;

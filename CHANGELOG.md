@@ -52,6 +52,8 @@ Sessions and pairing:
 
 `ava1-gen` refuses structs that contain each other: their decoders could be made to overflow the stack.
 
+The C library builds on macOS again: a name of its own clashed with one in Apple's headers.
+
 New in the Rust API: `Sink::discard_staged`, with a default, and `Journal::read`.
 
 Checks: publishing needs a green CI run of the same commit on main; the ThreadSanitizer job also fails on a crash; the

@@ -71,7 +71,7 @@ jobs:
       - name: C frame AEAD (RFC 8439 + Monocypher differential; AVX2 on x86-64)
         run: make aead
       - name: The C library builds here too
-        run: make lib
+        run: make -k lib
 
   windows:
     name: rust build and unit tests (windows)
