@@ -1,6 +1,11 @@
-# ThreadSanitizer suppressions for `make tsan`. Only the test driver may be listed here, each with its reason:
+# ThreadSanitizer suppressions for `make tsan`. Only the test driver and tokio may be listed here, with the reason:
 # no race whose two sides are both in c/ is suppressed.
 
 # The driver rewrites its configuration and the test knobs while threads of the job before may still read them.
 race:ava1_test_
 race:recv_start
+
+# tokio on Linux: a socket's state reaches the driver thread through epoll, and TSan does not see the kernel hand
+# it over. Both sides are tokio's own.
+race:tokio::runtime::io::driver::Driver>::turn
+race:tokio::runtime::io::scheduled_io::ScheduledIo>::set_readiness
