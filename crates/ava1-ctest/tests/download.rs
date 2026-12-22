@@ -184,7 +184,15 @@ async fn a_download_resumes_from_the_engine_journal() {
         poll.await.unwrap();
     }
     let durable_before = progress.bytes_durable.load(Ordering::Relaxed);
-    srv.knob("chunk_bytes", 0); // count what the C sender reads for the second run
+    // Count what the C sender reads for the second run only: the first one's reader may still queue the
+    // chunk it was reading when the cancel came.
+    loop {
+        srv.knob("chunk_bytes", 0);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if srv.sent_chunk_bytes() == 0 {
+            break;
+        }
+    }
     let s = connect(&srv.addr(), me, mine, "rust", calm())
         .await
         .unwrap();
