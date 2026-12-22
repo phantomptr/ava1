@@ -1116,7 +1116,14 @@ static void *rpc_worker(void *arg) {
             out_len = sizeof cause - 1;
         }
     }
-    if (status != AVA1_STATUS_OK)
+    if (status != AVA1_STATUS_OK && S.cfg.on_rpc_fail) {
+        char cause[201];
+        size_t n = !out ? 0 : out_len < sizeof cause - 1 ? out_len : sizeof cause - 1;
+        if (n) memcpy(cause, out, n);
+        cause[n] = 0;
+        ava1_text_clean(cause);
+        S.cfg.on_rpc_fail(j->method, status, cause);
+    } else if (status != AVA1_STATUS_OK)
         fprintf(stderr, "[ava1] rpc method %u -> status %d, %zu byte cause: %.*s\n", (unsigned)j->method, status, out_len,
                 (int)(out_len > 200 ? 200 : out_len), out ? (const char *)out : "");
     (void)send_status(&j->k->io, j->ch, (uint16_t)status, out, out_len); /* an error carries its cause as UTF-8 text */

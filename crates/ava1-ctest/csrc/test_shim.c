@@ -220,6 +220,24 @@ void ava1_test_refuse_key(const uint8_t *key) {
     pthread_mutex_unlock(&g_refused_mu);
 }
 
+/* The failed RPCs the next data server reports through on_rpc_fail (off: the library's own log line). */
+static int g_rpc_fail_on;
+static uint32_t g_rpc_fails; /* how many, and the last one */
+static uint32_t g_rpc_fail_method, g_rpc_fail_status, g_rpc_fail_len;
+static void on_rpc_fail(uint16_t method, int status, const char *cause) {
+    __atomic_store_n(&g_rpc_fail_method, method, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_rpc_fail_status, (uint32_t)status, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_rpc_fail_len, (uint32_t)strlen(cause), __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&g_rpc_fails, 1, __ATOMIC_SEQ_CST);
+}
+void ava1_test_rpc_fail_hook(int on) { g_rpc_fail_on = on; }
+void ava1_test_rpc_fails(uint32_t out[4]) {
+    out[0] = __atomic_load_n(&g_rpc_fails, __ATOMIC_SEQ_CST);
+    out[1] = __atomic_load_n(&g_rpc_fail_method, __ATOMIC_SEQ_CST);
+    out[2] = __atomic_load_n(&g_rpc_fail_status, __ATOMIC_SEQ_CST);
+    out[3] = __atomic_load_n(&g_rpc_fail_len, __ATOMIC_SEQ_CST);
+}
+
 int ava1_test_server_start(const uint8_t secret[32], const char *peers_path, const ava1_test_opts_t *o) {
     ava1_server_cfg_t cfg;
     int rc;
@@ -2314,6 +2332,7 @@ int ava1_test_server_start_data(const uint8_t secret[32], const char *peers_path
     cfg.rpc = data_rpc; /* the data plane's methods, then node.info */
     cfg.data = ava1_data_hooks();
     cfg.on_end = on_end;
+    cfg.on_rpc_fail = g_rpc_fail_on ? on_rpc_fail : NULL;
     ava1_test_refuse_key(NULL);
     cfg.refused = t_refused;
     cfg.caps = AVA1_CAP_DATA_PLANE | (g_no_shared_jobs ? 0 : AVA1_CAP_SHARED_JOBS) | AVA1_CAP_JOB_RECOVERY; /* what an application embedding the node does */

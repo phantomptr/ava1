@@ -3,6 +3,11 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## Unreleased
+
+- `ava1_server_cfg_t.on_rpc_fail`: an application can decide which failed RPCs are worth a log line. Without it each
+  one is a line on stderr, as before, also ordinary answers like "no such folder". (C)
+
 ## 1.0.20
 
 What the 1.0.19 audit had found and left open, and tests for the fixes it shipped without. The wire format and the
