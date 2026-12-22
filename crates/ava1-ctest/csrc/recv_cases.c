@@ -21,7 +21,8 @@ typedef struct {
     uint64_t size, mtime;
 } ent_t;
 
-static const uint8_t ID[16] = { 7, 7, 7 }, OWNER[32] = { 9 };
+static uint8_t ID[16] = { 7, 7, 7 }; /* and the case: one that fails with its job open does not fail the next */
+static const uint8_t OWNER[32] = { 9 };
 static int n_maps, map_status, n_dones, done_status;
 static ava1_data_cfg_t cfg;
 static char root[256];
@@ -583,6 +584,7 @@ static const char *discard_holds_the_job(void) {
     WAIT(j->files_done == 1, 30000);
     ava1_job_put(j);
     restart(); /* on the disk alone, as after a stop */
+    WAIT(ava1_data_boot_recovered() && !has_log(), 30000); /* recovery holds the job while it settles its files */
     SET(ava1_parked_test_discard_delay_ms, 1500);
     SET(discard_rc, -1);
     CHECK(pthread_create(&t, NULL, discard, NULL) == 0);
@@ -590,8 +592,8 @@ static const char *discard_holds_the_job(void) {
     j = open_job(0, &st); /* its files are about to go */
     (void)pthread_join(t, NULL);
     SET(ava1_parked_test_discard_delay_ms, 0);
-    CHECK(!j && st == AVA1_ERR_BUSY);
     CHECK(GET(discard_rc) == AVA1_STATUS_OK && !there(".ava-part"));
+    CHECK(!j && st == AVA1_ERR_BUSY);
     TRY(send_tree());
     return tree_whole();
 }
@@ -678,6 +680,7 @@ const char *ava1_test_recv_case(int n, const char *base) {
     };
     int (*was)(ava1_job_t *, int, uint32_t) = ava1_apply_fault;
     const char *r;
+    ID[3] = (uint8_t)(n + 1);
     memset(&cfg, 0, sizeof cfg);
     snprintf(cfg.jobs_dir, sizeof cfg.jobs_dir, "%s/jobs", base);
     snprintf(root, sizeof root, "%s/dst", base);
