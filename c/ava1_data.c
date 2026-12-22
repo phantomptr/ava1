@@ -32,6 +32,7 @@ uint32_t ava1_data_test_map_delay_ms;
 int ava1_data_test_ack_fail;
 int ava1_data_test_feeder_fail;
 uint32_t ava1_data_test_feed_delay_ms;
+uint32_t ava1_data_test_ctl_delay_ms;
 uint32_t ava1_data_test_feed_check_delay_ms, ava1_data_test_reprep_delay_ms, ava1_data_test_remap_delay_ms;
 int ava1_data_test_reserve_fail;
 int ava1_data_test_lane_alloc_fail;
@@ -49,7 +50,7 @@ static struct {
     uint64_t admitted; /* lane bytes between their header and on_lane */
     int bg;            /* ava1_data_spawn threads running */
     int fb;            /* Received waiting-sends spawned (bounded, see RECV_FB_MAX) */
-    volatile int running;
+    _Atomic int running;
     pthread_t house, recover;
     int boot_recovered; /* the start-time recovery pass has run (recover_main) */
 } D = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
@@ -123,7 +124,7 @@ uint64_t ava1_unswept_total(void) { return __atomic_load_n(&g_unswept_total, __A
 /* 1 once the start-time recovery pass (recover_main) has run; a JobOpen for a job with a log is BUSY before. */
 int ava1_data_boot_recovered(void) { return __atomic_load_n(&D.boot_recovered, __ATOMIC_SEQ_CST); }
 
-int ava1_data_running(void) { return __atomic_load_n(&D.running, __ATOMIC_RELAXED); }
+int ava1_data_running(void) { return D.running; }
 
 unsigned ava1_house_ticks;
 
@@ -338,6 +339,7 @@ void ava1_rpc_msg(uint8_t *out, size_t cap, size_t *out_len, const char *fmt, ..
     n = vsnprintf((char *)out, cap, fmt, ap);
     va_end(ap);
     if (n < 0) return;
+    ava1_text_clean((char *)out);
     *out_len = (size_t)n >= cap ? cap - 1 : (size_t)n;
 }
 
@@ -392,7 +394,7 @@ int ava1_data_start(const ava1_data_cfg_t *cfg) {
     __atomic_store_n(&ava1_data_test_fd_budget, 0, __ATOMIC_SEQ_CST);
     D.admitted = 0;
     __atomic_store_n(&g_unswept_total, 0, __ATOMIC_RELAXED); /* a new data layer holds no job's log bytes */
-    ava1_data_test_open_delay_ms = ava1_data_test_map_delay_ms = ava1_data_test_feed_delay_ms = 0;
+    ava1_data_test_open_delay_ms = ava1_data_test_map_delay_ms = ava1_data_test_feed_delay_ms = ava1_data_test_ctl_delay_ms = 0;
     ava1_data_test_feed_check_delay_ms = ava1_data_test_reprep_delay_ms = ava1_data_test_remap_delay_ms = 0;
     ava1_data_test_open_work_delay_ms = 0;
     ava1_data_test_ack_fail = ava1_data_test_feeder_fail = 0;
@@ -567,12 +569,15 @@ static void post_credit(const uint8_t sid[16], const uint8_t job[16], uint64_t n
 /* JobOpenAck: a refusal carries why. `post` for hooks; otherwise the waiting send. */
 static int send_ack(const uint8_t sid[16], const ava1_job_open_ack_t *ack, const char *msg, int post) {
     ava1_job_open_ack_t a = *ack;
+    char text[161];
     uint8_t b[256];
     ava1_w_t w;
     if (msg && *msg) {
+        snprintf(text, sizeof text, "%s", msg);
+        ava1_text_clean(text);
         a.has_message = 1;
-        a.message = (const uint8_t *)msg;
-        a.message_len = (uint16_t)strnlen(msg, 160);
+        a.message = (const uint8_t *)text;
+        a.message_len = (uint16_t)strlen(text);
     }
     ava1_w_init(&w, b, sizeof b);
     if (ava1_job_open_ack_encode(&a, &w) != 0) return AVA1_E_SPACE;
@@ -652,7 +657,7 @@ static void feed_control(ava1_job_t *j, ava1_inframe_t *f) {
     switch (f->type) {
     case AVA1_TYPE_MANIFEST_PAGE: {
         ava1_manifest_page_t p;
-        int rc = ava1_manifest_page_decode(f->body, f->len, &p) == 0 ? ava1_recv_page(j, &p) : AVA1_E_PROTO;
+        int rc = ava1_manifest_page_decode(f->body, f->len, &p) == 0 ? ava1_recv_page(j, &p, f->gen) : AVA1_E_PROTO;
         if (rc == AVA1_E_BADPATH) ava1_data_fail_soon(j, AVA1_ERR_PATH, "the manifest has a path that is not allowed");
         else if (rc == AVA1_E_IO) ava1_data_fail_soon(j, AVA1_ERR_INTERNAL, "out of memory for the manifest");
         else if (rc != 0) ava1_data_fail_soon(j, AVA1_ERR_PROTOCOL, "a manifest page does not follow the rules");
@@ -660,12 +665,12 @@ static void feed_control(ava1_job_t *j, ava1_inframe_t *f) {
     }
     case AVA1_TYPE_MANIFEST_END: {
         ava1_manifest_end_t e;
-        if (ava1_manifest_end_decode(f->body, f->len, &e) == 0) (void)ava1_recv_end(j, &e);
+        if (ava1_manifest_end_decode(f->body, f->len, &e) == 0) (void)ava1_recv_end(j, &e, f->gen);
         break;
     }
     case AVA1_TYPE_RESUME: {
         ava1_resume_t r;
-        if (ava1_resume_decode(f->body, f->len, &r) == 0) (void)ava1_recv_resume(j, r.manifest_hash);
+        if (ava1_resume_decode(f->body, f->len, &r) == 0) (void)ava1_recv_resume(j, r.manifest_hash, f->gen);
         break;
     }
     case AVA1_TYPE_FILE_ROOT: {
@@ -804,7 +809,8 @@ static void *feed_main(void *arg) {
             ava1_data_fail_soon(j, over_status ? over_status : AVA1_ERR_PROTOCOL, "too many control messages are waiting");
         if (oom) ava1_data_fail_soon(j, AVA1_ERR_INTERNAL, "out of memory");
         if (f) {
-            feed_control(j, f);
+            if (ava1_data_test_ctl_delay_ms) ava1_platform_sleep_ms(ava1_data_test_ctl_delay_ms);
+            if (ava1_data_ctl_current(j, f->gen)) feed_control(j, f);
             free_frame(f);
         }
         while (held) {
@@ -877,6 +883,7 @@ static void inbox_add(ava1_job_t *j, uint8_t type, const uint8_t *body, size_t l
         j->in_overflow = 1;
         j->in_over_status = AVA1_ERR_BUSY;
     } else {
+        f->gen = j->att_gen;
         if (j->in_tail) j->in_tail->next = f;
         else j->in_head = f;
         j->in_tail = f;
@@ -888,10 +895,45 @@ static void inbox_add(ava1_job_t *j, uint8_t type, const uint8_t *body, size_t l
     if (f) free_frame(f);
 }
 
+/* Caller holds cmu. The control inbox, emptied; free with inbox_free once cmu is released. */
+static ava1_inframe_t *inbox_take_locked(ava1_job_t *j) {
+    ava1_inframe_t *drop = j->in_head;
+    j->in_head = j->in_tail = NULL;
+    j->in_bytes = 0;
+    j->att_gen++;
+    return drop;
+}
+
+static void inbox_free(ava1_inframe_t *drop) {
+    while (drop) {
+        ava1_inframe_t *n = drop->next;
+        ava1_ctl_give(drop->len);
+        free_frame(drop);
+        drop = n;
+    }
+}
+
+void ava1_data_inbox_void(ava1_job_t *j) {
+    ava1_inframe_t *drop;
+    pthread_mutex_lock(&j->cmu);
+    drop = inbox_take_locked(j);
+    pthread_mutex_unlock(&j->cmu);
+    inbox_free(drop);
+}
+
+int ava1_data_ctl_current(ava1_job_t *j, uint64_t gen) {
+    int ok;
+    if (!gen) return 1;
+    pthread_mutex_lock(&j->cmu);
+    ok = j->att_gen == gen;
+    pthread_mutex_unlock(&j->cmu);
+    return ok;
+}
+
 int ava1_job_attach(ava1_job_t *j, const uint8_t sid[16], uint64_t credit) {
     uint16_t lanes[AVA1_MAX_LANES];
     int nl = ava1_server_lanes(sid, lanes), start = 0;
-    ava1_inframe_t *drop, *f;
+    ava1_inframe_t *drop, *ctl, *f;
     if (ava1_job_attach_sid(j, sid) != 0) return -1;
     pthread_mutex_lock(&j->cmu);
     j->emit = net_emit;
@@ -900,7 +942,9 @@ int ava1_job_attach(ava1_job_t *j, const uint8_t sid[16], uint64_t credit) {
      * (JobOpen, not Resume) restarts the allowance: it is applied after the give-backs, so
      * the sender's credit is exactly the grant (SPEC.md §11.5). */
     j->ready = 0;
-    j->att_gen++;
+    /* So do control frames the feeder had not reached: a FileRoot left at the head would wait for the new map
+     * with the new session's ManifestEnd, which that map needs, queued behind it. */
+    ctl = inbox_take_locked(j);
     j->att_granted = credit != 0;
     drop = j->held_head;
     j->held_head = j->held_tail = NULL;
@@ -911,7 +955,8 @@ int ava1_job_attach(ava1_job_t *j, const uint8_t sid[16], uint64_t credit) {
     }
     if (!j->on_frame && !j->feeder_started) start = j->feeder_started = 1;
     pthread_mutex_unlock(&j->cmu);
-    __atomic_store_n(&j->lanes, (uint8_t)nl, __ATOMIC_RELAXED);
+    j->lanes = (uint8_t)nl;
+    inbox_free(ctl);
     while (drop) {
         f = drop->next;
         free_frame(drop);
@@ -963,7 +1008,7 @@ static void root_each(ava1_job_t *j, void *ctx) {
     root_q_t *q = ctx;
     if (memcmp(j->id, q->id, 16) != 0 && (j->kind == AVA1_JOB_UPLOAD || j->kind == AVA1_JOB_COPY) &&
         (ava1_copy_paths_overlap(j->root, q->root) ||
-         (j->kind == AVA1_JOB_COPY && __atomic_load_n(&j->copy_move, __ATOMIC_ACQUIRE) &&
+         (j->kind == AVA1_JOB_COPY && j->copy_move &&
           ava1_copy_paths_overlap(j->src, q->root)))) {
         j->refs++;
         q->hit[q->n++] = j;
@@ -1001,7 +1046,7 @@ static void upload_root_each(ava1_job_t *j, void *ctx) {
     size_t len;
     if (r->n >= r->max || j->kind != AVA1_JOB_UPLOAD || !j->attached) return; /* parked: nobody is sending */
     if (memcmp(j->owner, zero_owner, 32) == 0) return; /* a start-time recovery placeholder */
-    if (__atomic_load_n(&j->finished, __ATOMIC_ACQUIRE) || __atomic_load_n(&j->stopping, __ATOMIC_ACQUIRE)) return;
+    if (j->finished || j->stopping) return;
     len = strnlen(j->root, AVA1_MAX_PATH);
     if (!len) return;
     memcpy(r->roots[r->n], j->root, len);
@@ -1072,7 +1117,8 @@ static void open_now(opening_t *o, const uint8_t sid[16], const uint8_t peer[32]
         /* No g_open_mu (a large walk would serialize every upload open) and no
          * root_in_use (there is no destination lock for a read). */
         for (tries = 0; tries < 2 && !j; tries++) {
-            j = ava1_send_open(&q, peer, &ack, msg, sizeof msg);
+            j = ava1_send_open(&q, peer, sid, &ack, msg, sizeof msg);
+            if (!j && !ava1_server_alive(sid)) return; /* it ended meanwhile: nobody is left to answer */
             if (!j) break;
             pthread_mutex_lock(&j->cmu);
             j->emit = net_emit; /* C3: before it can matter */
@@ -1179,6 +1225,7 @@ open_decided:;
 static int encode_status(ava1_job_t *j, uint8_t *out, size_t cap, size_t *out_len) {
     ava1_status_t st;
     ava1_w_t w;
+    char text[sizeof j->message];
     int rc;
     if (j->kind == AVA1_JOB_OPKIND) return ava1_op_encode_status(j, out, cap, out_len);
     memset(&st, 0, sizeof st);
@@ -1212,9 +1259,11 @@ static int encode_status(ava1_job_t *j, uint8_t *out, size_t cap, size_t *out_le
         st.current = (const uint8_t *)deleting;
         st.current_len = sizeof deleting - 1;
     } else if (j->message[0]) {
+        snprintf(text, sizeof text, "%s", j->message);
+        ava1_text_clean(text);
         st.has_current = 1;
-        st.current = (const uint8_t *)j->message;
-        st.current_len = (uint16_t)strlen(j->message);
+        st.current = (const uint8_t *)text;
+        st.current_len = (uint16_t)strlen(text);
     }
     ava1_w_init(&w, out, cap);
     rc = ava1_status_encode(&st, &w);
@@ -1341,7 +1390,7 @@ static int c2c_send(const uint8_t *body, uint32_t len, const uint8_t peer[32], u
     o.root_len = (uint16_t)strlen(src);
     o.has_credit = 1; /* no window until the other console's JobOpenAck grants one */
     o.credit = 0;
-    if (!(j = ava1_send_open(&o, c.key, &ack, msg, sizeof msg))) {
+    if (!(j = ava1_send_open(&o, c.key, NULL, &ack, msg, sizeof msg))) {
         ava1_server_hangup(sid);
         ava1_rpc_msg(out, cap, out_len, "%s", msg[0] ? msg : "the send could not start");
         return ack.status ? ack.status : AVA1_ERR_INTERNAL;
@@ -1515,7 +1564,7 @@ int ava1_data_rpc(uint16_t method, const uint8_t *body, uint32_t len, uint8_t *o
          * so another one can watch or take it over (#444, CAP_SHARED_JOBS); an operation or a local
          * copy only its owner. Only a fully paired session reaches an RPC. */
         if (memcmp(j->owner, peer, 32) != 0 && !(j->c2c && memcmp(j->c2c_by, peer, 32) == 0) &&
-            j->kind != AVA1_JOB_UPLOAD && j->kind != AVA1_JOB_DOWNLOAD) {
+            (!ava1_server_has_cap(AVA1_CAP_SHARED_JOBS) || (j->kind != AVA1_JOB_UPLOAD && j->kind != AVA1_JOB_DOWNLOAD))) {
             ava1_job_put(j);
             return AVA1_ERR_UNKNOWN_JOB;
         }
@@ -1929,8 +1978,8 @@ typedef struct {
 static void lane_each(ava1_job_t *j, void *ctx) {
     lane_ev_t *e = ctx;
     if (!j->attached || memcmp(j->sid, e->sid, 16) != 0) return;
-    if (e->up) __atomic_add_fetch(&j->lanes, 1, __ATOMIC_RELAXED);
-    else if (__atomic_load_n(&j->lanes, __ATOMIC_RELAXED)) __atomic_sub_fetch(&j->lanes, 1, __ATOMIC_RELAXED);
+    if (e->up) ++j->lanes;
+    else if (j->lanes) --j->lanes;
     if (j->on_lane_change) j->on_lane_change(j, e->lane, e->up);
 }
 

@@ -150,6 +150,34 @@ jobs:
           mapfile -t args < <(python3 .github/scripts/ctest-shard.py "$SHARD" 2)
           cargo test -p ava1-ctest "${args[@]}" -- --test-threads=1
 
+  # Not in the gate yet: it has to have passed here first.
+  tsan:
+    name: C interop, TSan ${{ matrix.shard }}/2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: sudo apt-get update && sudo apt-get install -y clang
+      - run: rustup toolchain install nightly --profile minimal --component rust-src
+      - name: make tsan (C and Rust instrumented, serial)
+        env:
+          SHARD: ${{ matrix.shard }}
+          CC: clang
+        run: |
+          mapfile -t args < <(python3 .github/scripts/ctest-shard.py "$SHARD" 2)
+          # Only a race fails this job: instrumented this heavily, tests with time limits may miss them,
+          # and the ctest and sanitize jobs judge those.
+          make tsan TEST_ARGS="--no-fail-fast ${args[*]}" 2>&1 | tee tsan.log || true
+          grep -q '^test result' tsan.log || { echo "::error::no test ran"; exit 1; }
+          if grep -q 'WARNING: ThreadSanitizer' tsan.log; then
+            grep 'SUMMARY: ThreadSanitizer' tsan.log | sort | uniq -c
+            exit 1
+          fi
+
   c:
     name: C library (gcc, clang) and the examples end to end
     runs-on: ubuntu-24.04

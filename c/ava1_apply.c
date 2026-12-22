@@ -380,6 +380,7 @@ static void emit_retry(ava1_job_t *j, uint32_t id, uint16_t reason) {
 
 static void emit_done(ava1_job_t *j) {
     ava1_job_done_t d;
+    char text[sizeof j->message];
     uint8_t b[256];
     ava1_w_t w;
     memset(&d, 0, sizeof d);
@@ -393,13 +394,25 @@ static void emit_done(ava1_job_t *j) {
         d.settling = 1;
     }
     pthread_mutex_unlock(&j->mu);
-    if (j->message[0]) {
+    snprintf(text, sizeof text, "%s", j->message);
+    ava1_text_clean(text);
+    if (text[0]) {
         d.has_message = 1;
-        d.message = (const uint8_t *)j->message;
-        d.message_len = (uint16_t)strlen(j->message);
+        d.message = (const uint8_t *)text;
+        d.message_len = (uint16_t)strlen(text);
     }
     ava1_w_init(&w, b, sizeof b);
     if (ava1_job_done_encode(&d, &w) == 0) ava1_job_emit(j, AVA1_TYPE_JOB_DONE, 0, b, w.len);
+    if (j->kind == AVA1_JOB_DOWNLOAD && d.status != AVA1_STATUS_OK) {
+        /* A sender ends a job with JobCancel (SPEC.md 11.7): a receiver need not look at the JobDone before it,
+         * which only adds the cause as text. */
+        ava1_job_cancel_t c;
+        memset(&c, 0, sizeof c);
+        memcpy(c.job_id, j->id, 16);
+        c.reason = d.status;
+        ava1_w_init(&w, b, sizeof b);
+        if (ava1_job_cancel_encode(&c, &w) == 0) ava1_job_emit(j, AVA1_TYPE_JOB_CANCEL, 0, b, w.len);
+    }
 }
 
 /* Durable{files, ranges}, split so each message stays under a control frame. */
@@ -593,7 +606,7 @@ void ava1_apply_fail(ava1_job_t *j, uint16_t status, const char *what, int err, 
     }
     pthread_mutex_unlock(&j->mu);
     emit_done(j);
-    __atomic_store_n(&j->concluded_ms, ava1_mono_ms() | 1u, __ATOMIC_RELEASE); /* the table may now let it go (ava1_job.c) */
+    j->concluded_ms = ava1_mono_ms() | 1u; /* the table may now let it go (ava1_job.c) */
 }
 
 void ava1_apply_done_again(ava1_job_t *j) {
@@ -2089,6 +2102,20 @@ static int small_matches(const char *path, uint64_t size, const uint8_t root[32]
     return ok;
 }
 
+/* The file was changed after its record was logged: by the user, or by a newer transfer to the same place.
+ * It then carries neither the manifest's mtime (which write_small sets) nor a time from before the log's last
+ * append. A file a crash damaged was last touched before that, whatever its bytes are now. */
+static int changed_since_logged(ava1_job_t *j, uint32_t seg, const struct stat *st, uint64_t mtime) {
+    struct stat ss;
+    int fd, ok;
+    time_t t = st->st_mtime > st->st_ctime ? st->st_mtime : st->st_ctime;
+    pthread_mutex_lock(&j->mu);
+    fd = seg < j->npsegs ? j->psegs[seg].fd : -1;
+    ok = fd >= 0 && fstat(fd, &ss) == 0;
+    pthread_mutex_unlock(&j->mu);
+    return ok && st->st_mtime != (time_t)mtime && t > ss.st_mtime + 2; /* exFAT counts in steps of 2 s */
+}
+
 /* Makes one logged file durable in place: opens it (re-making it from its record when it is missing
  * or the wrong size), fsyncs it. A retried fsync may have lost pages, so the file is re-made and
  * synced again. 0, or an errno. */
@@ -2118,6 +2145,11 @@ static int sweep_one(ava1_job_t *j, const ava1_usw_t *u) {
         if (bad) {
             ava1_bundle_record_t r;
             uint8_t *buf = NULL;
+            if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && changed_since_logged(j, u->seg, &st, e->mtime)) {
+                rc = ava1_fsync_retry(fd, stopping_cb, j, &retried); /* not ours to write over any more */
+                close(fd);
+                return rc;
+            }
             if (fd >= 0) close(fd);
             if ((rc = pack_read(j, u->seg, u->off, u->len, &buf, &r)) != 0) return rc;
             if (r.file_id != u->id) rc = EIO;
@@ -2323,6 +2355,13 @@ static void pack_forget_all(ava1_job_t *j) {
     pthread_mutex_unlock(&j->mu);
 }
 
+/* Why a record could not be written back to its place: something else stands there (the user put a folder
+ * where the file was), so the record is of no use, or a failure that may pass (a full or read-only drive, no
+ * descriptors), after which the log is still the only copy. */
+static int place_is_gone(int err) {
+    return err == ENOTDIR || err == EISDIR || err == ELOOP || err == ENAMETOOLONG || err == EEXIST;
+}
+
 int ava1_pack_recover(ava1_job_t *j, const ava1_bits_t *unswept, const ava1_pack_ref_t *refs, uint32_t nrefs) {
     uint32_t i, r, nfound = 0, nlost = 0;
     ava1_bits_t found;
@@ -2341,7 +2380,7 @@ int ava1_pack_recover(ava1_job_t *j, const ava1_bits_t *unswept, const ava1_pack
         return 0;
     }
     if (ava1_bits_init(&found, j->m.n) != 0) return -1;
-    for (r = 0; r < nrefs; r++) {
+    for (r = 0; r < nrefs && !rc; r++) {
         char path[PATH_CAP];
         struct stat st;
         int fd;
@@ -2349,10 +2388,21 @@ int ava1_pack_recover(ava1_job_t *j, const ava1_bits_t *unswept, const ava1_pack
         uint32_t seg = refs[r].segment;
         pack_path(j, seg, path, sizeof path);
         fd = open(path, O_RDONLY | O_NOFOLLOW);
-        if (fd < 0) continue; /* a missing segment fails every file it held */
-        if (fstat(fd, &st) == 0 && end > (uint64_t)st.st_size) end = (uint64_t)st.st_size;
+        if (fd < 0 && errno == ENOENT) continue; /* a missing segment fails every file it held */
+        if (fd < 0 || fstat(fd, &st) != 0) { /* it is there and cannot be read now: nothing is given up */
+            if (fd >= 0) close(fd);
+            rc = -1;
+            break;
+        }
+        if (end > (uint64_t)st.st_size) end = (uint64_t)st.st_size;
         pthread_mutex_lock(&j->mu);
-        if (psegs_reserve_locked(j, seg + 1) == 0 && j->psegs[seg].removed) {
+        if (psegs_reserve_locked(j, seg + 1) != 0) {
+            pthread_mutex_unlock(&j->mu);
+            close(fd);
+            rc = -1;
+            break;
+        }
+        if (j->psegs[seg].removed) {
             j->psegs[seg].fd = fd;
             j->psegs[seg].removed = j->psegs[seg].closed = 0;
             j->psegs[seg].tail = (uint64_t)st.st_size;
@@ -2364,14 +2414,17 @@ int ava1_pack_recover(ava1_job_t *j, const ava1_bits_t *unswept, const ava1_pack
             uint8_t hdr[4], *buf = NULL;
             ava1_bundle_record_t rec;
             uint32_t body;
-            int fd2;
+            int fd2, e;
             pthread_mutex_lock(&j->mu);
             fd2 = j->psegs[seg].fd;
             pthread_mutex_unlock(&j->mu);
             if (fd2 < 0 || pread(fd2, hdr, 4, (off_t)pos) != 4) break;
             body = get32le(hdr);
             if (body < 1 || body > PACK_REC_MAX || pos + 8u + body > end) break;
-            if (pack_read(j, seg, pos, body + 8u, &buf, &rec) != 0) break; /* the torn tail ends the range */
+            if ((e = pack_read(j, seg, pos, body + 8u, &buf, &rec)) != 0) {
+                if (e == ENOMEM) rc = -1;
+                break; /* the torn tail ends the range */
+            }
             if (rec.file_id < j->m.n && ava1_bits_get(unswept, rec.file_id) && !ava1_bits_get(&found, rec.file_id)) {
                 uint8_t h[32];
                 ava1_b3_hash(rec.data, rec.data_len, h);
@@ -2379,10 +2432,21 @@ int ava1_pack_recover(ava1_job_t *j, const ava1_bits_t *unswept, const ava1_pack
                     char fp[PATH_CAP];
                     ava1_usw_t u;
                     ava1_apply_path(j, rec.file_id, 0, fp, sizeof fp);
-                    if (!small_matches(fp, rec.data_len, rec.root) && write_small(j, &j->m.e[rec.file_id], rec.file_id, &rec) != 0) {
-                        free(buf);
-                        pos += 8u + body;
-                        continue; /* cannot re-make it: left to the reset below */
+                    if (!small_matches(fp, rec.data_len, rec.root)) {
+                        struct stat fs;
+                        /* changed by someone else since: theirs stays (the sweep syncs it as it is) */
+                        int theirs = lstat(fp, &fs) == 0 && S_ISREG(fs.st_mode) &&
+                                     changed_since_logged(j, seg, &fs, j->m.e[rec.file_id].mtime);
+                        e = theirs ? 0 : write_small(j, &j->m.e[rec.file_id], rec.file_id, &rec);
+                        if (e != 0) {
+                            free(buf);
+                            pos += 8u + body;
+                            if (place_is_gone(e)) continue; /* left to the reset below */
+                            fprintf(stderr, "[ava1] job %02x%02x%02x%02x: a logged file cannot be made again yet: %s\n",
+                                    j->id[0], j->id[1], j->id[2], j->id[3], strerror(e));
+                            rc = -1; /* the log keeps it; a later recovery tries again */
+                            break;
+                        }
                     }
                     ava1_bits_set(&found, rec.file_id);
                     nfound++;
@@ -2432,6 +2496,7 @@ int ava1_pack_recover(ava1_job_t *j, const ava1_bits_t *unswept, const ava1_pack
         }
     }
     ava1_bits_free(&found);
+    if (nlost) j->replay_done = 0; /* a journaled Done(OK) no longer holds: these files are asked for again */
     if (!rc && ava1_pack_drain(j) != 0) rc = -1;
     if (!rc) {
         pack_forget_all(j);
@@ -3257,7 +3322,7 @@ static int pread_full(int fd, uint8_t *p, size_t len, uint64_t off, size_t *have
 void (*ava1_apply_rb_hook)(ava1_job_t *j, uint32_t id, uint64_t off, uint64_t len, int fd, int live);
 
 static int rb_ending(ava1_job_t *j) {
-    return is_stopping(j) || __atomic_load_n(&j->finished, __ATOMIC_RELAXED) || __atomic_load_n(&j->final_status, __ATOMIC_RELAXED);
+    return is_stopping(j) || j->finished || j->final_status;
 }
 
 /* ---- reading from the drive ----
@@ -4415,6 +4480,7 @@ void ava1_apply_commit_ready(ava1_job_t *j) {
          * which runs queued commits itself, and this commit's own open would wait on that `opening`. */
         ready = lf && !lf->committed && !lf->committing && !lf->opening && !ava1_bits_get(&j->done, i) && lf->has_root &&
                 lf->root_journaled && !lf->written.n &&
+                !lf->writers && /* a late duplicate still being written: its batch asks again */
                 (j->m.e[i].size == 0 || ava1_rset_covers(&lf->durable, 0, j->m.e[i].size));
         if (ready) {
             lf->committing = 1;
@@ -4519,13 +4585,30 @@ void ava1_apply_finish_landed(ava1_job_t *j) {
     else ava1_apply_fail(j, AVA1_STATUS_OK, "", 0, 1);
 }
 
+/* Forgets every range written and not yet synced: it is in no map, so it is sent again. Caller holds j->mu. */
+static void drop_written_locked(ava1_job_t *j) {
+    uint32_t *snap, n, k, i;
+    if (!j->lf) return;
+    snap = lfl_snapshot(j, &n);
+    if (n == UINT32_MAX) { /* out of memory: clear them all, as before the index */
+        for (i = 0; i < j->m.n; i++)
+            if (j->lf[i]) ava1_rset_clear(&j->lf[i]->written);
+    } else {
+        for (k = 0; k < n; k++) ava1_rset_clear(&j->lf[snap[k]]->written);
+    }
+    free(snap);
+}
+
 int ava1_apply_quiesce(ava1_job_t *j) {
     uint32_t i;
-    int pend, ok, rc = 0;
+    int pend, ok, drain, rc = 0;
     pthread_mutex_lock(&j->mu);
     while ((j->q_len || j->busy || j->rb_live_run) && !j->stopping) { /* live reads too: the ids may move */
         /* A worker may be waiting in pend_add for room: make it, or nobody ever will. */
-        int sync = j->pend_n != 0, can = j->prepared && !j->finished && !j->final_status;
+        int can = j->prepared && !j->finished && !j->final_status;
+        /* In pend_add, or in lf_slots, where files with ranges not yet synced hold every descriptor. */
+        int sync = j->pend_n != 0 || (j->lf_wait && (j->unsynced_bytes || j->roots_new));
+        if (!can && j->lf_wait) drop_written_locked(j);
         if (sync && !can) {
             for (i = 0; i < j->pend_n; i++) {
                 if (j->pend_fd[i] >= 0) close(j->pend_fd[i]); /* unsynced: sent again */
@@ -4544,8 +4627,16 @@ int ava1_apply_quiesce(ava1_job_t *j) {
     ok = j->prepared && !j->finished && !j->final_status && !j->stopping;
     pthread_mutex_unlock(&j->mu);
     if (pend && ok) sync_batch(j);
-    /* a changed manifest renumbers files: nothing may stay unswept, or the queue would name other files */
-    if (ok) rc = ava1_pack_drain(j);
+    /* A changed manifest renumbers files: nothing may stay unswept, or the queue would name other files. That
+     * holds for a job that failed meanwhile too (a worker's write): it keeps its old manifest. */
+    pthread_mutex_lock(&j->mu);
+    drain = ok || j->unswept_n;
+    pthread_mutex_unlock(&j->mu);
+    if (drain) rc = ava1_pack_drain(j);
+    pthread_mutex_lock(&j->mu);
+    if (!rc && j->stopping) rc = EINTR;
+    if (!rc && j->final_status && !j->finished) rc = EIO;
+    pthread_mutex_unlock(&j->mu);
     /* Whatever could not be made durable is dropped: it is not in the map, so it is sent again. */
     pthread_mutex_lock(&j->mu);
     for (i = 0; i < j->pend_n; i++) {
@@ -4554,17 +4645,7 @@ int ava1_apply_quiesce(ava1_job_t *j) {
     }
     ava1_pend_release(j->pend_n_fd);
     j->pend_n = j->pend_n_fd = 0;
-    if (j->lf) {
-        uint32_t *snap, n, k;
-        snap = lfl_snapshot(j, &n);
-        if (n == UINT32_MAX) { /* out of memory: clear them all, as before the index */
-            for (i = 0; i < j->m.n; i++)
-                if (j->lf[i]) ava1_rset_clear(&j->lf[i]->written);
-        } else {
-            for (k = 0; k < n; k++) ava1_rset_clear(&j->lf[snap[k]]->written);
-        }
-        free(snap);
-    }
+    drop_written_locked(j);
     j->unsynced_bytes = 0;
     pthread_mutex_unlock(&j->mu);
     return rc;

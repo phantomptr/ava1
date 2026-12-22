@@ -155,6 +155,11 @@ int ava1_calibrate(const uint8_t *body, uint32_t len, uint8_t *out, size_t cap, 
  * new session's map. `credit` nonzero is this attach's grant (JobOpenAck.credit): the
  * sender's allowance restarts from it; 0 (Resume) keeps the allowance running. Returns 0,
  * or -1 when the job is no longer listed or its feeder cannot start (the job is parked). */
+/* Drops the control frames waiting in the inbox: a new session's JobOpen starts its own manifest. Called
+ * with j->mu held (cmu nests inside it). */
+void ava1_data_inbox_void(ava1_job_t *j);
+/* Whether a control frame that came under attach `gen` still belongs to the job's session (0: always). */
+int ava1_data_ctl_current(ava1_job_t *j, uint64_t gen);
 int ava1_job_attach(ava1_job_t *j, const uint8_t sid[16], uint64_t credit);
 
 /* Records a failure found off the job thread (a sender job's on_frame hook, a worker):
@@ -171,6 +176,7 @@ extern uint32_t ava1_data_test_open_work_delay_ms; /* the slow work of a JobOpen
 extern uint32_t ava1_data_test_map_delay_ms;
 extern int ava1_data_test_ack_fail;        /* JobOpenAck's send "fails" with this code */
 extern int ava1_data_test_feeder_fail;     /* a job's feeder thread "cannot start" */
+extern uint32_t ava1_data_test_ctl_delay_ms;  /* the feeder waits this long after taking a control frame */
 extern uint32_t ava1_data_test_feed_delay_ms; /* the feeder waits this long after taking lane frames */
 extern uint32_t ava1_data_test_feed_check_delay_ms; /* ... and this long between checking one and queuing it */
 extern uint32_t ava1_data_test_reprep_delay_ms;     /* a new manifest's re-prepare waits this long first */

@@ -649,6 +649,9 @@ impl Joiner {
 impl LaneOpener for Joiner {
     fn open(&self) -> BoxFut<'_, Result<u16, Ava1Error>> {
         Box::pin(async move {
+            // A lane that ended by itself still holds its id here: let go of it first, or a session
+            // whose lanes die now and then runs out of ids with no lane up.
+            self.held.lock().unwrap().retain(|_, l| !l.is_closed());
             let lane = self.open_lane_at(self.addr).await?;
             let id = lane.id;
             self.held.lock().unwrap().insert(id, lane);

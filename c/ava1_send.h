@@ -26,8 +26,9 @@ typedef struct {
      * Nonzero stops the reader (-ECANCELED = the job is ending: a quiet exit). */
     int (*put)(void *ctx, uint8_t type, uint8_t *msg, size_t len);
     void (*root)(void *ctx, uint32_t id, const uint8_t root[32]);
+    void (*skipped)(void *ctx, uint64_t n); /* n bytes read past that the receiver has (may be NULL) */
     void *ctx;
-    volatile int *stop;
+    _Atomic int *stop;
 } ava1_reader_t;
 
 /* ids == NULL: every file (a first pass). Otherwise the named ids, re-read in full. */
@@ -35,9 +36,12 @@ int ava1_read_files(ava1_reader_t *r, const uint32_t *ids, uint32_t n);
 
 /* Opens a download job: may_read, stat, the (follow-mode) walk, then a detached job with
  * its thread running (the data layer attaches it and calls ava1_send_start). NULL = the
- * ack carries the refusal (never a partial job). `msg`/`cap` take the human text. */
-ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], ava1_job_open_ack_t *ack, char *msg,
-                           size_t cap);
+ * ack carries the refusal (never a partial job). `sid` is the session that asks: once it has ended
+ * the open takes nothing over and fails (NULL: not a session's). `msg`/`cap` take the human text. */
+ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], const uint8_t *sid,
+                           ava1_job_open_ack_t *ack, char *msg, size_t cap);
+/* How often a sender reading past data the receiver holds says so (SkipProgress, SPEC.md 12.8). */
+extern uint32_t ava1_send_skip_every_ms;
 /* Queue the manifest pages; start writers for the lanes already up (post-attach). */
 void ava1_send_start(ava1_job_t *j);
 

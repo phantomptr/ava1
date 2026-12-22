@@ -367,6 +367,7 @@ pub mod ffi {
         pub fn ava1_test_apply_wait(timeout_ms: u32) -> c_int;
         pub fn ava1_test_apply_events(out: *mut u8, cap: usize) -> usize;
         pub fn ava1_test_apply_end();
+        pub fn ava1_test_recv_case(n: c_int, base: *const c_char) -> *const c_char;
         pub fn ava1_test_apply_bundle_raw(d: *const u8, len: usize, count: u32) -> c_int;
         pub fn ava1_test_apply_trace(on: c_int);
         pub fn ava1_test_apply_probe(out: *mut u64);

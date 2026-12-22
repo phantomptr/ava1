@@ -41,6 +41,7 @@ typedef struct ava1_inframe {
     uint32_t seq;
     size_t len;
     uint8_t *body;
+    uint64_t gen; /* a control frame: the attach (att_gen) it came under */
     size_t cap; /* 0: malloc'd; else the pool capacity ava1_frame_free takes */
 } ava1_inframe_t;
 
@@ -108,21 +109,25 @@ typedef struct ava1_work { /* a unit for the worker pool */
 
 struct ava1_job {
     uint8_t id[16], owner[32], sid[16];
-    int attached, refs, stopping, finished, prepared;
+    int attached, refs, prepared;
+    /* _Atomic fields, here and below: written under `mu` (or by one thread), and read without it by the reaper,
+     * the listings and the workers' stop checks, which must not wait for a lock held across disk I/O. */
+    _Atomic int stopping, finished;
     /* Under mu. feeding: the feeder is between its `prepared` check and the engine's queue (it reads
      * m and enqueues work against it); feed_hold: the job thread is about to replace m (a new manifest
      * in the same session), so the feeder hands nothing more to the engine until it is done.
      * adopting: the job thread took a ManifestEnd and has not answered it yet (ava1_apply_root waits). */
     int feeding, feed_hold, adopting;
     int discard_parts;              /* a cancelled local copy: destroy removes the .ava-part files this job itself was writing */
-    uint64_t parked_at_ms;
-    uint64_t concluded_ms;          /* an upload or download: when its end went out (our JobDone) or came in (the peer's),
+    _Atomic uint64_t parked_at_ms;
+    _Atomic uint64_t concluded_ms;          /* an upload or download: when its end went out (our JobDone) or came in (the peer's),
                                      * nothing of it in flight after; 0 before. The table lets it go from then (#475) */
-    int op_delivered;               /* an operation job, or a console-page copy (ava1_jobs_release_seen): its terminal status was
+    _Atomic int op_delivered;               /* an operation job, or a console-page copy (ava1_jobs_release_seen): its terminal status was
                                      * first delivered at parked_at_ms (the grace starts) */
     int c2c;                        /* a send to another console (SPEC.md §18): kept the full park age once ended */
     uint8_t c2c_by[32];             /* ... and the device that asked for it, which may read its status or cancel it */
-    uint8_t kind, policy;
+    _Atomic uint8_t kind;
+    uint8_t policy;
     uint32_t flags;
     int staged;
     int dest_held;                  /* staged and <root> is our empty lock folder */
@@ -130,9 +135,9 @@ struct ava1_job {
     char base[AVA1_MAX_PATH + 16];  /* where entries land: root, or root.ava-part */
     char dir[512];                  /* job directory (journal, manifest, outboards) */
     char src[AVA1_MAX_PATH + 1];    /* JOB_COPY source, JOB_DOWNLOAD root */
-    int copy_move;                    /* a running move also locks its source tree */
+    _Atomic int copy_move;                    /* a running move also locks its source tree */
     uint32_t copy_flags;              /* original job.copy flags; same-id opens must agree */
-    int copy_delete_done;             /* status stays running until source deletion finishes */
+    _Atomic int copy_delete_done;             /* status stays running until source deletion finishes */
     ava1_mstore_t m;                /* the manifest; file ids index everything below */
     ava1_mstore_t m_in;             /* pages of a JobOpen still arriving */
     int have_manifest;
@@ -156,15 +161,17 @@ struct ava1_job {
     /* ---- durable-by-log (all under j->mu unless noted) ---- */
     pthread_mutex_t pack_mu;        /* one pack writer at a time: allocate the offset and pwrite */
     ava1_pseg_t *psegs;
-    uint32_t npsegs, psegs_cap;     /* segment n is psegs[n]; the last one open is the tail */
+    _Atomic uint32_t npsegs;
+    uint32_t psegs_cap;     /* segment n is psegs[n]; the last one open is the tail */
     ava1_ploc_t *pend_loc;          /* parallel to pend_small */
     ava1_usw_t *usw;                /* queue of done files not yet swept, oldest first */
     uint32_t usw_head, usw_n, usw_cap;
-    uint32_t unswept_n;             /* usw + the ones a sweep holds */
+    _Atomic uint32_t unswept_n;             /* usw + the ones a sweep holds */
     uint64_t unswept_bytes;         /* pack bytes of files not yet swept (pending ones included) */
     int ub_excluded;                /* those bytes do not count against the cross-job cap (a sticky sweep error, a recovery pass) */
     uint32_t sweeps_inflight;       /* sweeps queued or running (a compaction waits for none) */
-    int sweep_queued, settled;
+    int sweep_queued;
+    _Atomic int settled;
     uint32_t sweep_fail_n;          /* consecutive failed sweeps */
     uint64_t sweep_retry_ms;        /* no sweep is queued before this (backoff) */
     int sweep_err;                  /* sticky: the errno once failures pass SWEEP_FAIL_MAX; Status reports it */
@@ -206,8 +213,9 @@ struct ava1_job {
     uint32_t last_ranges_n;
     uint64_t credit, outstanding;   /* granted; lane-frame bytes held */
     uint64_t credit_back;           /* freed, not yet returned to the sender */
-    uint64_t bytes_received, bytes_durable;
-    uint32_t files_done;
+    uint64_t bytes_received;
+    _Atomic uint64_t bytes_durable;
+    _Atomic uint32_t files_done;
     pthread_mutex_t mu;
     pthread_cond_t cv;              /* workers wait here for work */
     ava1_work_t *q_head, *q_tail;   /* worker queue */
@@ -220,7 +228,7 @@ struct ava1_job {
     uint32_t batch_max;             /* small files per sync batch (tuned) */
     uint64_t last_batch_ms, unsynced_bytes;
     uint32_t roots_new;             /* FileRoots not yet journaled */
-    uint8_t lanes;                  /* live lanes of the attached session */
+    _Atomic uint8_t lanes;                  /* live lanes of the attached session */
     /* The progress watchdog, all on the job thread but `frames_in` (under cmu): a
      * signature of everything that counts as the job moving, and when it last changed. */
     uint64_t frames_in;             /* lane frames admitted and control frames queued (cmu) */
@@ -280,7 +288,7 @@ struct ava1_job {
     uint8_t end_hash[32];
     void (*on_events)(ava1_job_t *j);  /* set by the receiver */
     void (*on_tick)(ava1_job_t *j);    /* set by the sender roles (Tasks 18-19) */
-    void *role;                     /* the sender state of JOB_DOWNLOAD / JOB_COPY */
+    _Atomic(void *) role;                     /* the sender state of JOB_DOWNLOAD / JOB_COPY */
     void (*role_free)(ava1_job_t *j);
     pthread_t thread;               /* the job thread: events, sync batches, commits, status */
     int thread_started;
@@ -290,9 +298,9 @@ struct ava1_job {
     ava1_wtune_t tune;
     uint64_t tune_ms, status_ms;
     uint32_t applied_since_tune;
-    ava1_emit_fn emit;
+    _Atomic(ava1_emit_fn) emit;
     void *emit_ctx;
-    uint16_t final_status;
+    _Atomic uint16_t final_status;
     int durable_ok;                  /* the final rename, parent sync and Done append succeeded */
     char message[128];
     /* ---- the wire (ava1_data.c) ----

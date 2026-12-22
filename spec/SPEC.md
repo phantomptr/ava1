@@ -411,7 +411,7 @@ them is called: no transfer does any of this work.
 * `job.parked{offset, limit}` answers the caller's unfinished uploads, newest first by last write (the
   later of the job directory's and the journal's mtime), `limit` of them (at most 64; 0 means 64)
   after skipping `offset`; `total` is how many there are in all, so a client pages until it has
-  `total`. Unfinished means the journal's last record is not a `JnlDone` whose status ends the job for
+  `total`. Unfinished means the journal's last record, `JnlSweep` aside, is not a `JnlDone` whose status ends the job for
   good (OK, `ERR_EXISTS`, `ERR_CROSS_DEVICE`). Each `ParkedJob` carries the job's id, root, flags and
   staging bits as journaled, the file and byte totals of its stored manifest, what of it is done
   (finished files, plus the durable ranges of the others, replayed from the journal without changing
@@ -538,7 +538,7 @@ the end of §7.3 has them). The generic rule is the last sentence of the first p
 method that moves more than one request or reply holds is a sequence of bounded calls.
 
 ## 8. Limits
-A server accepts at most 64 connections, 12 from one source address, and 16
+A server accepts at most 64 connections, 24 from one source address (the C node; both can be configured), and 16
 sessions (2 of them unconfirmed, §5); past any of these it sends
 `Error(ERR_BUSY)` and closes. The accept loop never stops on an accept error.
 
@@ -653,7 +653,8 @@ that opened it; only that key may resume or cancel it. Every data-plane message
 
 11.2 Paths in a manifest are relative to the job root: UTF-8, '/'-separated, at most
 1024 bytes, no empty, "." or ".." component, no NUL, no leading '/'. A receiver refuses
-a manifest with any other path (`ERR_PATH`) before touching the filesystem.
+a manifest with any other path (`ERR_PATH`) before touching the filesystem. Paths are unique; a receiver
+refuses names its drive takes for one (`Foo` and `foo` where case folds): both would be written to one file.
 
 11.3 Opening (`kind` as seen by the node that receives `JobOpen`):
 - `JOB_UPLOAD`: opener → `JobOpen`; receiver → `JobOpenAck{credit, staged}`; opener →
@@ -1128,7 +1129,9 @@ Invariants. I1 A file reported `Durable` can be reproduced by the receiver alone
 or in a log record named by a durable journal record. I2 `Durable` and `JobDone` are never sent before the journal
 record that proves I1 is fsynced. I3 A segment is deleted only after every file whose record it holds is swept and
 the sweep is journaled durably. I4 Large files are unchanged. I5 Recovery is idempotent: re-making a file that exists
-with the right bytes changes nothing, one with wrong bytes is rewritten.
+with the right bytes changes nothing, one with wrong bytes is rewritten. The exception is a file changed since its
+record was logged (its mtime is not the manifest's, and it was modified more than 2 s after the segment's last
+append): it is the user's, or a newer transfer's, and is synced as it is.
 
 Sweep. A worker with no other work (or one that would push the log past the cap) takes up to 64 done, unswept
 files whose batch is at least `SWEEP_AGE` (3 s; every one when the job has ended) old: each is opened, re-made from its
@@ -1143,7 +1146,9 @@ of duplicated bytes and throughput falls back to the per-file path's, never belo
 Recovery. On `JobOpen` of a known job, and for every job directory at node start, the receiver replays the journal;
 for each file done but unswept it locates the record in the pack ranges the replay kept, checks the record's root,
 and re-makes the file when it is missing or its size or BLAKE3 differs, then sweeps. A file whose record cannot be found
-or fails its CRC (a missing segment, a torn tail) is not done: a `JnlReset` forgets it and the sender resends it. A
+or fails its CRC (a missing segment, a torn tail) is not done: a `JnlReset` forgets it and the sender resends it (a
+`JnlDone` before that reset no longer holds). Any other failure (a full drive, no permission, no descriptors) gives
+nothing up: the log stays, the `JobOpen` is answered `ERR_BUSY`, and a later recovery tries again. A
 successful recovery leaves no segment behind. Cost is bounded by the cap.
 
 End of job and reporting. `JobDone` is sent once the final batch is journaled (I2), with ext `settling` = 1 while
@@ -1285,7 +1290,8 @@ one job. (The method names keep the prefix `c2c`.)
 sending node A's identity. B answers `C2cTicket{token}`: 16 random bytes. A ticket admits that
 one key, showing that token, for that one job into that one `root`, acting for the device that
 called `c2c.allow` (the job on B is that device's own, so it reads its `job.status` and can resume
-it over any route). A ticket lasts 10 minutes from its last use; the same key and job again
+it over any route). A ticket lasts 10 minutes from its last use, and ends (with
+the sessions it admitted) when the device that asked for it is removed or blocked on B; the same key and job again
 replaces it. A node holds at most 8.
 
 18.2 `c2c.send` (23), on A: `C2cSend{job_id, host, port, key, token, src, dest, flags}`. A dials

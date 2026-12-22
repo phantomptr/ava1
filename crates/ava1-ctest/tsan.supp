@@ -1,0 +1,6 @@
+# ThreadSanitizer suppressions for `make tsan`. Only the test driver may be listed here, each with its reason:
+# no race whose two sides are both in c/ is suppressed.
+
+# The driver rewrites its configuration and the test knobs while threads of the job before may still read them.
+race:ava1_test_
+race:recv_start

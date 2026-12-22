@@ -1,7 +1,7 @@
 //! Durable-by-log for small files (SPEC.md §15.7), console receiver: the pack log, the
 //! two-fsync batch, the sweep, recovery after every crash point, the unswept cap and the settling report.
 #![cfg(unix)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ava1::gen::{self, ENTRY_DIR, ENTRY_FILE};
 use ava1::journal::{job_dir, Journal, State};
@@ -51,6 +51,13 @@ fn body(i: usize) -> Vec<u8> {
 
 fn send(job: &CApplyJob, i: usize) {
     job.record(i as u32 + 1, &body(i), *blake3::hash(&body(i)).as_bytes());
+}
+
+/// A crash damages a file without touching its times; a newer mtime would be somebody's edit, which stays.
+fn as_a_crash_left_it(p: &Path) {
+    let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    let f = std::fs::File::options().write(true).open(p).unwrap();
+    f.set_modified(t).unwrap();
 }
 
 fn slow_sweep() -> LogOpts {
@@ -281,6 +288,7 @@ fn files_lost_with_the_page_cache_come_back_from_the_log() {
             std::fs::remove_file(t.join(format!("dest/d/{i}"))).unwrap();
         }
         std::fs::write(t.join("dest/d/30"), b"junk").unwrap(); // a wrong-size leftover
+        as_a_crash_left_it(&t.join("dest/d/30"));
     });
     assert_eq!(done.len(), 40, "{done:?}");
     assert_eq!(r.wait(15_000), 0, "{}", r.events());
@@ -554,8 +562,10 @@ fn the_sweep_remakes_a_file_with_the_right_size_and_the_wrong_bytes() {
     job.wait_event("durable", 10_000);
     assert_eq!(job.unswept() as usize, n);
     std::fs::write(root.join("d/3"), b"zzzz").unwrap(); // same size (4), wrong content
+    as_a_crash_left_it(&root.join("d/3"));
     std::fs::remove_file(root.join("d/7")).unwrap(); // and a lost one: the live sweep re-makes it from its own record
     std::fs::write(root.join("d/9"), b"zz").unwrap(); // and a short one
+    as_a_crash_left_it(&root.join("d/9"));
     assert_eq!(job.wait(15_000), 0, "{}", job.events());
     settled(&job);
     for i in 0..n {

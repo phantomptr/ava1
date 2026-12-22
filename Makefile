@@ -23,7 +23,7 @@ WARN := -Wall -Wextra -Werror
 INC := -I$(C) -I$(C)/gen -I$(MONO) -I$(B3)
 ARCH := $(shell uname -m)
 
-.PHONY: help lib example-c interop c-check test test-rust test-c ctest aead sanitize soak fuzz fuzz-c fuzz-rust \
+.PHONY: help lib example-c interop c-check test test-rust test-c ctest aead sanitize tsan soak fuzz fuzz-c fuzz-rust \
 	gen gen-check fmt fmt-check lint check package clean
 
 help:
@@ -33,6 +33,7 @@ help:
 	@echo "make interop     the C example node and the Rust example client, end to end"
 	@echo "make c-check     the C library with gcc and clang, -Wall -Wextra -Werror"
 	@echo "make sanitize    the interop tests with ASan + UBSan (Linux)"
+	@echo "make tsan        the interop tests with ThreadSanitizer (nightly + rust-src)"
 	@echo "make fuzz        the C and Rust decoders, 60 s each (clang + nightly)"
 	@echo "make gen         regenerate the codecs from schema/ava1.toml"
 	@echo "make package     cargo package (what crates.io would receive)"
@@ -103,6 +104,14 @@ sanitize:
 		ASAN_OPTIONS=$${ASAN_OPTIONS:-detect_leaks=$$([ "$$(uname)" = Linux ] && echo 1 || echo 0)} \
 		LSAN_OPTIONS=suppressions=$(CURDIR)/crates/ava1-ctest/lsan.supp \
 		cargo test -p ava1-ctest -- --test-threads=1
+
+# The same tests under ThreadSanitizer: C and Rust (std included), so it sees both sides' locks.
+# Needs nightly with rust-src. TEST_ARGS picks tests: make tsan TEST_ARGS="--test copy --test recv"
+TSAN_TARGET ?= $(shell rustc -vV | sed -n 's/^host: //p')
+tsan:
+	AVA1_CTEST_SANITIZE=thread RUSTFLAGS="-Zsanitizer=thread $$RUSTFLAGS" CARGO_TARGET_DIR=target/tsan \
+		TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1 suppressions=$(CURDIR)/crates/ava1-ctest/tsan.supp $$TSAN_OPTIONS" \
+		cargo +nightly test -Zbuild-std --target $(TSAN_TARGET) -p ava1-ctest $(TEST_ARGS) -- --test-threads=1
 
 # AVA1_SOAK_MINUTES=60 make soak
 soak:

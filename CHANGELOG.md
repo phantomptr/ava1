@@ -3,6 +3,64 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## 1.0.19
+
+An audit of the C library and the Rust crate. Every fix that could be driven from a test has one that fails without it.
+
+C library, lost or wrong data:
+
+- After a power cut, a file that could not be written back yet (a full or read-only drive, no free descriptors) was
+  given up: its log, the only copy, was deleted, and the upload was still reported as finished. The log is now kept
+  and the next recovery tries again; until then the job answers "try again".
+- A changed file list that arrived while a write was failing could put one file's bytes into another file.
+- A file edited after its upload was put back to the uploaded version when another file of that upload could not be
+  settled. A file changed since is now left alone.
+- An upload opened again with changed files within 10 s of its end was reported finished without sending them.
+
+C library, crashes and hangs:
+
+- The node could crash when a job was opened again after its recovery had failed, and when a copy issued again with
+  fewer files was cancelled at once.
+- A changed file list hung the job when many large files were on their way; after a quick reconnect, a message left
+  from the old session could do the same.
+- A lane that reconnected before the node had noticed the old connection was gone never carried download data again.
+- A late download open of a session that had ended ended the download its device had just started (uploads: 1.0.18).
+- A download resumed far into a very large file could fail as stalled every time: the sender now says it is still
+  reading (`SkipProgress`).
+- A node-local copy never ended when its buffer grant was about 8 MiB.
+
+C library, access:
+
+- The tickets a device gave to other consoles end when it is removed (with the sessions they opened) or blocked.
+- A console this one connects to can no longer choose a session id that is in use.
+- `CAP_SHARED_JOBS` is checked: without it, only the device that started a transfer can read, cancel or take it over.
+
+C library, smaller:
+
+- An error message that names a long non-English path no longer makes the whole answer unreadable.
+- `job.parked` no longer lists finished uploads; `job.list` gives a download's totals; an operation that must not run
+  twice is remembered for the full 10 minutes; `job.discard` holds the job while it deletes.
+- Shared job state and stop flags are C11 atomics (they were plain or `volatile`).
+
+Rust crate, lost or wrong data:
+
+- `FolderHost` refuses a second job to a destination that is being written (`ERR_BUSY`), a job that belongs to
+  another device, and on Windows a path with a drive letter, which reached outside the shared folder.
+- A single-file job refuses a folder, and a file list is refused when a name is in it twice or when the drive takes
+  two of its names for one (`Foo` and `foo`): the job was reported finished with one of the files missing.
+- The last rename of a download, and new folders, are synced before the job is recorded as done.
+
+Rust crate, hangs:
+
+- A download whose lanes all died opens new ones; lanes that died give their ids back.
+- Each side hears why the other ended a job, with its reason: an unreadable source file, a full drive, a cancel.
+- `serve_download` no longer waits for ever for an opener that gave up; a dropped upload stops sending.
+- A job re-attached to a busy receiver waits for it instead of failing after 10 s; a bundle never exceeds the window.
+- The receiver sends `Status`; pipes and devices in a folder are skipped; a repeated `FileRetry` counts once.
+
+Checks: `make tsan` runs the interop tests under ThreadSanitizer, in CI too. Lockfiles: serde_json 1.0.157
+(RUSTSEC-2026-0649, -0650, -0659; used by tests only). Not tested on a PS5 yet.
+
 ## 1.0.18
 
 C library:

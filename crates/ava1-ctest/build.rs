@@ -1,20 +1,28 @@
 //! Compiles the AVA1 library's C (`c/`) on the host so `cargo test` can check it against Rust.
 use std::path::PathBuf;
 
-/// `AVA1_CTEST_SANITIZE=1`: every C unit this crate builds gets ASan + UBSan, so
-/// the whole host-runnable library C runs instrumented under `cargo test`.
-fn sanitize() -> bool {
-    std::env::var("AVA1_CTEST_SANITIZE").as_deref() == Ok("1")
+/// `AVA1_CTEST_SANITIZE=1` (or `address`): every C unit this crate builds gets ASan + UBSan, so
+/// the whole host-runnable library C runs instrumented under `cargo test`. `thread`: TSan instead
+/// (`make tsan`, which also builds the Rust side with it: TSan must see both sides' locks).
+fn sanitizers() -> Option<&'static str> {
+    match std::env::var("AVA1_CTEST_SANITIZE").as_deref() {
+        Ok("1" | "address") => Some("address,undefined"),
+        Ok("thread") => Some("thread"),
+        Ok("" | "0") | Err(_) => None,
+        Ok(other) => panic!("AVA1_CTEST_SANITIZE={other}: expected 1, address or thread"),
+    }
 }
 
 /// A `cc::Build` with the sanitizer flags when asked for.
 fn build() -> cc::Build {
     let mut b = cc::Build::new();
-    if sanitize() {
-        b.flag("-fsanitize=address,undefined")
-            .flag("-fno-sanitize-recover=undefined")
+    if let Some(s) = sanitizers() {
+        b.flag(format!("-fsanitize={s}"))
             .flag("-fno-omit-frame-pointer")
             .debug(true);
+        if s == "address,undefined" {
+            b.flag("-fno-sanitize-recover=undefined");
+        }
     }
     b
 }
@@ -22,8 +30,11 @@ fn build() -> cc::Build {
 fn main() {
     println!("cargo:rerun-if-env-changed=AVA1_CTEST_SANITIZE");
     println!("cargo:rustc-check-cfg=cfg(ava1_ctest_sanitize)");
-    if sanitize() {
-        println!("cargo:rustc-link-arg=-fsanitize=address,undefined");
+    if let Some(s) = sanitizers() {
+        // -Zsanitizer=thread links rustc's own TSan runtime; a second one must not come in.
+        if s != "thread" {
+            println!("cargo:rustc-link-arg=-fsanitize={s}");
+        }
         // tests that measure the C's own thread stacks need to know ASan resizes them
         println!("cargo:rustc-cfg=ava1_ctest_sanitize");
     }
@@ -90,6 +101,7 @@ fn main() {
             c.join("gen/ava1_gen.c"),
             here.join("csrc/sizes.c"),
             here.join("csrc/test_shim.c"),
+            here.join("csrc/recv_cases.c"),
         ])
         .include(&c)
         .include(c.join("gen"))

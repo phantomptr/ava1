@@ -117,7 +117,7 @@ static struct {
     uint16_t port;
     pthread_t accept_thread;
     int accept_started;
-    volatile int stopping;
+    _Atomic int stopping;
     sess_t sessions[MAX_SESSIONS];
     int conns;
     uint64_t pairing_until_ms;
@@ -489,12 +489,13 @@ static int send_error(ava1_conn_t *c, uint16_t code, const char *msg) {
     ava1_error_t e;
     uint8_t b[320];
     ava1_w_t w;
-    size_t n = strlen(msg);
-    if (n > 256) n = 256;
+    char text[257];
+    snprintf(text, sizeof text, "%s", msg);
+    ava1_text_clean(text);
     memset(&e, 0, sizeof e);
     e.code = code;
-    e.message = (const uint8_t *)msg;
-    e.message_len = (uint16_t)n;
+    e.message = (const uint8_t *)text;
+    e.message_len = (uint16_t)strlen(text);
     ava1_w_init(&w, b, sizeof b);
     if (ava1_error_encode(&e, &w) != 0) return -1;
     return ava1_conn_send(c, AVA1_TYPE_ERROR, 0, b, w.len);
@@ -594,6 +595,7 @@ static int ticket_take_locked(const uint8_t key[32], const uint8_t token[16]) {
     uint64_t t = now_ms();
     for (i = 0; i < TICKETS; i++)
         if (tickets[i].used && tickets[i].until_ms > t && memcmp(tickets[i].key, key, 32) == 0 &&
+            ava1_peers_contains(&S.peers, tickets[i].owner) && /* removed since: so is what it allowed */
             crypto_verify16(tickets[i].token, token) == 0) {
             tickets[i].until_ms = t + TICKET_MS;
             return i;
@@ -601,11 +603,37 @@ static int ticket_take_locked(const uint8_t key[32], const uint8_t token[16]) {
     return -1;
 }
 
+/* Caller holds mu. The terms a ticket gave still stand: the ticket has not been withdrawn since. */
+static int ticket_stands_locked(const uint8_t key[32], const sess_terms_t *t) {
+    int i;
+    for (i = 0; i < TICKETS; i++)
+        if (tickets[i].used && memcmp(tickets[i].key, key, 32) == 0 && memcmp(tickets[i].job, t->r_job, 16) == 0 &&
+            memcmp(tickets[i].owner, t->r_owner, 32) == 0)
+            return 1;
+    return 0;
+}
+
 /* Fills a slot from sess_reserve; k is its control connection. The session's terms (NULL: none)
- * are written in the same locked section that publishes it, so no reader sees it without them. */
-static void sess_fill(int idx, conn_t *k, const uint8_t sid[16], const uint8_t c2s[32], const uint8_t s2c[32],
+ * are written in the same locked section that publishes it, so no reader sees it without them.
+ * -1 (nothing filled) when what was decided before no longer holds: the device was removed or its ticket
+ * withdrawn meanwhile, or a live session has this id (a console we dial chooses it: taking one in use
+ * would hand that console the other session's frames). */
+static int sess_fill(int idx, conn_t *k, const uint8_t sid[16], const uint8_t c2s[32], const uint8_t s2c[32],
                       int paired, const uint8_t peer[32], const char *name, const sess_terms_t *t) {
+    int i, ok = 1;
     pthread_mutex_lock(&mu);
+    for (i = 0; i < MAX_SESSIONS; i++)
+        if (S.sessions[i].used && memcmp(S.sessions[i].sid, sid, 16) == 0) ok = 0;
+    if (!(t && t->outbound)) {
+        if (t && t->restricted) ok = ok && ticket_stands_locked(peer, t);
+        else if (paired) ok = ok && ava1_peers_contains(&S.peers, peer);
+        /* another handshake of the same device may have been welcomed since the first look */
+        if (ok && t) supersede_locked(idx, peer, t);
+    }
+    if (!ok) {
+        pthread_mutex_unlock(&mu);
+        return -1;
+    }
     {
         sess_t *s = &S.sessions[idx];
         memset(s, 0, sizeof *s);
@@ -627,6 +655,7 @@ static void sess_fill(int idx, conn_t *k, const uint8_t sid[16], const uint8_t c
         snprintf(s->peer_name, sizeof s->peer_name, "%s", name);
     }
     pthread_mutex_unlock(&mu);
+    return 0;
 }
 
 static void sess_remove(int idx, const uint8_t sid[16]) {
@@ -696,18 +725,20 @@ static int end_from_session(int idx, const uint8_t sid[16], uint16_t lane, uint3
 
 static int is_data_type(uint8_t t) { return t >= 0x20 && t <= 0x3F; }
 
-/* Publishes `k` as the session's connection for `lane` (taking a reference). */
-static void conn_publish(int idx, const uint8_t sid[16], uint16_t lane, conn_t *k) {
+/* Publishes `k` as the session's connection for `lane` (taking a reference), unless a newer connection has
+ * taken the lane since (`gen`; the control connection has none). 1 when it replaced another one. */
+static int conn_publish(int idx, const uint8_t sid[16], uint16_t lane, uint32_t gen, conn_t *k) {
     conn_t *old = NULL;
-    if (lane > AVA1_MAX_LANES) return;
+    if (lane > AVA1_MAX_LANES) return 0;
     pthread_mutex_lock(&mu);
-    if (sess_is_locked(idx, sid)) {
+    if (sess_is_locked(idx, sid) && (!lane || S.sessions[idx].lane_gen[lane] == gen)) {
         old = S.sessions[idx].conn[lane];
         S.sessions[idx].conn[lane] = k;
         k->refs++;
     }
     pthread_mutex_unlock(&mu);
     if (old) conn_put(old);
+    return old != NULL;
 }
 
 /* Withdraws `k` if it is still the published connection for `lane`. */
@@ -721,6 +752,37 @@ static void conn_withdraw(int idx, const uint8_t sid[16], uint16_t lane, conn_t 
     }
     pthread_mutex_unlock(&mu);
     if (mine) conn_put(k);
+}
+
+/* A lane's connection and what the data layer is told of it change together: with two connections of one
+ * lane (a client that joined again before the old one was seen to be dead), the old one's "down" must not
+ * come after the new one's "up", or the data layer stops sending on a lane that is alive. */
+static pthread_mutex_t lane_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void lane_event(const uint8_t sid[16], uint16_t lane, int up) {
+    if (S.cfg.data && S.cfg.data->on_lane_change) S.cfg.data->on_lane_change(sid, lane, up);
+}
+
+static void lane_publish(int idx, const uint8_t sid[16], uint16_t lane, uint32_t gen, conn_t *k) {
+    int current;
+    pthread_mutex_lock(&lane_mu);
+    if (conn_publish(idx, sid, lane, gen, k)) lane_event(sid, lane, 0); /* the one it replaced */
+    pthread_mutex_lock(&mu);
+    current = sess_is_locked(idx, sid) && S.sessions[idx].conn[lane] == k;
+    pthread_mutex_unlock(&mu);
+    if (current) lane_event(sid, lane, 1);
+    pthread_mutex_unlock(&lane_mu);
+}
+
+static void lane_withdraw(int idx, const uint8_t sid[16], uint16_t lane, conn_t *k) {
+    int other;
+    pthread_mutex_lock(&lane_mu);
+    pthread_mutex_lock(&mu);
+    other = sess_is_locked(idx, sid) && S.sessions[idx].conn[lane] && S.sessions[idx].conn[lane] != k;
+    pthread_mutex_unlock(&mu);
+    conn_withdraw(idx, sid, lane, k);
+    if (!other) lane_event(sid, lane, 0);
+    pthread_mutex_unlock(&lane_mu);
 }
 
 /* A referenced connection for (sid, lane), or NULL. Release with conn_put. */
@@ -1527,6 +1589,12 @@ static void run_control(conn_t *k, uint8_t *buf, size_t len) {
             snprintf(terms.r_root, sizeof terms.r_root, "%s", tickets[ticket].root);
         }
         pthread_mutex_unlock(&mu);
+        /* A ticket is only as good as the device that asked for it. */
+        if (ticket >= 0 && S.cfg.refused && S.cfg.refused(terms.r_owner)) {
+            end_note(AVA1_END_REFUSED, 0, "the device that allowed this console is blocked");
+            (void)send_error(&k->io, AVA1_ERR_PAIRING_CLOSED, "this device is blocked on this console");
+            goto out;
+        }
     }
     /* The owner's rules for devices (admit_new / refused) decide before the pairing rules. A
      * console with a ticket is not a device joining: its ticket decided above. */
@@ -1594,7 +1662,11 @@ static void run_control(conn_t *k, uint8_t *buf, size_t len) {
     /* Registered BEFORE the Welcome goes out: a client opens its lanes the moment it is
      * welcomed, and a Join that beat the registration was refused as an unknown session. If
      * the send then fails, the control connection is dead and the session ends with it. */
-    sess_fill(idx, k, sid, c2s, s2c, known, ns.rs, peer_name, &terms);
+    if (sess_fill(idx, k, sid, c2s, s2c, known, ns.rs, peer_name, &terms) != 0) {
+        end_note(AVA1_END_REFUSED, 0, "the device was removed while it connected");
+        (void)send_error(&k->io, AVA1_ERR_PAIRING_CLOSED, "this device is not paired and pairing is closed");
+        goto out;
+    }
     filled = 1;
     pthread_mutex_lock(&mu);
     S.sessions[idx].pair_code = pair_code;
@@ -1648,7 +1720,7 @@ static void run_control(conn_t *k, uint8_t *buf, size_t len) {
         }
     }
     if (notify && S.cfg.on_pair_request) S.cfg.on_pair_request(peer_name, pair_code);
-    conn_publish(idx, sid, 0, k);
+    (void)conn_publish(idx, sid, 0, 0, k);
     serve_loop(k, idx, sid, 0, 0, buf);
     /* Withdraw first: from here on a send to this session fails (E_CLOSED), so a job
      * racing the teardown cannot be left attached to a session that is gone. Then park
@@ -1751,11 +1823,9 @@ static void run_lane(conn_t *k, uint8_t *buf, size_t len) {
     pthread_mutex_unlock(&mu);
     if (!paired) end_note(AVA1_END_SESSION_ENDED, 0, "the session ended before the lane was ready");
     if (paired && handle_frame(k, idx, j.session_id, j.lane_id, type, flags, ch, buf, len) == 0) {
-        conn_publish(idx, j.session_id, j.lane_id, k);
-        if (S.cfg.data && S.cfg.data->on_lane_change) S.cfg.data->on_lane_change(j.session_id, j.lane_id, 1);
+        lane_publish(idx, j.session_id, j.lane_id, gen, k);
         serve_loop(k, idx, j.session_id, j.lane_id, gen, buf);
-        conn_withdraw(idx, j.session_id, j.lane_id, k);
-        if (S.cfg.data && S.cfg.data->on_lane_change) S.cfg.data->on_lane_change(j.session_id, j.lane_id, 0);
+        lane_withdraw(idx, j.session_id, j.lane_id, k);
     }
 wipe:
     crypto_wipe(expect, sizeof expect);
@@ -2103,9 +2173,14 @@ int ava1_server_forget(const uint8_t key[32]) {
     free(next);
     if (rc != 0) return -1;
     pthread_mutex_lock(&mu);
+    /* What the device allowed goes with it: its tickets for other consoles, and the sessions they opened. */
+    for (i = 0; i < TICKETS; i++)
+        if (tickets[i].used && (memcmp(tickets[i].owner, key, 32) == 0 || memcmp(tickets[i].key, key, 32) == 0))
+            crypto_wipe(&tickets[i], sizeof tickets[i]);
     for (i = 0; i < MAX_SESSIONS; i++) {
         sess_t *s = &S.sessions[i];
-        if (!s->used || s->outbound || memcmp(s->peer_key, key, 32) != 0) continue;
+        if (!s->used || s->outbound) continue;
+        if (memcmp(s->peer_key, key, 32) != 0 && !(s->restricted && memcmp(s->r_owner, key, 32) == 0)) continue;
         s->superseded = 1;
         if (!s->end_why) s->end_why = AVA1_END_FORGOTTEN;
         for (m = 0; m < MEMBERS; m++)
@@ -2364,10 +2439,10 @@ static void *outbound_main(void *arg) {
     else end_note(AVA1_END_NO_MEMORY, ENOMEM, "no memory for a connection buffer");
     free(buf);
     end_emit(&o.k->io, 0);
-    conn_withdraw(o.idx, o.sid, o.lane, o.k);
     if (o.lane != 0) {
-        if (S.cfg.data && S.cfg.data->on_lane_change) S.cfg.data->on_lane_change(o.sid, o.lane, 0);
+        lane_withdraw(o.idx, o.sid, o.lane, o.k);
     } else {
+        conn_withdraw(o.idx, o.sid, 0, o.k);
         if (S.cfg.data && S.cfg.data->on_session_end) S.cfg.data->on_session_end(o.sid);
         sess_remove(o.idx, o.sid);
     }
@@ -2395,11 +2470,11 @@ static int outbound_start(conn_t *k, int idx, const uint8_t sid[16], uint16_t la
     o->idx = idx;
     memcpy(o->sid, sid, 16);
     o->lane = lane;
-    conn_publish(idx, sid, lane, k);
-    if (lane && S.cfg.data && S.cfg.data->on_lane_change) S.cfg.data->on_lane_change(sid, lane, 1);
+    if (lane) lane_publish(idx, sid, lane, o->gen, k);
+    else (void)conn_publish(idx, sid, 0, 0, k);
     if (spawn_detached(outbound_main, o) != 0) {
-        conn_withdraw(idx, sid, lane, k);
-        if (lane && S.cfg.data && S.cfg.data->on_lane_change) S.cfg.data->on_lane_change(sid, lane, 0);
+        if (lane) lane_withdraw(idx, sid, lane, k);
+        else conn_withdraw(idx, sid, 0, k);
         free(o);
         outbound_close(k);
         return -1;
@@ -2440,7 +2515,11 @@ int ava1_server_dial(const char *host, uint16_t port, const uint8_t expect[32], 
     memset(&terms, 0, sizeof terms);
     terms.outbound = 1;
     memcpy(terms.r_job, job, 16); /* the one job the peer may speak about */
-    sess_fill(idx, k, sid, c2s, s2c, 1, expect, peer_name, &terms);
+    if (sess_fill(idx, k, sid, c2s, s2c, 1, expect, peer_name, &terms) != 0) {
+        sess_release(idx);
+        snprintf(why, cap, "the console answered with a session id that is in use");
+        goto out;
+    }
     member_drop(k); /* outbound_start lists it again */
     if (outbound_start(k, idx, sid, 0) != 0) {
         k = NULL;
@@ -2481,6 +2560,8 @@ out:
     free(buf);
     return rc;
 }
+
+int ava1_server_has_cap(uint64_t cap) { return (S.cfg.caps & cap) == cap; }
 
 int ava1_server_alive(const uint8_t sid[16]) {
     int alive;

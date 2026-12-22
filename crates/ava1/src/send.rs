@@ -546,6 +546,8 @@ struct OutFrame {
 
 #[derive(Default)]
 struct Sched {
+    /// The job is over (its future was dropped): lane tasks take nothing more.
+    ended: bool,
     bundles: VecDeque<OutFrame>,
     chunks: VecDeque<OutFrame>,
     requeue: VecDeque<OutFrame>,
@@ -660,20 +662,19 @@ const BUNDLE_REC_HDR: usize = 46;
 /// instead of letting it park forever.
 const STALL_FATAL: Duration = Duration::from_secs(10);
 
-/// A credit stall while the receiver still holds window bytes is a slow receiver (a USB
-/// drive in a long flush), not a dead one: it returns the credit when it has applied them,
-/// and a receiver that really died is caught by the session's liveness. Only a stall with
-/// no progress at all for this long fails the job, so a drive that stalls for minutes
-/// does not fail an upload that a sender which never waits on the drive would finish.
-const STALL_SLOW_RECEIVER_FATAL: Duration = Duration::from_secs(600);
+/// The least a receiver grants a job (SPEC.md §12.4).
+const MIN_GRANT: u64 = 8 << 20;
 
 /// How long a credit stall may last before the job fails, given the window bytes the
 /// receiver still holds.
-fn stall_limit(outstanding: u64) -> Duration {
-    if outstanding == 0 {
+///
+/// A receiver grants at least `MIN_GRANT`; a smaller first grant is what is free of it while the
+/// receiver still applies what an earlier session sent, so there it holds bytes too.
+fn stall_limit(outstanding: u64, granted: u64, slow: Duration) -> Duration {
+    if outstanding == 0 && granted >= MIN_GRANT {
         STALL_FATAL
     } else {
-        STALL_SLOW_RECEIVER_FATAL
+        slow
     }
 }
 
@@ -682,6 +683,11 @@ fn stall_limit(outstanding: u64) -> Duration {
 /// (it was ended behind the sender's back, or its job thread is wedged): the sender ends the
 /// job instead of waiting forever. As generous as the slow-receiver stall: a drive may hold the
 /// console's job thread in one sync for minutes.
+///
+/// It is also the limit for a credit stall while the receiver still holds window bytes: a slow
+/// receiver (a USB drive in a long flush), not a dead one. It returns the credit when it has applied
+/// them, and one that really died is caught by the session's liveness, so a drive that stalls for
+/// minutes does not fail an upload that a sender which never waits on the drive would finish.
 pub const RECEIVER_SILENT_FATAL: Duration = Duration::from_secs(600);
 
 /// How often a sender that is reading past data the receiver already holds (a solid
@@ -771,6 +777,9 @@ pub async fn open_upload(
     let deadline = Instant::now() + wait;
     let ack: JobOpenAck = loop {
         if o.cancel.load(Ordering::Relaxed) {
+            // The open may still go through there: without this it would hold the destination.
+            let reason = gen::ERR_CANCELLED;
+            let _ = link.control.send(&gen::JobCancel { job_id, reason }).await;
             return Err(SendError::Cancelled);
         }
         let left = deadline.saturating_duration_since(Instant::now());
@@ -997,6 +1006,7 @@ fn spawn_readers(
         return handles;
     }
     let persist = o.persist.clone();
+    let reverify = o.flags & gen::JF_REVERIFY != 0;
     let mut me = Live::new(&live.large);
     handles.push(tokio::task::spawn_blocking(move || loop {
         if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
@@ -1018,6 +1028,10 @@ fn spawn_readers(
         let mut hasher = FileHasher::new(e.size);
         let mut ob = persist.as_ref().and_then(|d| {
             std::fs::create_dir_all(d).ok()?;
+            if reverify {
+                // JF_REVERIFY: the source moved, so hashes kept of the old one say nothing about it.
+                let _ = std::fs::remove_file(d.join(format!("{id}.ob")));
+            }
             Outboard::open(&d.join(format!("{id}.ob")), verify::groups(e.size)).ok()
         });
         if let Some(ob) = &ob {
@@ -1132,6 +1146,16 @@ impl Drop for ReleaseReaders {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.sh.bytes_budget.close();
+        {
+            // The lane tasks are detached: a caller that drops the job's future (a timeout, an abort)
+            // must not leave them sending what is queued.
+            let mut s = self.sh.sched.lock().unwrap();
+            s.ended = true;
+            s.bundles.clear();
+            s.chunks.clear();
+            s.requeue.clear();
+            s.inflight.clear();
+        }
         self.sh.wake();
         self.source.close();
         if let Some(seq) = &self.seq {
@@ -1306,7 +1330,7 @@ fn pick_for_lane(sh: &Shared, lane: u16, stop: &AtomicBool) -> Pick {
     // needs a queued frame) never fires. Under this lock the check is exact: a pick
     // ordered before the first sweep's lock is found by one of the two sweeps, and a
     // pick ordered after it sees the stop (the store precedes that lock).
-    if stop.load(Ordering::Relaxed) {
+    if stop.load(Ordering::Relaxed) || s.ended {
         return Pick::Stopped;
     }
     let mut w = sh.window.lock().unwrap();
@@ -1472,6 +1496,10 @@ async fn lane_task(
         };
         if let Some(p) = &pacer {
             p.pace(body.len() as u64).await; // plaintext bytes, as before
+                                             // Its turn can take seconds under a low cap: the job may be over by then.
+            if sh.sched.lock().unwrap().ended {
+                return;
+            }
         }
         // Queued whole or not at all (the outbox), so this task may be cancelled here
         // without leaving half a sealed frame on the lane. A failed send is not
@@ -1814,6 +1842,7 @@ pub async fn run_upload(
 
     let mut pending: Vec<(BundleRecord, OwnedSemaphorePermit)> = Vec::new();
     let mut pending_bytes = 0usize;
+    let bundle_max = sh.window.lock().unwrap().initial.max(MIN_GRANT) as usize;
     let mut retries: HashMap<u32, u32> = HashMap::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1879,6 +1908,13 @@ pub async fn run_upload(
         tokio::select! {
             r = rrx.recv() => { match r {
                 Some(Read::Record { file_id, root, data, budget }) => {
+                    // No bundle larger than the window, or it could never be sent.
+                    if !pending.is_empty() && pending_bytes + data.len() + 48 + BUNDLE_HDR > bundle_max {
+                        let f = bundle_frame(job_id, std::mem::take(&mut pending));
+                        pending_bytes = 0;
+                        sh.sched.lock().unwrap().bundles.push_back(f);
+                        sh.wake();
+                    }
                     pending_bytes += data.len() + 48;
                     pending.push((BundleRecord { file_id, root, data }, budget));
                 }
@@ -2091,7 +2127,7 @@ pub async fn run_upload(
                             }
                             for r in &d.ranges {
                                 pg.bytes_durable.fetch_add(r.len, Ordering::Relaxed);
-                                s.large_durable_tick += r.len;
+                                s.large_durable_tick = s.large_durable_tick.saturating_add(r.len);
                                 large_left = large_left.saturating_sub(r.len);
                             }
                         }
@@ -2107,6 +2143,12 @@ pub async fn run_upload(
                                     r.file_id
                                 )));
                             };
+                            // Asked again while its turn has not come: once is enough (SPEC.md §11.9).
+                            if small_q.lock().unwrap().contains(&r.file_id)
+                                || large_q.lock().unwrap().iter().any(|(id, _)| *id == r.file_id)
+                            {
+                                continue;
+                            }
                             let n = retries.entry(r.file_id).or_default();
                             *n += 1;
                             if *n > 3 {
@@ -2193,12 +2235,6 @@ pub async fn run_upload(
                 } },
             },
             _ = tick.tick() => {
-                // A receiver that is alive but has said nothing about the job for the whole
-                // limit has lost it: end the job here too (and tell it, like every fatal exit).
-                if heard.elapsed() >= silent {
-                    tell_stalled(link).await;
-                    break Err(receiver_silent(silent));
-                }
                 // I2: a stall that has persisted — nothing sent, Received or credited
                 // since it began — is a job the receiver can never advance: fail it
                 // loudly instead of parking forever.
@@ -2206,8 +2242,11 @@ pub async fn run_upload(
                 // fit a frame: only a stall with nothing outstanding fails quickly.
                 let stalled = *sh.stall.lock().unwrap();
                 if let Some(st) = stalled {
-                    let limit = stall_limit(sh.window.lock().unwrap().outstanding());
-                    if st.since.elapsed() >= limit {
+                    let limit = {
+                        let w = sh.window.lock().unwrap();
+                        stall_limit(w.outstanding(), w.initial, silent)
+                    };
+                    if st.since.elapsed() >= limit || heard.elapsed() >= silent {
                         // Tell the receiver the job is over before giving up, like every
                         // other fatal exit (ERR_IO, ERR_VERIFY, ERR_CANCELLED). Without
                         // this the console is never told a stalled job died: it keeps the
@@ -2228,6 +2267,12 @@ pub async fn run_upload(
                             st.grant, st.smallest, limit
                         )));
                     }
+                }
+                // A receiver that is alive but has said nothing about the job for the whole
+                // limit has lost it (after the stall, which names a cause): end the job here too (and tell it, like every fatal exit).
+                if heard.elapsed() >= silent {
+                    tell_stalled(link).await;
+                    break Err(receiver_silent(silent));
                 }
                 // A long skip sends no data frame: tell the receiver it is progress, or its
                 // watchdog ends the job (SPEC.md §12.8). Older receivers ignore the frame.
@@ -2497,6 +2542,7 @@ async fn open_as_responder(
     link: &mut JobLink,
     open: &JobOpen,
     m: &Manifest,
+    o: &SendOptions,
 ) -> Result<(u64, Need), SendError> {
     let job_id = link.job_id;
     link.control
@@ -2527,8 +2573,39 @@ async fn open_as_responder(
         .map_err(|e| SendError::Disconnected(e.to_string()))?;
     let mut need = Need::default();
     let mut seen = MapSeen::default();
+    // As in `open_upload`: the map may take a while, but an opener that gave up, went quiet or was
+    // cancelled here must not hold the job (and its id) for the rest of the session.
+    let silent = o.receiver_silent_timeout.unwrap_or(RECEIVER_SILENT_FATAL);
+    let mut heard = Instant::now();
     loop {
-        let f = next_ctl(link).await?;
+        if o.cancel.load(Ordering::Relaxed) {
+            let reason = gen::ERR_CANCELLED;
+            let _ = link.control.send(&gen::JobCancel { job_id, reason }).await;
+            return Err(SendError::Cancelled);
+        }
+        if heard.elapsed() >= silent {
+            tell_stalled(link).await;
+            return Err(receiver_silent(silent));
+        }
+        let step = Duration::from_millis(100);
+        let Ok(f) = tokio::time::timeout(step, next_ctl_heard(link, &mut heard)).await else {
+            continue; // re-check the cancel flag and the silence
+        };
+        let f = f?;
+        if f.ty == gen::JobCancel::TYPE {
+            let c: gen::JobCancel = f.decode().map_err(|e| SendError::Protocol(e.to_string()))?;
+            return Err(SendError::Refused {
+                status: c.reason,
+                message: "the receiver ended the job".into(),
+            });
+        }
+        if f.ty == JobDone::TYPE {
+            let d: JobDone = f.decode().map_err(|e| SendError::Protocol(e.to_string()))?;
+            return Err(SendError::Refused {
+                status: d.status,
+                message: d.message.unwrap_or_default(),
+            });
+        }
         if f.ty != JobMap::TYPE {
             continue;
         }
@@ -2562,7 +2639,7 @@ pub async fn serve_download(
         opts.readers = 1;
         opts.cutoff = 0;
     }
-    let opened = open_as_responder(link, &open, &manifest).await?;
+    let opened = open_as_responder(link, &open, &manifest, &opts).await?;
     run_upload(link, manifest, source, opts, opened).await
 }
 
@@ -2717,16 +2794,33 @@ mod tests {
         // window can never fit the frame, and that still fails fast.
         let mut w = Window::new(64 << 20);
         assert_eq!(w.outstanding(), 0);
-        assert_eq!(stall_limit(w.outstanding()), STALL_FATAL);
+        // A re-attached job is granted only what is free: the rest is still being applied there.
+        assert_eq!(
+            stall_limit(0, 0, RECEIVER_SILENT_FATAL),
+            RECEIVER_SILENT_FATAL
+        );
+        assert_eq!(
+            stall_limit(w.outstanding(), MIN_GRANT, RECEIVER_SILENT_FATAL),
+            STALL_FATAL
+        );
         assert!(w.sent(0, 1, (64 << 20) - 18_260));
         assert_eq!(w.available(), 18_260);
         assert_eq!(w.outstanding(), (64 << 20) - 18_260);
-        assert!(stall_limit(w.outstanding()) >= Duration::from_secs(60));
+        assert!(
+            stall_limit(w.outstanding(), MIN_GRANT, RECEIVER_SILENT_FATAL)
+                >= Duration::from_secs(60)
+        );
         w.received(1); // the frame reached the receiver; its bytes are still held there
-        assert!(stall_limit(w.outstanding()) >= Duration::from_secs(60));
+        assert!(
+            stall_limit(w.outstanding(), MIN_GRANT, RECEIVER_SILENT_FATAL)
+                >= Duration::from_secs(60)
+        );
         w.credit((64 << 20) - 18_260); // applied and returned
         assert_eq!(w.outstanding(), 0);
-        assert_eq!(stall_limit(w.outstanding()), STALL_FATAL);
+        assert_eq!(
+            stall_limit(w.outstanding(), MIN_GRANT, RECEIVER_SILENT_FATAL),
+            STALL_FATAL
+        );
     }
 
     #[test]
@@ -5212,7 +5306,10 @@ mod tests {
                 &mut link,
                 m,
                 Arc::new(crate::source::LocalSource::new(dir.clone())),
-                SendOptions::upload("dest"),
+                SendOptions {
+                    receiver_silent_timeout: Some(Duration::from_secs(5)),
+                    ..SendOptions::upload("dest")
+                },
             ),
         )
         .await

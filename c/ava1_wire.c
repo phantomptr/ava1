@@ -150,6 +150,19 @@ int ava1_r_finish(const ava1_r_t *r) {
     return r->pos == r->len ? 0 : AVA1_E_TRAILING;
 }
 
+void ava1_text_clean(char *s) {
+    size_t n = strlen(s), i = 0, k;
+    while (i < n) {
+        for (k = 1; k <= 4 && i + k <= n; k++)
+            if (ava1_utf8_valid((const uint8_t *)s + i, k)) break;
+        if (k > 4 || i + k > n) {
+            s[i] = '?';
+            k = 1;
+        }
+        i += k;
+    }
+}
+
 int ava1_utf8_valid(const uint8_t *s, size_t n) {
     size_t i = 0;
     while (i < n) {

@@ -79,10 +79,10 @@ ava1_job_t *ava1_job_find(const uint8_t id[16]) {
  * and journal append are behind it) and `unswept_n` are read without j->mu, as in the reaper. */
 static int transfer_ended(const ava1_job_t *j) {
     return (j->kind == AVA1_JOB_UPLOAD || j->kind == AVA1_JOB_DOWNLOAD) && !j->c2c &&
-           __atomic_load_n(&j->concluded_ms, __ATOMIC_ACQUIRE) && !__atomic_load_n(&j->unswept_n, __ATOMIC_RELAXED) &&
+           j->concluded_ms && !j->unswept_n &&
            /* durable-by-log: settled too, or its last Status{unswept=0} (which the sender waits for) and
             * the pack segments' removal are still to come between unswept_n reaching 0 and `settled` */
-           (!__atomic_load_n(&j->npsegs, __ATOMIC_RELAXED) || __atomic_load_n(&j->settled, __ATOMIC_ACQUIRE));
+           (!j->npsegs || j->settled);
 }
 
 /* Caller holds T.mu, and the table is full: the ended transfer nobody else holds (only the table's
@@ -93,8 +93,8 @@ static int evictable_locked(void) {
     for (i = 0; i < AVA1_MAX_JOBS; i++) {
         ava1_job_t *j = T.jobs[i];
         if (!j || j->refs != 1 || !transfer_ended(j)) continue;
-        if (best < 0 || __atomic_load_n(&j->concluded_ms, __ATOMIC_ACQUIRE) <
-                            __atomic_load_n(&T.jobs[best]->concluded_ms, __ATOMIC_ACQUIRE))
+        if (best < 0 || j->concluded_ms <
+                            T.jobs[best]->concluded_ms)
             best = i;
     }
     return best;
@@ -413,23 +413,23 @@ void ava1_job_reap(uint64_t now_ms) {
             /* An upload or download ends on the session that ran it, and that session goes on to the
              * next job: the ended one leaves the table 10 s after it ended, as if its session had let go
              * of it (SPEC.md §11.7), not when the session ends (#475). */
-            if (transfer_ended(j) && now_ms > __atomic_load_n(&j->concluded_ms, __ATOMIC_ACQUIRE) + done_age) {
+            if (transfer_ended(j) && now_ms > j->concluded_ms + done_age) {
                 gone[n++] = j;
                 unlist(j);
             }
             continue;
         }
         if (j->parked_at_ms == 0) continue;
-        fin = __atomic_load_n(&j->finished, __ATOMIC_ACQUIRE);
+        fin = j->finished;
         /* Files still settling (durable-by-log) keep their job alive for the full park age: it owns the
          * sweep, and the engine polls its Status for `unswept`. */
-        if (fin && __atomic_load_n(&j->unswept_n, __ATOMIC_RELAXED) && now_ms - j->parked_at_ms <= age) continue;
+        if (fin && j->unswept_n && now_ms - j->parked_at_ms <= age) continue;
         /* past the park age a settling job is destroyed anyway (a stuck one must not hold a table slot
          * forever): its directory and log stay, and housekeeping's recovery pass finishes it. */
         /* The receiver marks finished before the copy role removes its source. A move
          * must remain listed throughout that delete phase, however long it takes. */
-        if (j->kind == AVA1_JOB_COPY && __atomic_load_n(&j->copy_move, __ATOMIC_ACQUIRE) &&
-            !__atomic_load_n(&j->copy_delete_done, __ATOMIC_ACQUIRE)) continue;
+        if (j->kind == AVA1_JOB_COPY && j->copy_move &&
+            !j->copy_delete_done) continue;
         /* A local job (JOB_COPY) is a writer with no session. Its park stamp is set at
          * creation and again when it ends, so `!fin` protects a running copy (whose stamp is
          * the creation one) from the age rule, and the window the operator can query is the
@@ -437,11 +437,11 @@ void ava1_job_reap(uint64_t now_ms) {
         /* An operation job (job.run, ava1_op.c) is the same: stamped when it ends, so its result
          * can be read for the full park age. */
         if (j->kind == AVA1_JOB_OPKIND
-                ? (fin && now_ms - j->parked_at_ms > ava1_op_keep_ms(__atomic_load_n(&j->op_delivered, __ATOMIC_ACQUIRE)))
+                ? (fin && now_ms - j->parked_at_ms > ava1_op_keep_job_ms(j))
                 : j->kind == AVA1_JOB_COPY || j->c2c
                 /* a copy the console page has seen finished (ava1_jobs_release_seen) keeps only the grace */
                 ? (fin && now_ms - j->parked_at_ms >
-                              (__atomic_load_n(&j->op_delivered, __ATOMIC_ACQUIRE) ? ava1_op_keep_ms(1) : age))
+                              (j->op_delivered ? ava1_op_keep_ms(1) : age))
                 : (now_ms - j->parked_at_ms > age || (fin && now_ms - j->parked_at_ms > done_age))) {
             gone[n++] = j;
             unlist(j);
@@ -514,7 +514,7 @@ int ava1_job_retire_parked(ava1_job_t *j) {
     /* `attached` is written under this lock too, so no session can attach between the check
      * and the unlist; a durable-by-log job still settling owns its sweep and is not cut short. */
     if (j->attached && listed_locked(j)) rc = -1; /* a session drives it: it stays its owner's */
-    else if (!listed_locked(j) || j->refs != 2 || __atomic_load_n(&j->unswept_n, __ATOMIC_RELAXED)) rc = -2;
+    else if (!listed_locked(j) || j->refs != 2 || j->unswept_n) rc = -2;
     else {
         unlist(j);
         j->refs = 1;

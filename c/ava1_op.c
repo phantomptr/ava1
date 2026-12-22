@@ -151,8 +151,8 @@ static void *op_main(void *arg) {
     snprintf(j->message, sizeof j->message, "%s", o->ctx.message);
     pthread_mutex_unlock(&o->ctx.mu);
     pthread_mutex_unlock(&j->mu);
-    __atomic_store_n(&j->parked_at_ms, ava1_mono_ms(), __ATOMIC_RELEASE);
-    __atomic_store_n(&j->finished, 1, __ATOMIC_RELEASE);
+    j->parked_at_ms = ava1_mono_ms();
+    j->finished = 1;
     (void)__atomic_sub_fetch(&g_running, 1, __ATOMIC_RELAXED);
     return NULL;
 }
@@ -186,7 +186,7 @@ int ava1_op_encode_status(ava1_job_t *j, uint8_t *out, size_t cap, size_t *out_l
     }
     /* finished is stored after the final status and message, so reading it first (acquire)
      * makes them visible: a status never says "finished" with an old message. */
-    fin = __atomic_load_n(&j->finished, __ATOMIC_ACQUIRE);
+    fin = j->finished;
     st.files_done = (uint32_t)__atomic_load_n(&o->ctx.files_done, __ATOMIC_RELAXED);
     st.files_total = (uint32_t)__atomic_load_n(&o->ctx.files_total, __ATOMIC_RELAXED);
     st.bytes_received = st.bytes_durable = __atomic_load_n(&o->ctx.bytes_done, __ATOMIC_RELAXED);
@@ -227,12 +227,18 @@ void ava1_op_cancel(ava1_job_t *j) {
 /* The operations whose repeat gives the same outcome: their finished job is released as soon as
  * its terminal status was read (the client has the answer; keeping 8 or 32 of them would let a
  * loop of hashes fill the job table). One registered AVA1_OP_ONCE (a backup, say) is kept for the
- * done-age instead, because a re-run after a lost reply would do its work a second time. */
+ * park age instead, because a re-run after a lost reply would do its work a second time. */
 static int releasable(const op_t *o) { return (o->flags & AVA1_OP_ONCE) == 0; }
 
 void (*ava1_op_test_pre_encode)(ava1_job_t *j);
 
-int ava1_op_finished_before(ava1_job_t *j) { return __atomic_load_n(&j->finished, __ATOMIC_ACQUIRE) != 0; }
+int ava1_op_finished_before(ava1_job_t *j) { return j->finished != 0; }
+
+uint64_t ava1_op_keep_job_ms(ava1_job_t *j) {
+    op_t *o = op_of(j);
+    if (o && !releasable(o)) return ava1_data_cfg()->park_ms ? ava1_data_cfg()->park_ms : AVA1_PARK_MS;
+    return ava1_op_keep_ms(j->op_delivered);
+}
 
 uint64_t ava1_op_keep_ms(int delivered) {
     uint64_t age = ava1_data_cfg()->park_ms ? ava1_data_cfg()->park_ms : AVA1_PARK_MS;
@@ -246,14 +252,14 @@ void ava1_op_status_delivered(ava1_job_t *j, int was_finished) {
     uint64_t now;
     if (!o || !was_finished || !releasable(o)) return;
     now = ava1_mono_ms();
-    if (!__atomic_load_n(&j->op_delivered, __ATOMIC_ACQUIRE)) {
+    if (!j->op_delivered) {
         /* The first terminal delivery starts the grace: restamp, then flag (the reaper reads the
          * flag first, so it never sees the flag with the old stamp). */
-        __atomic_store_n(&j->parked_at_ms, now, __ATOMIC_RELEASE);
-        __atomic_store_n(&j->op_delivered, 1, __ATOMIC_RELEASE);
+        j->parked_at_ms = now;
+        j->op_delivered = 1;
         return;
     }
-    if (now - __atomic_load_n(&j->parked_at_ms, __ATOMIC_ACQUIRE) < ava1_op_keep_ms(1)) return;
+    if (now - j->parked_at_ms < ava1_op_keep_ms(1)) return;
     memcpy(id, j->id, 16);
     ava1_job_free_one(id); /* unlists; the caller's reference still holds it until it returns */
 }
@@ -266,10 +272,10 @@ typedef struct {
 
 static void evict_one(ava1_job_t *j, void *ctx) {
     evict_t *e = ctx;
-    if (j->kind != AVA1_JOB_OPKIND || !__atomic_load_n(&j->op_delivered, __ATOMIC_ACQUIRE) ||
-        !__atomic_load_n(&j->finished, __ATOMIC_ACQUIRE) || e->n >= AVA1_MAX_JOBS) return;
+    if (j->kind != AVA1_JOB_OPKIND || !j->op_delivered ||
+        !j->finished || e->n >= AVA1_MAX_JOBS) return;
     memcpy(e->id[e->n], j->id, 16);
-    e->at[e->n++] = __atomic_load_n(&j->parked_at_ms, __ATOMIC_ACQUIRE);
+    e->at[e->n++] = j->parked_at_ms;
 }
 
 /* The table is full: free the slot of the operation whose terminal status was delivered longest
@@ -406,7 +412,7 @@ static void list_one(ava1_job_t *j, void *ctx) {
     memset(e, 0, sizeof *e);
     memcpy(e->job_id, j->id, 16);
     e->kind = j->kind;
-    fin = __atomic_load_n(&j->finished, __ATOMIC_ACQUIRE);
+    fin = j->finished;
     if (j->kind == AVA1_JOB_OPKIND) {
         op_t *o = op_of(j);
         if (o) {
@@ -419,12 +425,13 @@ static void list_one(ava1_job_t *j, void *ctx) {
         /* Plain reads of counters the job thread updates under its own lock: this walk runs
          * under the table lock and must not wait for that one (it can be held across disk I/O).
          * A value a moment old is fine for a listing. */
-        e->files_done = __atomic_load_n(&j->files_done, __ATOMIC_RELAXED);
-        e->files_total = j->have_manifest ? j->m.files : j->m_in.files;
-        e->bytes_done = __atomic_load_n(&j->bytes_durable, __ATOMIC_RELAXED);
-        e->bytes_total = j->have_manifest ? j->m.bytes : j->m_in.bytes;
-        if (j->kind == AVA1_JOB_COPY && __atomic_load_n(&j->copy_move, __ATOMIC_ACQUIRE) &&
-            !__atomic_load_n(&j->copy_delete_done, __ATOMIC_ACQUIRE))
+        e->files_done = j->files_done;
+        /* a sender's manifest is its own walk (it never arrives in pages) */
+        e->files_total = j->have_manifest || j->kind == AVA1_JOB_DOWNLOAD ? j->m.files : j->m_in.files;
+        e->bytes_done = j->bytes_durable;
+        e->bytes_total = j->have_manifest || j->kind == AVA1_JOB_DOWNLOAD ? j->m.bytes : j->m_in.bytes;
+        if (j->kind == AVA1_JOB_COPY && j->copy_move &&
+            !j->copy_delete_done)
             fin = 0; /* a move is running until its source is gone */
     }
     e->state = !fin ? 0 : (j->final_status == AVA1_STATUS_OK ? 1 : 2);
@@ -482,10 +489,10 @@ static void seen_one(ava1_job_t *j, void *ctx) {
     seen_t *s = ctx;
     if (s->n >= AVA1_MAX_JOBS || memcmp(j->owner, s->me, 32) != 0) return;
     if (j->kind != AVA1_JOB_OPKIND && j->kind != AVA1_JOB_COPY) return;
-    if (!__atomic_load_n(&j->finished, __ATOMIC_ACQUIRE)) return;
+    if (!j->finished) return;
     /* the listing's rule (list_one): a move is running until its source is gone */
-    if (j->kind == AVA1_JOB_COPY && __atomic_load_n(&j->copy_move, __ATOMIC_ACQUIRE) &&
-        !__atomic_load_n(&j->copy_delete_done, __ATOMIC_ACQUIRE))
+    if (j->kind == AVA1_JOB_COPY && j->copy_move &&
+        !j->copy_delete_done)
         return;
     memcpy(s->id[s->n++], j->id, 16);
 }
@@ -501,10 +508,10 @@ void ava1_jobs_release_seen(const uint8_t me[32]) {
         if (!j) continue;
         if (j->kind == AVA1_JOB_OPKIND) {
             ava1_op_status_delivered(j, 1);
-        } else if (!__atomic_load_n(&j->op_delivered, __ATOMIC_ACQUIRE)) {
+        } else if (!j->op_delivered) {
             /* a copy: the reaper releases it once the grace from now has passed */
-            __atomic_store_n(&j->parked_at_ms, ava1_mono_ms(), __ATOMIC_RELEASE);
-            __atomic_store_n(&j->op_delivered, 1, __ATOMIC_RELEASE);
+            j->parked_at_ms = ava1_mono_ms();
+            j->op_delivered = 1;
         }
         ava1_job_put(j);
     }

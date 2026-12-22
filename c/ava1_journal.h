@@ -38,7 +38,7 @@ extern unsigned ava1_fsync_calls_total;
  * only opener. */
 typedef struct {
     int fd;
-    uint64_t len;
+    _Atomic uint64_t len; /* read without jnl_mu to see whether a compaction is due */
     char dir[512];
 } ava1_jnl_t;
 
