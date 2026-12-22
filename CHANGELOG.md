@@ -3,6 +3,16 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## 1.0.21
+
+One addition to the C library. The wire format and the journal are unchanged.
+
+- `ava1_server_cfg_t.on_rpc_fail`: an application can decide which failed RPCs are worth a log line. Without it each
+  one is a line on stderr, as before, also ordinary answers like "no such folder". (C)
+
+The 1.0.20 fix for deleted files has since passed on two PS5s, on one of them also with the node restarted in between.
+The new hook itself has not been tried on a PS5.
+
 ## 1.0.20
 
 What the 1.0.19 audit had found and left open, and tests for the fixes it shipped without. The wire format and the

@@ -145,6 +145,11 @@ typedef struct ava1_server_cfg {
      * control data frame is ignored. */
     const ava1_data_hooks_t *data;
     uint64_t caps; /* advertised in ServerInfo */
+    /* An RPC answered something other than OK. Many are ordinary ("no such folder", to an application that
+     * looks for one), so what is worth a log line is the application's to say: with this set the library
+     * prints nothing. `cause`: the answer's text, NUL-terminated and cut to 200 bytes. Runs on the RPC's
+     * worker thread with no server lock held, before the answer is sent. NULL = one line to stderr each. */
+    void (*on_rpc_fail)(uint16_t method, int status, const char *cause);
 } ava1_server_cfg_t;
 
 /* 0, or a negative errno. Waits up to 5 s for an earlier server's connections to end.
