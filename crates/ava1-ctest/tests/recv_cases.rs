@@ -133,3 +133,23 @@ fn a_log_that_cannot_be_read_now_is_kept() {
 fn a_duplicate_does_not_rewrite_a_file_being_synced() {
     case(23, "dup");
 }
+
+#[test]
+fn a_compaction_without_memory_keeps_the_longer_journal() {
+    case(24, "nomemcompact");
+}
+
+#[test]
+fn a_batch_the_sweep_queue_has_no_room_for_fails() {
+    case(25, "nomemqueue");
+}
+
+#[test]
+fn a_sweep_that_cannot_note_a_folder_is_tried_again() {
+    case(26, "nomemsweep");
+}
+
+#[test]
+fn files_of_failed_sweeps_keep_their_place() {
+    case(27, "sweepback");
+}

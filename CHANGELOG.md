@@ -3,6 +3,22 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## 1.0.23
+
+Files lost after a power cut when the receiver had been out of memory (C). The wire format and the journal are unchanged.
+Small files are first kept in a log and written back to the drive a little later. In four places a failed memory
+allocation made the receiver forget or skip that second step, while the files already counted as done:
+
+- Shortening the job's journal left out the files that only the log was sure to hold. The longer journal now stays.
+- Finished files that did not fit the list of files to write back were never written back. The job now fails and can be
+  run again.
+- Files put back on that list after a failed write-back could fall off it. Their place is now kept.
+- A folder could go unsynced although its files were recorded as safe. The write-back is now tried again. The same check
+  was added where a changed file list removes old files.
+
+For Rust applications with their own `Sink`: the documentation now says that a sink wrapping another one must forward
+every method, the ones with a default too.
+
 ## 1.0.22
 
 A second audit, of the C library and the Rust crate. Most fixes have a test that fails without them. The wire

@@ -28,6 +28,11 @@ use crate::wire::FrameMessage;
 
 /// Where a received job's bytes land. One implementation today (`LocalSink`); a relay
 /// and the zip sink implement their own.
+///
+/// A sink that wraps another must forward **every** method, the ones with a default too: a
+/// default answers for a sink that keeps nothing (`missing` misses no file, `discard_staged`
+/// removes none, `recover_log` finds none), so one left out compiles and silently turns that
+/// part of the inner sink off. Look for new ones at each update of this crate.
 pub trait Sink: Send + Sync {
     /// Called once with the manifest, before any data (create directories, decide staging).
     fn prepare(&self, m: &Manifest) -> io::Result<()>;

@@ -807,12 +807,13 @@ static uint64_t fnv(const char *s) {
  * keeps it only when kind, size and mtime are unchanged. Its outboard follows it to the new
  * id (two renames in the job directory, so no name is overwritten). A changed file that had
  * progress loses its old bytes and is marked in `changed` for a journaled reset. */
-/* Removes one of our own leftovers and remembers its folder for a sync. */
-static void drop_path(const char *p, int dir, ava1_dirent_t *d, uint32_t *nd) {
+/* Removes one of our own leftovers and remembers its folder for a sync (`nomem`: it could not). */
+static void drop_path(const char *p, int dir, ava1_dirent_t *d, uint32_t *nd, int *nomem) {
     char parent[AVA1_PATH_CAP];
     if (!p[0] || (dir ? rmdir(p) : unlink(p)) != 0) return;
     ava1_parent_of(p, parent, sizeof parent);
     if ((d[*nd].dir = strdup(parent)) != NULL) d[(*nd)++].id = 0;
+    else *nomem = 1;
 }
 
 static int remap(ava1_job_t *j, ava1_mstore_t *in, ava1_bits_t *changed) {
@@ -822,7 +823,7 @@ static int remap(ava1_job_t *j, ava1_mstore_t *in, ava1_bits_t *changed) {
     ava1_bits_t ndone, seen;
     ava1_dirent_t *d;
     char a[600], b[600], p[AVA1_PATH_CAP];
-    int rc, ours = j->staged && !(j->flags & AVA1_JF_SINGLE_FILE); /* the whole tree is ours */
+    int rc, nomem = 0, ours = j->staged && !(j->flags & AVA1_JF_SINGLE_FILE); /* the whole tree is ours */
     while (cap < 2u * j->m.n + 2u) cap *= 2;
     slot = calloc(cap, sizeof *slot);
     o2n = malloc(((size_t)j->m.n + 1) * sizeof *o2n);
@@ -887,7 +888,7 @@ static int remap(ava1_job_t *j, ava1_mstore_t *in, ava1_bits_t *changed) {
                 free_lf(j, o - 1, j->lf[o - 1]);
                 j->lf[o - 1] = NULL;
                 ava1_apply_path(j, o - 1, 1, p, sizeof p);
-                drop_path(p, 0, d, &nd);
+                drop_path(p, 0, d, &nd, &nomem);
                 if (ne->kind == AVA1_ENTRY_FILE) ava1_bits_set(changed, i);
             }
             break;
@@ -901,14 +902,14 @@ static int remap(ava1_job_t *j, ava1_mstore_t *in, ava1_bits_t *changed) {
         if (j->m.e[i].kind == AVA1_ENTRY_FILE) {
             /* Also without a state: a file written or preallocated just before a restart is in no journal. */
             ava1_apply_path(j, i, 1, p, sizeof p);
-            drop_path(p, 0, d, &nd);
+            drop_path(p, 0, d, &nd, &nomem);
             if (ours && ava1_bits_get(&j->done, i)) {
                 ava1_apply_path(j, i, 0, p, sizeof p);
-                drop_path(p, 0, d, &nd);
+                drop_path(p, 0, d, &nd, &nomem);
             }
         } else if (ours) {
             ava1_apply_path(j, i, 0, p, sizeof p);
-            drop_path(p, 1, d, &nd);
+            drop_path(p, 1, d, &nd, &nomem);
         }
     }
     /* Second step of the outboard renames; drop the outboards nobody carried. The states freed
@@ -929,6 +930,7 @@ static int remap(ava1_job_t *j, ava1_mstore_t *in, ava1_bits_t *changed) {
             (void)rename(a, b);
         }
     if ((d[nd].dir = strdup(j->dir)) != NULL) d[nd++].id = 0;
+    else nomem = 1;
     for (k = 0; k < nd;) { /* a folder removed itself needs no sync (its parent gets one) */
         struct stat st;
         if (lstat(d[k].dir, &st) == 0) {
@@ -963,7 +965,7 @@ static int remap(ava1_job_t *j, ava1_mstore_t *in, ava1_bits_t *changed) {
     j->done = ndone;
     ava1_lflist_rebuild(j); /* the files moved to new ids */
     pthread_mutex_unlock(&j->mu);
-    return rc ? -1 : 0;
+    return rc || nomem ? -1 : 0;
 }
 
 /* ---- prepare ----------------------------------------------------------------------- */
