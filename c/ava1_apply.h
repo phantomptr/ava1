@@ -110,6 +110,11 @@ void ava1_apply_finish_landed(ava1_job_t *j);
 #define AVA1_HOOK_SWEPT 11          /* a JnlSweep was appended (the files are durable in place) */
 #define AVA1_HOOK_RECOVER_READ 17   /* recovery is about to read a log record: ava1_apply_fault may fail the read (tests) */
 #define AVA1_HOOK_BATCH_ALLOC 13    /* a sync batch is about to allocate its work lists: a nonzero ava1_apply_fault is "out of memory" (tests) */
+#define AVA1_HOOK_LOG_ALLOC 18      /* the bookkeeping of files only the log holds needs memory: a nonzero ava1_apply_fault is
+                                     * "out of memory" (tests; the job mutex may be held). `id` says which: */
+#define AVA1_LOG_ALLOC_QUEUE 0u     /* the sweep queue grows */
+#define AVA1_LOG_ALLOC_COMPACT 1u   /* a compaction lists them */
+#define AVA1_LOG_ALLOC_SWEEP 2u     /* a sweep notes a folder to sync */
 #define AVA1_HOOK_PREALLOC 9        /* a part file is about to be preallocated (job mutex NOT held) */
 #define AVA1_HOOK_PREALLOC_REOPEN 15 /* a preallocated part file was synced and closed, and is about to be
                                        * opened again (job mutex NOT held); ava1_apply_fault may fail it (tests) */

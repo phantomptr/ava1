@@ -166,6 +166,7 @@ struct ava1_job {
     ava1_ploc_t *pend_loc;          /* parallel to pend_small */
     ava1_usw_t *usw;                /* queue of done files not yet swept, oldest first */
     uint32_t usw_head, usw_n, usw_cap;
+    uint32_t usw_held;              /* entries running sweeps took: usw_head never goes below this */
     _Atomic uint32_t unswept_n;             /* usw + the ones a sweep holds */
     uint64_t unswept_bytes;         /* pack bytes of files not yet swept (pending ones included) */
     int ub_excluded;                /* those bytes do not count against the cross-job cap (a sticky sweep error, a recovery pass) */

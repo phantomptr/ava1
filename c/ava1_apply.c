@@ -2224,27 +2224,34 @@ static int sweep_one(ava1_job_t *j, const ava1_usw_t *u) {
     return 0;
 }
 
+/* Room for `k` more files at the end of the sweep queue (caller holds j->mu): 0, or -1 out of memory. The
+ * entries running sweeps took keep their room in front of the head, so a failed sweep can always put them
+ * back: a done file missing from this queue would be missing from the next compacted journal too, and a
+ * recovery would no longer look for it in the log. */
+static int usw_reserve_locked(ava1_job_t *j, uint32_t k) {
+    uint32_t c = j->usw_cap ? j->usw_cap : 256;
+    ava1_usw_t *q;
+    if ((size_t)j->usw_head + j->usw_n + k <= j->usw_cap) return 0;
+    if (j->usw_head > j->usw_held) {
+        memmove(j->usw + j->usw_held, j->usw + j->usw_head, (size_t)j->usw_n * sizeof *j->usw);
+        j->usw_head = j->usw_held;
+    }
+    if ((size_t)j->usw_head + j->usw_n + k <= j->usw_cap) return 0;
+    while (c < (size_t)j->usw_head + j->usw_n + k) c *= 2;
+    if (ava1_apply_fault && ava1_apply_fault(j, AVA1_HOOK_LOG_ALLOC, AVA1_LOG_ALLOC_QUEUE)) return -1;
+    if (!(q = realloc(j->usw, (size_t)c * sizeof *q))) return -1;
+    j->usw = q;
+    j->usw_cap = c;
+    return 0;
+}
+
 /* Puts files a failed sweep took back at the front of the queue, so they are tried again (caller holds
- * j->mu). Grows the queue if the room in front of its head is gone. */
+ * j->mu). Their room is still there (usw_reserve_locked). */
 static void usw_push_front_locked(ava1_job_t *j, const ava1_usw_t *take, uint32_t k) {
-    if (j->usw_head >= k) {
-        j->usw_head -= k;
-        memcpy(j->usw + j->usw_head, take, (size_t)k * sizeof *take);
-        j->usw_n += k;
-        return;
-    }
-    if ((size_t)j->usw_n + k > j->usw_cap) {
-        uint32_t c = j->usw_cap ? j->usw_cap : 256;
-        ava1_usw_t *q;
-        while (c < j->usw_n + k) c *= 2;
-        if (!(q = realloc(j->usw, (size_t)c * sizeof *q))) return; /* cannot track them: the log still holds them */
-        j->usw = q;
-        j->usw_cap = c;
-    }
-    memmove(j->usw + k, j->usw + j->usw_head, (size_t)j->usw_n * sizeof *j->usw);
-    memcpy(j->usw, take, (size_t)k * sizeof *take);
-    j->usw_head = 0;
+    j->usw_head -= k;
     j->usw_n += k;
+    j->usw_held -= k;
+    memcpy(j->usw + j->usw_head, take, (size_t)k * sizeof *take);
 }
 
 #define SWEEP_FAIL_MAX 5u /* consecutive failures before the error is sticky and a running job fails */
@@ -2268,6 +2275,7 @@ static int sweep_step(ava1_job_t *j, int force) {
     }
     j->usw_head += k;
     j->usw_n -= k;
+    j->usw_held += k;
     if (k) j->sweeps_inflight++;
     pthread_mutex_unlock(&j->mu);
     if (!k) return 0;
@@ -2280,7 +2288,12 @@ static int sweep_step(ava1_job_t *j, int force) {
         if ((rc = sweep_one(j, &take[i])) != 0) break;
         ava1_apply_path(j, take[i].id, 0, p, sizeof p);
         parent_of(p, parent, sizeof parent);
-        if ((d[nd].dir = strdup(parent))) d[nd++].id = take[i].id;
+        if ((ava1_apply_fault && ava1_apply_fault(j, AVA1_HOOK_LOG_ALLOC, AVA1_LOG_ALLOC_SWEEP)) ||
+            !(d[nd].dir = strdup(parent))) {
+            rc = ENOMEM; /* its folder would go unsynced */
+            break;
+        }
+        d[nd++].id = take[i].id;
         ids[i] = take[i].id;
     }
     if (!rc && nd) {
@@ -2327,6 +2340,7 @@ static int sweep_step(ava1_job_t *j, int force) {
     if (!rc) {
         for (i = 0; i < k; i++) pack_unref_locked(j, take[i].seg, take[i].len);
         j->unswept_n -= k;
+        j->usw_held -= k;
         if (j->sweep_err) fprintf(stderr, "[ava1] job %02x%02x%02x%02x: sweeping works again\n", j->id[0], j->id[1], j->id[2], j->id[3]);
         j->sweep_fail_n = 0;
         j->sweep_err = 0;
@@ -2524,15 +2538,7 @@ int ava1_pack_recover(ava1_job_t *j, const ava1_bits_t *unswept, const ava1_pack
                     u.len = body + 8u;
                     u.t_ms = 0;
                     pthread_mutex_lock(&j->mu);
-                    if (j->usw_head + j->usw_n == j->usw_cap) {
-                        uint32_t c = j->usw_cap ? j->usw_cap * 2 : 256;
-                        ava1_usw_t *q = realloc(j->usw, (size_t)c * sizeof *q);
-                        if (q) {
-                            j->usw = q;
-                            j->usw_cap = c;
-                        }
-                    }
-                    if (j->usw_head + j->usw_n < j->usw_cap) {
+                    if (usw_reserve_locked(j, 1) == 0) {
                         j->usw[j->usw_head + j->usw_n++] = u;
                         j->psegs[seg].nusw++;
                         j->unswept_n++;
@@ -2930,6 +2936,14 @@ static void sync_batch(ava1_job_t *j) {
          * the large files' ranges and roots. The pack was fsynced above, so these records are the
          * proof for I1 (SPEC.md §15.7). */
         uint32_t g0 = 0, first = 1;
+        int room;
+        pthread_mutex_lock(&j->mu); /* before the journal calls them done: only this thread adds to the queue */
+        room = usw_reserve_locked(j, n_small);
+        pthread_mutex_unlock(&j->mu);
+        if (room != 0) {
+            ava1_apply_fail(j, AVA1_ERR_IO, "out of memory in a sync batch", ENOMEM, 0);
+            goto out;
+        }
         ava1_file_run_t *gr = malloc(((size_t)n_small + 1u) * sizeof *gr);
         uint32_t *gids = malloc(((size_t)n_small + 1u) * sizeof *gids);
         if (!gr || !gids) {
@@ -2993,30 +3007,13 @@ static void sync_batch(ava1_job_t *j) {
         }
         if (logmode) { /* done, but only durable through the log until the sweep reaches it */
             ava1_usw_t u;
-            if (j->usw_head + j->usw_n == j->usw_cap) {
-                if (j->usw_head) {
-                    memmove(j->usw, j->usw + j->usw_head, (size_t)j->usw_n * sizeof *j->usw);
-                    j->usw_head = 0;
-                } else {
-                    uint32_t c = j->usw_cap ? j->usw_cap * 2 : 256;
-                    ava1_usw_t *q = realloc(j->usw, (size_t)c * sizeof *q);
-                    if (q) {
-                        j->usw = q;
-                        j->usw_cap = c;
-                    }
-                }
-            }
             u.id = ids[i];
             u.seg = ploc[i].seg;
             u.off = ploc[i].off;
             u.len = ploc[i].len;
             u.t_ms = ava1_mono_ms();
-            if (j->usw_head + j->usw_n < j->usw_cap) {
-                j->usw[j->usw_head + j->usw_n++] = u;
-                j->unswept_n++;
-            } else {
-                pack_unref_locked(j, u.seg, u.len); /* cannot track it: it is swept at once below */
-            }
+            j->usw[j->usw_head + j->usw_n++] = u; /* its room was reserved before the journal */
+            j->unswept_n++;
         }
     }
     for (i = 0; i < ng; i++) {
@@ -3119,7 +3116,7 @@ int ava1_apply_compact(ava1_job_t *j) {
     ava1_jnl_snapshot_t s;
     ava1_w_t ow, fw, rw, tw, sw;
     size_t nr = 0, cap;
-    uint32_t *snap, nsnap, k;
+    uint32_t *snap, nsnap, k, *uids;
     uint8_t ob[1200], *fb, *rb, *tb, *sb, *ub, *sg;
     size_t extra;
     int rc = -1;
@@ -3169,7 +3166,11 @@ int ava1_apply_compact(ava1_job_t *j) {
     sb = malloc(cap + 32u * nr + 48u * (size_t)j->m.n + 64 + extra);
     ub = malloc(24u * (size_t)j->usw_n + 16u);
     sg = malloc(64u * (size_t)j->npsegs + 16u);
-    if (fb && rb && tb && sb && ub && sg) {
+    uids = ava1_apply_fault && ava1_apply_fault(j, AVA1_HOOK_LOG_ALLOC, AVA1_LOG_ALLOC_COMPACT)
+               ? NULL
+               : malloc(((size_t)j->usw_n + 1u) * sizeof *uids);
+    /* All of it or nothing: a snapshot without the files only the log holds would lose them. */
+    if (fb && rb && tb && sb && ub && sg && uids) {
         ava1_w_init(&fw, fb, cap);
         ava1_w_init(&rw, rb, 32u * nr + 8);
         ava1_w_init(&tw, tb, 48u * (size_t)j->m.n + 8);
@@ -3197,67 +3198,64 @@ int ava1_apply_compact(ava1_job_t *j) {
         memset(&s, 0, sizeof s);
         if (j->usw_n) {
             ava1_w_t uw, pw;
-            uint32_t *uids = malloc((size_t)j->usw_n * sizeof *uids), n, nrun = 0, sidx;
+            uint32_t n, nrun = 0, sidx;
             ava1_file_run_t run = { 0, 0 };
-            if (uids) {
-                for (n = 0; n < j->usw_n; n++) uids[n] = j->usw[j->usw_head + n].id;
-                qsort(uids, j->usw_n, sizeof *uids, u32cmp);
-                ava1_w_init(&uw, ub, 24u * (size_t)j->usw_n + 16u);
-                for (n = 0; n < j->usw_n; n++) {
-                    if (nrun && run.first + run.count == uids[n]) {
-                        run.count++;
-                        continue;
-                    }
-                    if (nrun) (void)ava1_file_run_append(&uw, &run);
-                    run.first = uids[n];
-                    run.count = 1;
-                    nrun++;
+            for (n = 0; n < j->usw_n; n++) uids[n] = j->usw[j->usw_head + n].id;
+            qsort(uids, j->usw_n, sizeof *uids, u32cmp);
+            ava1_w_init(&uw, ub, 24u * (size_t)j->usw_n + 16u);
+            for (n = 0; n < j->usw_n; n++) {
+                if (nrun && run.first + run.count == uids[n]) {
+                    run.count++;
+                    continue;
                 }
                 if (nrun) (void)ava1_file_run_append(&uw, &run);
-                s.has_unswept = 1;
-                s.unswept = ub;
-                s.unswept_len = (uint32_t)uw.len;
-                ava1_w_init(&pw, sg, 64u * (size_t)j->npsegs + 16u);
-                for (sidx = 0; sidx < j->npsegs; sidx++) { /* one ref per segment: the span of its unswept records */
-                    ava1_pack_ref_t ref;
-                    int any = 0;
-                    memset(&ref, 0, sizeof ref);
-                    for (n = 0; n < j->usw_n; n++) {
-                        const ava1_usw_t *u = &j->usw[j->usw_head + n];
-                        uint32_t last;
-                        if (u->seg != sidx) continue;
-                        if (!any) {
-                            ref.segment = sidx;
-                            ref.offset = u->off;
-                            ref.len = u->off + u->len;
-                            ref.first_file = last = u->id;
-                            ref.count = 1;
-                            any = 1;
-                            (void)last;
-                        } else {
-                            uint64_t end = ref.len, uend = u->off + u->len;
-                            uint32_t hi = ref.first_file + ref.count - 1;
-                            if (u->off < ref.offset) ref.offset = u->off;
-                            if (uend > end) end = uend;
-                            ref.len = end;
-                            if (u->id < ref.first_file) {
-                                ref.count += ref.first_file - u->id;
-                                ref.first_file = u->id;
-                            } else if (u->id > hi) {
-                                ref.count += u->id - hi;
-                            }
+                run.first = uids[n];
+                run.count = 1;
+                nrun++;
+            }
+            if (nrun) (void)ava1_file_run_append(&uw, &run);
+            s.has_unswept = 1;
+            s.unswept = ub;
+            s.unswept_len = (uint32_t)uw.len;
+            ava1_w_init(&pw, sg, 64u * (size_t)j->npsegs + 16u);
+            for (sidx = 0; sidx < j->npsegs; sidx++) { /* one ref per segment: the span of its unswept records */
+                ava1_pack_ref_t ref;
+                int any = 0;
+                memset(&ref, 0, sizeof ref);
+                for (n = 0; n < j->usw_n; n++) {
+                    const ava1_usw_t *u = &j->usw[j->usw_head + n];
+                    uint32_t last;
+                    if (u->seg != sidx) continue;
+                    if (!any) {
+                        ref.segment = sidx;
+                        ref.offset = u->off;
+                        ref.len = u->off + u->len;
+                        ref.first_file = last = u->id;
+                        ref.count = 1;
+                        any = 1;
+                        (void)last;
+                    } else {
+                        uint64_t end = ref.len, uend = u->off + u->len;
+                        uint32_t hi = ref.first_file + ref.count - 1;
+                        if (u->off < ref.offset) ref.offset = u->off;
+                        if (uend > end) end = uend;
+                        ref.len = end;
+                        if (u->id < ref.first_file) {
+                            ref.count += ref.first_file - u->id;
+                            ref.first_file = u->id;
+                        } else if (u->id > hi) {
+                            ref.count += u->id - hi;
                         }
                     }
-                    if (any) {
-                        ref.len -= ref.offset; /* len held the end until here */
-                        (void)ava1_pack_ref_append(&pw, &ref);
-                    }
                 }
-                s.has_segments = 1;
-                s.segments = sg;
-                s.segments_len = (uint32_t)pw.len;
+                if (any) {
+                    ref.len -= ref.offset; /* len held the end until here */
+                    (void)ava1_pack_ref_append(&pw, &ref);
+                }
             }
-            free(uids);
+            s.has_segments = 1;
+            s.segments = sg;
+            s.segments_len = (uint32_t)pw.len;
         }
         s.done = fb;
         s.done_len = (uint32_t)fw.len;
@@ -3277,6 +3275,7 @@ int ava1_apply_compact(ava1_job_t *j) {
     free(sb);
     free(ub);
     free(sg);
+    free(uids);
     return rc;
 }
 

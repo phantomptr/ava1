@@ -30,6 +30,9 @@ static int fail_sweep_of = -2; /* file id whose sweep fails; -1 every file; -2 n
 static int slow_no_space;      /* a preallocation takes a while and then finds the drive full */
 static int fail_landing_sync;  /* syncing the parent of a finished folder fails */
 static int fail_log_read;      /* recovery cannot read the log */
+static int no_memory_for = -1; /* AVA1_LOG_ALLOC_*: that allocation fails; -1 none */
+static int hold_sweeps;        /* a sweep waits at its first file, and then fails */
+static int sweeps_held;
 #define A_FOLDER 77            /* an ent_t of this mtime is a folder */
 
 #define GET(v) __atomic_load_n(&(v), __ATOMIC_SEQ_CST)
@@ -59,6 +62,12 @@ static void emit(ava1_job_t *j, uint8_t type, uint8_t flags, const uint8_t *b, s
 static int fault(ava1_job_t *j, int point, uint32_t id) {
     int f = GET(fail_sweep_of);
     (void)j;
+    if (point == AVA1_HOOK_LOG_ALLOC && GET(no_memory_for) == (int)id) return ENOMEM;
+    if (point == AVA1_HOOK_SWEEP_FILE && GET(hold_sweeps)) {
+        __atomic_add_fetch(&sweeps_held, 1, __ATOMIC_SEQ_CST);
+        while (GET(hold_sweeps)) ava1_platform_sleep_ms(5);
+        return EIO;
+    }
     if (point == AVA1_HOOK_SWEEP_FILE && (f == -1 || f == (int)id)) return EIO;
     if (point == AVA1_HOOK_DIR_SYNCED && id == UINT32_MAX && GET(fail_landing_sync)) return EIO;
     if (point == AVA1_HOOK_RECOVER_READ && GET(fail_log_read)) return EIO;
@@ -841,6 +850,106 @@ static const char *a_duplicate_does_not_rewrite_a_file_being_synced(void) {
     return NULL;
 }
 
+/* b and c are done and only the log is sure to hold them; the job goes on (d is still to come). */
+static const ent_t BCD[3] = { { "b", 4000, 5 }, { "c", 4000, 5 }, { "d", 4000, 5 } };
+static const char *a_compaction_without_memory_keeps_the_longer_journal(void) {
+    char p[600];
+    ava1_job_t *j;
+    int rc;
+    (void)mkdir(root, 0755);
+    TRY(offer(BCD, 3, &j));
+    send_small(j, 0, 'B', 4000);
+    send_small(j, 1, 'C', 4000);
+    WAIT(j->files_done == 2, 30000);
+    CHECK(j->unswept_n == 2);
+    SET(no_memory_for, AVA1_LOG_ALLOC_COMPACT);
+    rc = ava1_apply_compact(j);
+    SET(no_memory_for, -1);
+    ava1_job_put(j);
+    ava1_data_stop();
+    snprintf(p, sizeof p, "%s/b", root);
+    CHECK(truncate(p, 0) == 0); /* the power cut took its pages */
+    restart();
+    WAIT(is_file("b", 'B', 4000), 5000); /* made again from the log */
+    CHECK(is_file("c", 'C', 4000));
+    CHECK(rc != 0);
+    return NULL;
+}
+
+/* A file nobody would sweep is never called done. */
+static const char *a_batch_the_sweep_queue_has_no_room_for_fails(void) {
+    ava1_job_t *j;
+    (void)mkdir(root, 0755);
+    TRY(offer(BC, 2, &j));
+    SET(no_memory_for, AVA1_LOG_ALLOC_QUEUE);
+    send_small(j, 0, 'B', 4000);
+    send_small(j, 1, 'C', 4000);
+    WAIT(GET(n_dones), 30000);
+    CHECK(GET(done_status) != AVA1_STATUS_OK);
+    SET(no_memory_for, -1);
+    ava1_job_put(j);
+    ava1_data_stop();
+    restart();
+    counts_reset();
+    TRY(offer(BC, 2, &j)); /* and the next run finishes it */
+    send_small(j, 0, 'B', 4000);
+    send_small(j, 1, 'C', 4000);
+    WAIT(GET(n_dones), 30000);
+    CHECK(GET(done_status) == AVA1_STATUS_OK && is_file("b", 'B', 4000) && is_file("c", 'C', 4000));
+    ava1_job_put(j);
+    return NULL;
+}
+
+static const char *a_sweep_that_cannot_note_a_folder_is_tried_again(void) {
+    ava1_job_t *j;
+    (void)mkdir(root, 0755);
+    TRY(offer(BC, 2, &j));
+    SET(no_memory_for, AVA1_LOG_ALLOC_SWEEP);
+    send_small(j, 0, 'B', 4000);
+    send_small(j, 1, 'C', 4000);
+    WAIT(GET(n_dones), 30000);
+    ava1_platform_sleep_ms(500);
+    CHECK(j->unswept_n == 2 && has_log()); /* their folder was not synced */
+    SET(no_memory_for, -1);
+    WAIT(j->settled, 30000);
+    CHECK(!has_log() && is_file("b", 'B', 4000) && is_file("c", 'C', 4000));
+    ava1_job_put(j);
+    return NULL;
+}
+
+/* Sweeps hold files while the queue behind them grows past its first size, then fail: all go back. */
+#define MANY 700
+static const char *files_of_failed_sweeps_keep_their_place(void) {
+    static char names[MANY][8];
+    static ent_t e[MANY];
+    ava1_job_t *j;
+    uint32_t i;
+    (void)mkdir(root, 0755);
+    for (i = 0; i < MANY; i++) {
+        snprintf(names[i], sizeof names[i], "f%03u", i);
+        e[i].path = names[i];
+        e[i].size = 100;
+        e[i].mtime = 5;
+    }
+    TRY(offer(e, MANY, &j));
+    SET(sweeps_held, 0);
+    SET(hold_sweeps, 1);
+    for (i = 0; i < 100; i++) send_small(j, i, (char)('A' + i % 26), 100);
+    WAIT(GET(sweeps_held), 30000);
+    for (; i < MANY - 1; i++) send_small(j, i, (char)('A' + i % 26), 100);
+    WAIT(j->files_done == MANY - 1, 30000);
+    CHECK(j->unswept_n == MANY - 1 && j->usw_held && j->usw_cap > 256);
+    SET(hold_sweeps, 0);
+    send_small(j, i, (char)('A' + i % 26), 100);
+    WAIT(GET(n_dones), 30000);
+    CHECK(GET(done_status) == AVA1_STATUS_OK);
+    WAIT(j->settled, 30000);
+    CHECK(!j->usw_n && !j->unswept_n && !j->usw_held && !has_log());
+    for (i = 0; i < MANY; i++) CHECK(is_file(names[i], (char)('A' + i % 26), 100));
+    ava1_job_put(j);
+    return NULL;
+}
+
 const char *ava1_test_recv_case(int n, const char *base) {
     static const char *(*const cases[])(void) = {
         recovery_keeps_the_log,
@@ -867,6 +976,10 @@ const char *ava1_test_recv_case(int n, const char *base) {
         a_folder_that_became_a_file,
         a_log_that_cannot_be_read_now_is_kept,
         a_duplicate_does_not_rewrite_a_file_being_synced,
+        a_compaction_without_memory_keeps_the_longer_journal,
+        a_batch_the_sweep_queue_has_no_room_for_fails,
+        a_sweep_that_cannot_note_a_folder_is_tried_again,
+        files_of_failed_sweeps_keep_their_place,
     };
     int (*was)(ava1_job_t *, int, uint32_t) = ava1_apply_fault;
     const char *r;
@@ -879,7 +992,7 @@ const char *ava1_test_recv_case(int n, const char *base) {
     cfg.may_read = may_read;
     cfg.same_device = same;
     cfg.sweep_age_ms = n == 3 ? 600000 : 60000;
-    if (n == 4 || (n >= 7 && n <= 13)) cfg.sweep_age_ms = 0;
+    if (n == 4 || (n >= 7 && n <= 13) || n == 27) cfg.sweep_age_ms = 0;
     if (n == 14) cfg.budget = 8u << 20;
     if (n == 15) cfg.park_ms = 300000;
     if (n == 19 || n == 23) cfg.log_small = AVA1_LOG_SMALL_OFF;
@@ -889,6 +1002,8 @@ const char *ava1_test_recv_case(int n, const char *base) {
     SET(slow_no_space, 0);
     SET(fail_landing_sync, 0);
     SET(fail_log_read, 0);
+    SET(no_memory_for, -1);
+    SET(hold_sweeps, 0);
     SET(ava1_apply_hold_batches, 0);
     counts_reset();
     ava1_apply_fault = fault;
@@ -898,6 +1013,8 @@ const char *ava1_test_recv_case(int n, const char *base) {
     SET(slow_no_space, 0);
     SET(fail_landing_sync, 0);
     SET(fail_log_read, 0);
+    SET(no_memory_for, -1);
+    SET(hold_sweeps, 0);
     SET(ava1_apply_hold_batches, 0);
     ava1_data_stop();
     SET(ava1_data_test_fd_budget, 0);
