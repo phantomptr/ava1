@@ -4028,53 +4028,84 @@ mod tests {
         // after the first acknowledgement injects the malformed Received.
         let lane_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ls = lane_seen.clone();
+        // One task per connection: `recv` in a `select!` loses the part of a frame it has
+        // read when the other arm wins.
+        let peer_w = Arc::new(tokio::sync::Mutex::new(FrameWriter::new(cbw)));
+        let control_w = peer_w.clone();
         tokio::spawn(async move {
             let mut peer = FrameReader::new(cbr);
             peer.set_max_body(crate::frame::MAX_BODY);
+            loop {
+                match peer.recv().await {
+                    Ok(f) if f.ty == JobOpen::TYPE => {
+                        let open: JobOpen = f.decode().unwrap();
+                        control_w
+                            .lock()
+                            .await
+                            .send_msg(
+                                0,
+                                &JobOpenAck {
+                                    job_id: open.job_id,
+                                    status: 0,
+                                    credit: 64 << 20,
+                                    staged: 1,
+                                    workers: 4,
+                                    message: None,
+                                },
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    Ok(f) if f.ty == ManifestEnd::TYPE => {
+                        control_w
+                            .lock()
+                            .await
+                            .send_msg(
+                                0,
+                                &JobMap {
+                                    job_id: job,
+                                    status: 0,
+                                    last: 1,
+                                    done: vec![],
+                                    partial: vec![],
+                                    message: None,
+                                    held: None,
+                                },
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    Ok(_) => {}
+                    Err(_) => return,
+                }
+            }
+        });
+        tokio::spawn(async move {
             let mut lane_peer = FrameReader::new(lbr);
             lane_peer.set_max_body(crate::frame::MAX_BODY);
-            let mut peer_w = FrameWriter::new(cbw);
             loop {
-                tokio::select! {
-                    f = peer.recv() => match f {
-                        Ok(f) if f.ty == JobOpen::TYPE => {
-                            let open: JobOpen = f.decode().unwrap();
-                            peer_w.send_msg(0, &JobOpenAck {
-                                job_id: open.job_id,
-                                status: 0,
-                                credit: 64 << 20,
-                                staged: 1,
-                                workers: 4,
-                                message: None,
-                            }).await.unwrap();
+                match lane_peer.recv().await {
+                    Ok(f) if is_data_type(f.ty) => {
+                        let n = ls.fetch_add(1, Ordering::Relaxed);
+                        let mut peer_w = peer_w.lock().await;
+                        let _ = peer_w
+                            .send_msg(
+                                0,
+                                &Received {
+                                    job_id: job,
+                                    lane: 1,
+                                    seq: f.channel,
+                                },
+                            )
+                            .await;
+                        if n == 0 {
+                            // The first chunk is acknowledged; now the injected error: a
+                            // Received whose body is just the job id (its decode fails).
+                            peer_w.send(Received::TYPE, 0, &job).await.unwrap();
                         }
-                        Ok(f) if f.ty == ManifestEnd::TYPE => {
-                            peer_w.send_msg(0, &JobMap {
-                                job_id: job,
-                                status: 0,
-                                last: 1,
-                                done: vec![],
-                                partial: vec![],
-                                message: None,
-                                held: None,
-                            }).await.unwrap();
-                        }
-                        Ok(_) => {}
-                        Err(_) => return,
-                    },
-                    f = lane_peer.recv() => match f {
-                        Ok(f) if is_data_type(f.ty) => {
-                            let n = ls.fetch_add(1, Ordering::Relaxed);
-                            let _ = peer_w.send_msg(0, &Received { job_id: job, lane: 1, seq: f.channel }).await;
-                            if n == 0 {
-                                // The first chunk is acknowledged; now the injected error: a
-                                // Received whose body is just the job id (its decode fails).
-                                peer_w.send(Received::TYPE, 0, &job).await.unwrap();
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(_) => return,
-                    },
+                    }
+                    Ok(_) => {}
+                    Err(_) => return,
                 }
             }
         });
@@ -4904,15 +4935,25 @@ mod tests {
         // frame into Received + Credit (what the C receiver does on apply), and ends
         // the job once the received ranges cover the file (re-sent frames overlap).
         tokio::spawn(async move {
-            let mut peer = FrameReader::new(cbr);
-            peer.set_max_body(crate::frame::MAX_BODY);
+            // Read by a task of its own: `recv` in a `select!` loses the part of a frame it
+            // has read when the other arm wins.
+            let (peer_tx, mut peer_rx) = mpsc::channel(1);
+            tokio::spawn(async move {
+                let mut peer = FrameReader::new(cbr);
+                peer.set_max_body(crate::frame::MAX_BODY);
+                while let Ok(f) = peer.recv().await {
+                    if peer_tx.send(f).await.is_err() {
+                        return;
+                    }
+                }
+            });
             let mut peer_w = FrameWriter::new(cbw);
             let (mut manifest_bytes, mut manifest_files) = (0u64, 0u32);
             let mut covered = RangeSet::new();
             loop {
                 tokio::select! {
-                    f = peer.recv() => match f {
-                        Ok(f) if f.ty == JobOpen::TYPE => {
+                    f = peer_rx.recv() => match f {
+                        Some(f) if f.ty == JobOpen::TYPE => {
                             let open: JobOpen = f.decode().unwrap();
                             peer_w.send_msg(0, &JobOpenAck {
                                 job_id: open.job_id,
@@ -4923,7 +4964,7 @@ mod tests {
                                 message: None,
                             }).await.unwrap();
                         }
-                        Ok(f) if f.ty == ManifestEnd::TYPE => {
+                        Some(f) if f.ty == ManifestEnd::TYPE => {
                             let me: ManifestEnd = f.decode().unwrap();
                             manifest_bytes = me.bytes;
                             manifest_files = me.files;
@@ -4937,8 +4978,8 @@ mod tests {
                                 held: None,
                             }).await.unwrap();
                         }
-                        Ok(_) => {}
-                        Err(_) => return,
+                        Some(_) => {}
+                        None => return,
                     },
                     ack = ack_rx.recv() => match ack {
                         Some((seq, len, _file_id, offset, data_len)) => {
