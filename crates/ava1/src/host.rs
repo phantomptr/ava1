@@ -128,9 +128,21 @@ impl JobHost for FolderHost {
             match open.kind {
                 gen::JOB_UPLOAD => {
                     let single = open.flags & gen::JF_SINGLE_FILE != 0;
-                    if !bind_peer(&jobs, &open.job_id, &peer) {
-                        let why = "this job belongs to another device";
-                        return refuse_open(&link, gen::ERR_UNKNOWN_JOB, why).await;
+                    // Its part file would be written beside the folder: outside the share, for the share itself.
+                    if single && (open.root.is_empty() || path.is_dir()) {
+                        let why = "a folder is there, not a file";
+                        return refuse_open(&link, gen::ERR_PROTOCOL, why).await;
+                    }
+                    match bind_peer(&jobs, &open.job_id, &peer) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let why = "this job belongs to another device";
+                            return refuse_open(&link, gen::ERR_UNKNOWN_JOB, why).await;
+                        }
+                        Err(e) => {
+                            let why = format!("the job's folder cannot be written: {e}");
+                            return refuse_open(&link, gen::ERR_IO, &why).await;
+                        }
                     }
                     let Some(_writing) = Writing::claim(&path, open.job_id) else {
                         let why = "another transfer is writing to this destination";
@@ -199,16 +211,26 @@ impl JobHost for FolderHost {
 /// key may resume it). Written once, when the job directory first exists.
 const PEER_FILE: &str = "peer";
 
-/// False when the job is another key's.
-fn bind_peer(jobs: &Path, job: &[u8; 16], peer: &[u8; 32]) -> bool {
+/// False when the job is another key's. A file that is no key (cut short by a full drive or a power cut)
+/// names nobody. Written whole or not at all.
+fn bind_peer(jobs: &Path, job: &[u8; 16], peer: &[u8; 32]) -> std::io::Result<bool> {
     let dir = journal::job_dir(jobs, job);
-    if let Ok(owner) = std::fs::read(dir.join(PEER_FILE)) {
-        return owner.as_slice() == peer;
+    let file = dir.join(PEER_FILE);
+    match std::fs::read(&file) {
+        Ok(owner) if owner.len() == peer.len() => return Ok(owner.as_slice() == peer),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
-    if std::fs::create_dir_all(&dir).is_ok() {
-        let _ = std::fs::write(dir.join(PEER_FILE), peer);
-    }
-    true
+    std::fs::create_dir_all(&dir)?;
+    let tmp = dir.join("peer.tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    std::io::Write::write_all(&mut f, peer)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, &file)?;
+    journal::sync_dir(&dir)?;
+    Ok(true)
 }
 
 /// SPEC.md §11.5: `Resume` for a parked upload of this peer whose stored manifest hashes to
@@ -238,7 +260,7 @@ async fn answer_resume(
         if m.hash() != r.manifest_hash {
             return None;
         }
-        let (_, recs) = Journal::open(&dir).ok()?;
+        let recs = Journal::read(&dir).ok()?; // the run it replaces may still be writing it
         let mut st = State::default();
         for rec in &recs {
             st.apply(rec);

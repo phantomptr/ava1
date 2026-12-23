@@ -145,6 +145,40 @@ async fn the_c_server_allows_eight_calls_in_flight_and_answers_the_ninth_busy() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_call_made_after_a_reply_is_never_the_ninth() {
+    // SPEC.md §7.4: the slot is free before the reply is sent. Eight callers, each with one call at a time.
+    let d = dir("slotfree");
+    let (me, peers) = paired_client(&d.join("peers"));
+    let srv = CServer::start(SECRET, &d.join("peers"), 0, 1000, 10_000, 5000);
+    let s = Arc::new(
+        connect(&srv.addr(), me, peers, "laptop", Timing::default())
+            .await
+            .unwrap(),
+    );
+    let until = Instant::now() + Duration::from_secs(3);
+    let mut callers = Vec::new();
+    for _ in 0..8 {
+        let s = s.clone();
+        callers.push(tokio::spawn(async move {
+            let (mut calls, mut busy) = (0u32, 0u32);
+            while Instant::now() < until {
+                let r = s.rpc(gen::METHOD_NODE_INFO, &[]).await.unwrap();
+                calls += 1;
+                busy += u32::from(r.status == gen::ERR_BUSY);
+            }
+            (calls, busy)
+        }));
+    }
+    let (mut calls, mut busy) = (0, 0);
+    for c in callers {
+        let (n, b) = c.await.unwrap();
+        calls += n;
+        busy += b;
+    }
+    assert_eq!(busy, 0, "of {calls} calls");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_c_server_replies_up_to_256_kib_and_never_clips_a_larger_claim() {
     // SPEC.md §7.4: RPC_OUT_MAX is 256 KiB; a handler claiming more is ERR_INTERNAL with a cause.
     let d = dir("replycap");

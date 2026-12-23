@@ -190,7 +190,7 @@ impl PeerStore {
 }
 
 /// One line, no control characters, at most 63 bytes on a char boundary.
-fn clean_name(n: &str) -> String {
+pub(crate) fn clean_name(n: &str) -> String {
     let mut s = String::new();
     for c in n.chars().map(|c| if c.is_control() { ' ' } else { c }) {
         if s.len() + c.len_utf8() > 63 {

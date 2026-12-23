@@ -53,6 +53,8 @@ fn records_must_name_a_struct() {
         "[[struct]]\nname = \"S\"\n[[message]]\nname = \"A\"\ntype = 1\nfields = [{ name = \"r\", ty = \"u8\", of = \"S\" }]\n",
         // a struct that lists itself
         "[[struct]]\nname = \"S\"\nfields = [{ name = \"r\", ty = \"records\", of = \"S\" }]\n",
+        // two structs that list each other
+        "[[struct]]\nname = \"S\"\nfields = [{ name = \"r\", ty = \"records\", of = \"T\" }]\n[[struct]]\nname = \"T\"\nfields = [{ name = \"r\", ty = \"records\", of = \"S\" }]\n",
         // records in ext
         "[[struct]]\nname = \"S\"\n[[message]]\nname = \"A\"\ntype = 1\next = [{ tag = 1, name = \"r\", ty = \"records\" }]\n",
         // a field whose name is a C member the records field generates

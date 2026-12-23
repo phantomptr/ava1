@@ -516,14 +516,17 @@ probe replies), is an example of an application profile: `protocol/ps5upload-ava
 `MGMT_METHODS.md` in the ps5upload repository.
 
 7.4 RPC limits. A session has at most **8** requests in flight; the ninth answers `ERR_BUSY`
-(earlier drafts said 4). A request body is at most **56 KiB** and a reply body at most **256 KiB**,
+(earlier drafts said 4). A request stops counting before its reply is sent, so a client that has
+read a reply can call again at once. A request body is at most **56 KiB** and a reply body at most **256 KiB**,
 both enforced by the server (`RPC_REQUEST_MAX`, `RPC_REPLY_MAX`): a larger request answers
 `ERR_PROTOCOL` with the cause `request exceeds the 56 KiB RPC cap` and the session continues; a
 handler that returns more than 256 KiB is answered `ERR_INTERNAL` with the cause `reply exceeds the
 256 KiB RPC cap` rather than clipped. The control connection's frame cap is 64 KiB while a session
 is being set up; once the handshake is done the client accepts replies up to
 `RPC_REPLY_MAX + RPC_FRAME_SLACK` (1 KiB for status, length, extension count and the AEAD tag). The
-worst case per session is 8 × 256 KiB = 2 MiB of reply buffers on the node (heap, per call). A
+worst case per session on the C node is 9 × 256 KiB of reply buffers (heap, per call): 8 calls and the
+reply being sent. The Rust node also queues replies the peer has not read, at most 64, until the link is
+ended as stalled. A
 method whose reply can exceed the cap takes `offset` and `limit` and sets `more`; no method may
 return a larger body. A method whose payload is larger than one request or one reply (a file read or
 written in pieces) is defined as a sequence of bounded calls, each within these caps.
@@ -680,6 +683,12 @@ receiver file of the right size, but is correct without an mtime; the sender nev
 an mtime. A client's "safe" resume mode should always use `verify`. The known weakness of
 `skip-existing`: a file whose content changed but whose size and mtime did not is skipped.
 A directory's mtime is the source's own (0 when unknown) and is ignored by both policies.
+
+`verify` compares when a job starts. A resume of the same manifest keeps the files the job has finished: a
+source without mtimes that may have changed since is resumed with `JF_REVERIFY` (§11.5), which has them
+hashed again. A sender that keeps group hashes between runs keeps with them the root they belong to, and
+drops them when the manifest names another. A source file that grows while the job runs is sent at its
+listed size, its first bytes as they are when read; one that shrinks fails the job.
 
 11.5 A `JobOpen` for a job the receiver already knows is a resume: the receiver matches
 the new manifest against its stored one by path, keeps the progress of entries whose

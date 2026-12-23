@@ -393,6 +393,20 @@ pub fn parse(src: &str) -> Result<Schema, String> {
             ));
         }
     }
+    // A struct inside itself, however far down: its decoder would recurse as deep as the input says.
+    for st in &s.structs {
+        let (mut seen, mut next) = (HashSet::new(), vec![st]);
+        while let Some(m) = next.pop() {
+            for of in m.fields.iter().filter_map(|f| f.of.as_deref()) {
+                if of == st.name {
+                    return Err(format!("{}: its records contain it again", st.name));
+                }
+                if seen.insert(of) {
+                    next.extend(s.structs.iter().filter(|x| x.name == of));
+                }
+            }
+        }
+    }
     let mut types = HashSet::new();
     for m in &s.messages {
         let t = m

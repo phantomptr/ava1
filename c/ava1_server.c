@@ -54,6 +54,7 @@ static const uint8_t PROLOGUE[] = { 'A', 'V', 'A', '1', ' ', 'v', '1' };
 /* A connection shared by its reader thread and any RPC workers: freed by the last. */
 typedef struct {
     ava1_conn_t io;
+    pthread_mutex_t reply_mu; /* one RPC worker at a time sends its reply; taken before mu */
     int refs;    /* under mu */
     uint32_t ip; /* source address (network order), for the per-address limit */
     int ip_held; /* under mu: still counted against ip (given back early on supersede) */
@@ -480,6 +481,7 @@ static void conn_put(conn_t *k) {
      * reference has shut the socket down first (conn_main, supersede_locked), so the
      * join is bounded. */
     ava1_conn_destroy(&k->io);
+    pthread_mutex_destroy(&k->reply_mu);
     close(k->io.fd);
     crypto_wipe(k, sizeof *k);
     free(k);
@@ -1126,16 +1128,27 @@ static void *rpc_worker(void *arg) {
     } else if (status != AVA1_STATUS_OK)
         fprintf(stderr, "[ava1] rpc method %u -> status %d, %zu byte cause: %.*s\n", (unsigned)j->method, status, out_len,
                 (int)(out_len > 200 ? 200 : out_len), out ? (const char *)out : "");
-    (void)send_status(&j->k->io, j->ch, (uint16_t)status, out, out_len); /* an error carries its cause as UTF-8 text */
+    /* The slot is free before the reply leaves: a peer that has read it may call again at once, and that
+     * call is not a ninth. Only for the worker whose turn it is to send: the others keep their slots, so a
+     * peer that does not read its replies holds at most RPC_WORKERS + 1 workers. */
+    pthread_mutex_lock(&j->k->reply_mu);
     pthread_mutex_lock(&mu);
     if (sess_is_locked(j->idx, j->sid)) S.sessions[j->idx].rpc_inflight--;
     pthread_mutex_unlock(&mu);
+    (void)send_status(&j->k->io, j->ch, (uint16_t)status, out, out_len); /* an error carries its cause as UTF-8 text */
+    pthread_mutex_unlock(&j->k->reply_mu);
     free(out);
     free(j->body);
     conn_put(j->k);
     free(j);
     __atomic_sub_fetch(&g_rpc_running, 1, __ATOMIC_SEQ_CST);
     return NULL;
+}
+
+/* Caller holds mu. */
+static void open_pairing_locked(uint32_t seconds) {
+    ava1_pl_reset(&S.pl);
+    S.pairing_until_ms = now_ms() + (uint64_t)seconds * 1000u;
 }
 
 /* Answers on the reader only what is instant (refusals, pairing.open); everything
@@ -1150,8 +1163,10 @@ static int do_rpc(conn_t *k, int idx, const uint8_t sid[16], uint32_t ch, const 
         return 1;
     }
     pthread_mutex_lock(&mu);
-    /* A ticket admits a job, never a call; and a console this one dialled to send to may call nothing here. */
-    paired = S.sessions[idx].paired && !S.sessions[idx].restricted && !S.sessions[idx].outbound;
+    /* Superseded: a device just removed (ava1_server_forget) may have calls still in the socket.
+     * A ticket admits a job, never a call; and a console this one dialled to send to may call nothing here. */
+    paired = S.sessions[idx].paired && !S.sessions[idx].superseded && !S.sessions[idx].restricted &&
+             !S.sessions[idx].outbound;
     slot = paired && S.sessions[idx].rpc_inflight < RPC_WORKERS;
     if (slot) S.sessions[idx].rpc_inflight++;
     pthread_mutex_unlock(&mu);
@@ -1174,8 +1189,14 @@ static int do_rpc(conn_t *k, int idx, const uint8_t sid[16], uint32_t ch, const 
             pthread_mutex_unlock(&mu);
         }
         if (ava1_pairing_open_decode(q.body, q.body_len, &o) == 0) {
-            ava1_server_open_pairing(o.seconds > MAX_PAIRING_WINDOW_S ? MAX_PAIRING_WINDOW_S : o.seconds);
-            st = AVA1_STATUS_OK;
+            pthread_mutex_lock(&mu); /* with the check: the device may have been removed since the one above */
+            if (S.sessions[idx].superseded) {
+                st = AVA1_ERR_NOT_PAIRED;
+            } else {
+                open_pairing_locked(o.seconds > MAX_PAIRING_WINDOW_S ? MAX_PAIRING_WINDOW_S : o.seconds);
+                st = AVA1_STATUS_OK;
+            }
+            pthread_mutex_unlock(&mu);
         }
         return send_status(&k->io, ch, st, NULL, 0) != 0;
     }
@@ -1234,7 +1255,7 @@ static int handle_frame(conn_t *k, int idx, const uint8_t sid[16], uint16_t lane
         uint8_t peer[32];
         if (lane != 0) return 0; /* lane data frames are handled in serve_loop */
         pthread_mutex_lock(&mu);
-        paired = sess_is_locked(idx, sid) && S.sessions[idx].paired;
+        paired = sess_is_locked(idx, sid) && S.sessions[idx].paired && !S.sessions[idx].superseded;
         if (paired && S.sessions[idx].restricted) {
             /* A ticket's session acts for the device that asked for the ticket, on its one job. */
             memcpy(peer, S.sessions[idx].r_owner, 32);
@@ -2066,6 +2087,7 @@ static void *accept_main(void *arg) {
             continue;
         }
         ava1_conn_init(&k->io, fd);
+        pthread_mutex_init(&k->reply_mu, NULL);
         k->refs = 1;
         k->ip = ip;
         k->ip_held = 1;
@@ -2126,8 +2148,7 @@ uint16_t ava1_server_port(void) { return S.port; }
 
 void ava1_server_open_pairing(uint32_t seconds) {
     pthread_mutex_lock(&mu);
-    ava1_pl_reset(&S.pl);
-    S.pairing_until_ms = now_ms() + (uint64_t)seconds * 1000u;
+    open_pairing_locked(seconds);
     pthread_mutex_unlock(&mu);
 }
 
@@ -2303,6 +2324,7 @@ static conn_t *conn_new_outbound(int fd) {
         return NULL;
     }
     ava1_conn_init(&k->io, fd);
+    pthread_mutex_init(&k->reply_mu, NULL);
     k->refs = 1;
     k->member = -1;
     return k;

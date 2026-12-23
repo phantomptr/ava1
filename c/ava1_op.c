@@ -113,6 +113,7 @@ void ava1_op_message(ava1_op_ctx_t *c, const char *fmt, ...) {
     pthread_mutex_lock(&c->mu);
     va_start(ap, fmt);
     (void)vsnprintf(c->message, sizeof c->message, fmt, ap);
+    ava1_text_clean(c->message); /* the cut may be inside a character */
     va_end(ap);
     pthread_mutex_unlock(&c->mu);
 }

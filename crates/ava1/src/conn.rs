@@ -367,6 +367,10 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     /// the nonce space is spent; `BadTag` when a keyed reader gets an unsealed frame or one that
     /// fails to open; `Unexpected` when an unkeyed reader gets a sealed frame. The connection is
     /// to be closed after any of these (SPEC.md §2, §4.4).
+    ///
+    /// Not cancel safe: dropping the future loses the part of a frame it has read, and the
+    /// connection cannot be read any further. Give the reader a task of its own instead of
+    /// calling this in a `select!`.
     pub async fn recv(&mut self) -> Result<Frame, Ava1Error> {
         let mut hb = [0u8; HEADER_LEN];
         self.fill(&mut hb).await?;

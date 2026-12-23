@@ -123,7 +123,7 @@ pub struct Journal {
     len: u64,
 }
 
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     File::open(dir)?.sync_all()?;
     #[cfg(not(unix))]
@@ -164,7 +164,28 @@ impl Journal {
     /// Replays every intact record and truncates a torn tail so appends continue cleanly.
     pub fn open(dir: &Path) -> io::Result<(Self, Vec<Record>)> {
         let p = dir.join("journal");
-        let b = fs::read(&p)?;
+        let (recs, at) = Self::replay(&p)?;
+        let f = OpenOptions::new().read(true).write(true).open(&p)?;
+        f.set_len(at as u64)?;
+        f.sync_all()?;
+        let mut j = Self {
+            f,
+            dir: dir.to_path_buf(),
+            len: at as u64,
+        };
+        j.seek_end()?;
+        Ok((j, recs))
+    }
+
+    /// The intact records of the journal in `dir`, which is left as it is: safe beside the run that
+    /// writes it (`open` would cut a record that run is appending).
+    pub fn read(dir: &Path) -> io::Result<Vec<Record>> {
+        Ok(Self::replay(&dir.join("journal"))?.0)
+    }
+
+    /// Every intact record, and where the last one ends.
+    fn replay(p: &Path) -> io::Result<(Vec<Record>, usize)> {
+        let b = fs::read(p)?;
         if b.len() < 8 || &b[..8] != MAGIC {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -195,16 +216,7 @@ impl Journal {
             recs.push(r);
             at = end;
         }
-        let f = OpenOptions::new().read(true).write(true).open(&p)?;
-        f.set_len(at as u64)?;
-        f.sync_all()?;
-        let mut j = Self {
-            f,
-            dir: dir.to_path_buf(),
-            len: at as u64,
-        };
-        j.seek_end()?;
-        Ok((j, recs))
+        Ok((recs, at))
     }
 
     fn seek_end(&mut self) -> io::Result<()> {

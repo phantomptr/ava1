@@ -30,6 +30,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let peers = Arc::new(Mutex::new(PeerStore::load(&state.join("peers"))?));
 
     let mut session = connect(addr, me, peers, "send_to_node example", Timing::default()).await?;
+    if session.pairing_pending() && !session.needs_user_pairing() {
+        // `Session::confirm_trusted` accepts such a node; only the user can say that it is theirs.
+        return Err(
+            "the node says it knows this device, but this device does not know the node".into(),
+        );
+    }
     if session.pairing_pending() {
         eprintln!("the node shows a pairing code; type it here:");
         let mut line = String::new();

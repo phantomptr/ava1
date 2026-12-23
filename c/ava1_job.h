@@ -224,6 +224,9 @@ struct ava1_job {
     int *pend_fd;
     uint8_t (*pend_root)[32];       /* their BLAKE3 roots (re-read after a retried fsync) */
     uint32_t pend_n, pend_cap;
+    uint32_t *batch_ids;            /* the small files of the sync batch now running: not pending, not yet done */
+    uint32_t batch_n;
+    struct ava1_claim *claims;      /* the small files workers are writing right now (ava1_apply.c) */
     uint32_t pend_n_fd;             /* of those, the ones holding an open descriptor (and a budget slot) */
     uint32_t batch_max;             /* small files per sync batch (tuned) */
     uint64_t last_batch_ms, unsynced_bytes;

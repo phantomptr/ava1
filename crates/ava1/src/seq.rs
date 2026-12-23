@@ -125,7 +125,11 @@ pub(crate) struct Retries {
 
 impl Retries {
     pub(crate) fn push(&self, id: u32) {
-        self.q.lock().unwrap().push(id);
+        let mut q = self.q.lock().unwrap();
+        if !q.contains(&id) {
+            q.push(id);
+        }
+        drop(q);
         self.cv.notify_all();
     }
 

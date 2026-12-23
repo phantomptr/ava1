@@ -28,6 +28,9 @@ static ava1_data_cfg_t cfg;
 static char root[256];
 static int fail_sweep_of = -2; /* file id whose sweep fails; -1 every file; -2 none */
 static int slow_no_space;      /* a preallocation takes a while and then finds the drive full */
+static int fail_landing_sync;  /* syncing the parent of a finished folder fails */
+static int fail_log_read;      /* recovery cannot read the log */
+#define A_FOLDER 77            /* an ent_t of this mtime is a folder */
 
 #define GET(v) __atomic_load_n(&(v), __ATOMIC_SEQ_CST)
 #define SET(v, x) __atomic_store_n(&(v), (x), __ATOMIC_SEQ_CST)
@@ -57,6 +60,8 @@ static int fault(ava1_job_t *j, int point, uint32_t id) {
     int f = GET(fail_sweep_of);
     (void)j;
     if (point == AVA1_HOOK_SWEEP_FILE && (f == -1 || f == (int)id)) return EIO;
+    if (point == AVA1_HOOK_DIR_SYNCED && id == UINT32_MAX && GET(fail_landing_sync)) return EIO;
+    if (point == AVA1_HOOK_RECOVER_READ && GET(fail_log_read)) return EIO;
     if (point == AVA1_HOOK_PREALLOC && GET(slow_no_space)) {
         ava1_platform_sleep_ms(400);
         return ENOSPC;
@@ -93,7 +98,7 @@ static void manifest(ava1_job_t *j, const ent_t *e, uint32_t n) {
         ava1_manifest_entry_t w;
         memset(&w, 0, sizeof w);
         w.file_id = i;
-        w.kind = AVA1_ENTRY_FILE;
+        w.kind = e[i].mtime == A_FOLDER ? AVA1_ENTRY_DIR : AVA1_ENTRY_FILE;
         w.size = e[i].size;
         w.mtime = e[i].mtime;
         w.path = (const uint8_t *)e[i].path;
@@ -395,6 +400,8 @@ static const char *an_edited_file_is_not_written_over(void) {
 static void restart(void) {
     ava1_data_stop();
     if (ava1_data_start(&cfg) != 0) abort();
+    /* until its recovery is through, a job is refused BUSY: a sender tries again, these tests open once */
+    for (int i = 0; i < 3000 && !ava1_data_boot_recovered(); i++) ava1_platform_sleep_ms(10);
     counts_reset();
 }
 
@@ -659,6 +666,181 @@ static const char *once_only_is_kept(void) {
     return e;
 }
 
+/* A game merged into a folder: param.json is in its place, once, and the sweep does not make it again. */
+static const char *a_merged_game_leaves_no_held_file(void) {
+    (void)mkdir(root, 0755);
+    TRY(send_tree());
+    WAIT(!has_log(), 30000);
+    return tree_whole();
+}
+
+static const char *a_game_whose_landing_sync_failed_is_still_released(void) {
+    SET(fail_landing_sync, 1);
+    TRY(send_tree());
+    SET(fail_landing_sync, 0);
+    return tree_whole();
+}
+
+/* The new manifest is stored and the journal cannot be written: the job fails, it does not go on with new ids in
+ * a journal of the old manifest. */
+static const char *a_changed_manifest_without_its_journal_fails(void) {
+    static const ent_t old[2] = { { "a", 4000, 5 }, { "b", 4000, 5 } };
+    static const ent_t now[3] = { { "0", 4000, 5 }, { "a", 4000, 5 }, { "b", 4000, 5 } };
+    ava1_job_t *j;
+    char d[600], t[700];
+    (void)mkdir(root, 0755);
+    TRY(offer(old, 2, &j));
+    send_small(j, 0, 'A', 4000);
+    WAIT(j->files_done == 1, 30000);
+    ava1_job_put(j);
+    restart();
+    ava1_job_dir(cfg.jobs_dir, ID, d, sizeof d);
+    snprintf(t, sizeof t, "%s/journal.tmp", d);
+    CHECK(mkdir(t, 0755) == 0);
+    CHECK((j = open_job(0, NULL)) != NULL);
+    manifest(j, now, 3);
+    WAIT(GET(n_maps) && GET(n_dones), 30000);
+    CHECK(GET(map_status) == AVA1_ERR_IO && GET(done_status) == AVA1_ERR_IO);
+    ava1_job_put(j);
+    CHECK(rmdir(t) == 0);
+    restart();
+    TRY(offer(now, 3, &j)); /* and with room again it goes through */
+    send_small(j, 0, '0', 4000);
+    send_small(j, 1, 'A', 4000);
+    send_small(j, 2, 'B', 4000);
+    WAIT(GET(n_dones), 30000);
+    CHECK(GET(done_status) == AVA1_STATUS_OK);
+    ava1_job_put(j);
+    CHECK(is_file("0", '0', 4000) && is_file("a", 'A', 4000) && is_file("b", 'B', 4000));
+    return NULL;
+}
+
+/* Per-file mode: workers wait for a pending slot, a commit waits for a worker, and then the drive is full. */
+static const char *a_failed_job_ends_with_its_workers_waiting(void) {
+    enum { N = 2000 };
+    static char names[N][8];
+    static ent_t e[N + 2];
+    ava1_job_t *j;
+    int i;
+    (void)mkdir(root, 0755);
+    SET(ava1_data_test_fd_budget, 64);
+    for (i = 0; i < N; i++) {
+        snprintf(names[i], sizeof names[i], "s%d", i);
+        e[i] = (ent_t){ names[i], 100, 5 };
+    }
+    e[N] = (ent_t){ "big", 262144, 5 };
+    e[N + 1] = (ent_t){ "full", 262144, 5 };
+    TRY(offer(e, N + 2, &j));
+    send_chunk(j, N, 262144);
+    WAIT(j->bytes_durable >= 262144, 30000);
+    SET(slow_no_space, 1);
+    send_chunk(j, N + 1, 262144);
+    for (i = 0; i < N; i++) send_small(j, (uint32_t)i, 'x', 100);
+    send_root(j, N, 262144);
+    WAIT(GET(n_dones), 20000);
+    CHECK(GET(done_status) == AVA1_ERR_NO_SPACE);
+    ava1_job_put(j);
+    return NULL;
+}
+
+/* Written or preallocated, in no journal yet, when the node stopped; then gone from the source. */
+static const char *files_in_flight_and_then_dropped_are_not_delivered(void) {
+    static const ent_t old[3] = { { "a", 4000, 5 }, { "big", 262144, 5 }, { "s", 4000, 5 } };
+    ava1_job_t *j;
+    TRY(offer(old, 3, &j));
+    send_small(j, 0, 'A', 4000);
+    WAIT(j->files_done == 1, 30000);
+    SET(ava1_apply_hold_batches, 1);
+    send_chunk(j, 1, 262144);
+    send_small(j, 2, 'S', 4000);
+    WAIT(j->bytes_received >= 262144 + 8000, 30000);
+    ava1_job_put(j);
+    restart();
+    SET(ava1_apply_hold_batches, 0);
+    TRY(offer(old, 1, &j));
+    WAIT(GET(n_dones), 30000);
+    CHECK(GET(done_status) == AVA1_STATUS_OK);
+    ava1_job_put(j);
+    CHECK(is_file("a", 'A', 4000) && !there("/big") && !there("/s"));
+    return NULL;
+}
+
+static const char *a_folder_that_became_a_file(void) {
+    static const ent_t old[3] = { { "x", 0, A_FOLDER }, { "x/y", 4000, 5 }, { "z", 4000, 5 } };
+    static const ent_t now[2] = { { "x", 4000, 5 }, { "z", 4000, 5 } };
+    ava1_job_t *j;
+    TRY(offer(old, 3, &j));
+    send_small(j, 1, 'Y', 4000);
+    WAIT(j->files_done == 1, 30000);
+    ava1_job_put(j);
+    restart();
+    TRY(offer(now, 2, &j));
+    send_small(j, 0, 'X', 4000);
+    send_small(j, 1, 'Z', 4000);
+    WAIT(GET(n_dones), 30000);
+    CHECK(GET(done_status) == AVA1_STATUS_OK);
+    ava1_job_put(j);
+    CHECK(is_file("x", 'X', 4000) && is_file("z", 'Z', 4000));
+    return NULL;
+}
+
+static const char *a_log_that_cannot_be_read_now_is_kept(void) {
+    char p[600];
+    const char *e = merged_unswept();
+    if (e) return e;
+    ava1_data_stop();
+    snprintf(p, sizeof p, "%s/b", root);
+    CHECK(truncate(p, 0) == 0); /* lost its pages */
+    SET(fail_sweep_of, -2);
+    SET(fail_log_read, 1);
+    CHECK(ava1_data_start(&cfg) == 0);
+    WAIT(ava1_data_boot_recovered(), 30000);
+    CHECK(has_log()); /* the only copy of b */
+    SET(fail_log_read, 0);
+    WAIT(!has_log(), 30000); /* a later recovery reads it */
+    CHECK(is_file("b", 'B', 4000) && is_file("c", 'C', 4000));
+    return NULL;
+}
+
+static int dup_sent, dup_wrote;
+/* The batch has synced the file and not journaled it: a duplicate now must leave it alone. */
+static void send_duplicate(ava1_job_t *j, int point, uint32_t id) {
+    struct stat a, b;
+    char p[600];
+    (void)id;
+    if (point != AVA1_HOOK_BATCH_SYNCED || __atomic_exchange_n(&dup_sent, 1, __ATOMIC_SEQ_CST)) return;
+    snprintf(p, sizeof p, "%s/b", root);
+    if (stat(p, &a) != 0) abort();
+    ava1_platform_sleep_ms(20);
+    send_small(j, 0, 'B', 4000);
+    ava1_platform_sleep_ms(400);
+    if (stat(p, &b) != 0) abort();
+#ifdef __APPLE__
+    SET(dup_wrote, a.st_ctimespec.tv_sec != b.st_ctimespec.tv_sec || a.st_ctimespec.tv_nsec != b.st_ctimespec.tv_nsec);
+#else
+    SET(dup_wrote, a.st_ctim.tv_sec != b.st_ctim.tv_sec || a.st_ctim.tv_nsec != b.st_ctim.tv_nsec);
+#endif
+}
+
+static const char *a_duplicate_does_not_rewrite_a_file_being_synced(void) {
+    void (*was)(ava1_job_t *, int, uint32_t) = ava1_apply_hook;
+    ava1_job_t *j;
+    (void)mkdir(root, 0755);
+    TRY(offer(BC, 2, &j));
+    SET(dup_sent, 0);
+    SET(dup_wrote, 0);
+    ava1_apply_hook = send_duplicate;
+    send_small(j, 0, 'B', 4000);
+    WAIT(j->files_done == 1, 30000);
+    ava1_apply_hook = was;
+    send_small(j, 1, 'C', 4000);
+    WAIT(GET(n_dones), 30000);
+    CHECK(GET(done_status) == AVA1_STATUS_OK);
+    ava1_job_put(j);
+    CHECK(GET(dup_sent) && !GET(dup_wrote));
+    return NULL;
+}
+
 const char *ava1_test_recv_case(int n, const char *base) {
     static const char *(*const cases[])(void) = {
         recovery_keeps_the_log,
@@ -677,6 +859,14 @@ const char *ava1_test_recv_case(int n, const char *base) {
         discard_holds_the_job,
         copy_with_the_smallest_grant,
         once_only_is_kept,
+        a_merged_game_leaves_no_held_file,
+        a_game_whose_landing_sync_failed_is_still_released,
+        a_changed_manifest_without_its_journal_fails,
+        a_failed_job_ends_with_its_workers_waiting,
+        files_in_flight_and_then_dropped_are_not_delivered,
+        a_folder_that_became_a_file,
+        a_log_that_cannot_be_read_now_is_kept,
+        a_duplicate_does_not_rewrite_a_file_being_synced,
     };
     int (*was)(ava1_job_t *, int, uint32_t) = ava1_apply_fault;
     const char *r;
@@ -692,16 +882,23 @@ const char *ava1_test_recv_case(int n, const char *base) {
     if (n == 4 || (n >= 7 && n <= 13)) cfg.sweep_age_ms = 0;
     if (n == 14) cfg.budget = 8u << 20;
     if (n == 15) cfg.park_ms = 300000;
+    if (n == 19 || n == 23) cfg.log_small = AVA1_LOG_SMALL_OFF;
     cfg.recover_every_ms = 1000;
     if (n == 1) cfg.recover_every_ms = 600000; /* only the boot pass and the JobOpen recover */
     SET(fail_sweep_of, -2);
     SET(slow_no_space, 0);
+    SET(fail_landing_sync, 0);
+    SET(fail_log_read, 0);
+    SET(ava1_apply_hold_batches, 0);
     counts_reset();
     ava1_apply_fault = fault;
     if (ava1_data_start(&cfg) != 0) return "the data layer did not start";
     r = cases[n]();
     SET(fail_sweep_of, -2);
     SET(slow_no_space, 0);
+    SET(fail_landing_sync, 0);
+    SET(fail_log_read, 0);
+    SET(ava1_apply_hold_batches, 0);
     ava1_data_stop();
     SET(ava1_data_test_fd_budget, 0);
     ava1_apply_fault = was;

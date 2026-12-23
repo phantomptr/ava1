@@ -23,8 +23,8 @@
 #include "ava1_send.h"
 #include "ava1_thread.h"
 
-#define IN_MAX (32u << 20)   /* control bytes one job's inbox holds */
-#define OPEN_MAX (16u << 20) /* control bytes queued behind one JobOpen still opening */
+#define IN_MAX (32u << 20)       /* control bytes one job's inbox holds */
+#define OPEN_CTL_MAX (16u << 20) /* control bytes queued behind one JobOpen still opening */
 
 uint32_t ava1_data_test_open_delay_ms;
 uint32_t ava1_data_test_open_work_delay_ms;
@@ -1026,7 +1026,9 @@ static int root_in_use(const uint8_t id[16], const char *root) {
     ava1_job_foreach(root_each, &q);
     for (i = 0; i < q.n; i++) {
         pthread_mutex_lock(&q.hit[i]->mu);
-        busy |= !q.hit[i]->finished && !q.hit[i]->stopping;
+        /* A finished move still deletes its source: what is written there now would go with it. */
+        busy |= (!q.hit[i]->finished && !q.hit[i]->stopping) ||
+                (q.hit[i]->finished && q.hit[i]->copy_move && !q.hit[i]->copy_delete_done);
         pthread_mutex_unlock(&q.hit[i]->mu);
         ava1_job_put(q.hit[i]);
     }
@@ -1612,8 +1614,10 @@ int ava1_data_rpc(uint16_t method, const uint8_t *body, uint32_t len, uint8_t *o
 
 /* ---- control frames ---------------------------------------------------------------- */
 
+uint32_t ava1_data_test_cancel_delay_ms; /* tests: the cancel's thread is slow to start */
 static void *cancel_main(void *arg) {
     ava1_job_t *j = arg;
+    if (ava1_data_test_cancel_delay_ms) ava1_platform_sleep_ms(ava1_data_test_cancel_delay_ms);
     ava1_recv_cancel(j); /* stops it (the journal stays); may join its threads */
     ava1_job_put(j);
     return NULL;
@@ -1651,7 +1655,7 @@ static void *open_main(void *arg) {
  * own bound). On -2 nothing was charged. */
 static int open_append(opening_t *o, uint8_t type, const uint8_t *body, size_t len) {
     ava1_inframe_t *f;
-    if (o->bytes + len > OPEN_MAX || ava1_ctl_take(len) != 0) return -2;
+    if (o->bytes + len > OPEN_CTL_MAX || ava1_ctl_take(len) != 0) return -2;
     if (!(f = calloc(1, sizeof *f))) {
         ava1_ctl_give(len);
         return -1;
@@ -1688,6 +1692,16 @@ static int route(const uint8_t sid[16], const uint8_t peer[32], uint8_t type, co
     }
     if (type == AVA1_TYPE_RESUME) ava1_log_job_event("resume", j, AVA1_STATUS_OK);
     if (j->on_frame) { /* a sender job: the receiving peer's acks and map */
+        if (type != AVA1_TYPE_RESUME) { /* a late frame of an ended session is not about this one's job */
+            int other;
+            pthread_mutex_lock(&j->cmu);
+            other = j->attached && memcmp(j->sid, sid, 16) != 0;
+            pthread_mutex_unlock(&j->cmu);
+            if (other) {
+                ava1_job_put_nowait(j);
+                return 0;
+            }
+        }
         /* A Resume re-attaches it: the new session's lanes that came up before the attach
          * never told the job, so its writers start here (as after a JobOpen's attach). */
         if (type == AVA1_TYPE_RESUME && ava1_job_attach(j, sid, 0) == 0) ava1_send_start(j);
@@ -1725,6 +1739,7 @@ static int route(const uint8_t sid[16], const uint8_t peer[32], uint8_t type, co
         pthread_mutex_lock(&j->cmu);
         other = j->attached && memcmp(j->sid, sid, 16) != 0;
         pthread_mutex_unlock(&j->cmu);
+        if (!other) j->stopping = 1; /* now, not on the thread: a JobOpen right behind this must not take the job up */
         if (!other && ava1_data_spawn(cancel_main, j) == 0) return 0; /* the thread has our reference */
         break;
     }

@@ -38,7 +38,7 @@ change:
 | | Where | What it has |
 |---|---|---|
 | Rust | [`crates/ava1`](crates/ava1) | Client and node (tokio): connect, pair, upload, download, RPC, a folder-backed node |
-| C | [`c/`](c) | Node: the server, data plane, journal and apply, for small or embedded devices (POSIX, a four-function platform layer) |
+| C | [`c/`](c) | Node: the server, data plane, journal and apply, for small or embedded devices (POSIX, a small platform layer) |
 
 AVA1 was built for [ps5upload](https://github.com/phantomptr/ps5upload), where the C node runs on
 a PlayStation 5 and the Rust client on a PC, phone or server, and it carries every transfer
@@ -88,7 +88,7 @@ make lib    # build/libava1.a, from c/ plus the bundled Monocypher and BLAKE3
 
 The C library is a node: you give it an identity, a peers file, an RPC handler and a jobs
 folder, and it serves sessions, pairing and transfers. It needs a C11 compiler and POSIX threads
-and sockets. The platform layer is four functions ([`c/ava1_platform.h`](c/ava1_platform.h));
+and sockets. The platform layer is eight functions ([`c/ava1_platform.h`](c/ava1_platform.h));
 `c/platform_posix.c` covers Linux, macOS and the BSDs. See [docs/c-library.md](docs/c-library.md).
 
 ## Your own methods

@@ -358,6 +358,61 @@ pub fn pieces(
     out
 }
 
+/// The file root (`ext root`) the outboard `<id>.ob` was made for, kept beside it. An outboard is only as good
+/// as the source it was hashed from: with hashes of an older source of the same size, the root sent for a
+/// file would match what the receiver kept of that one, and a mix of the two would pass its check.
+fn outboard_root(dir: &std::path::Path, id: u32) -> PathBuf {
+    dir.join(format!("{id}.src"))
+}
+
+/// The manifest names the file's root, and the outboard kept for it is not known to be of that content.
+fn outboard_stale(dir: &std::path::Path, id: u32, e: &crate::manifest::Entry) -> bool {
+    e.root.is_some_and(|r| {
+        std::fs::read(outboard_root(dir, id)).ok().as_deref() != Some(r.as_slice())
+    })
+}
+
+/// Before anything reads the outboards of a job: those of another source go. All of them with
+/// `JF_REVERIFY` (the source moved, so hashes kept of the old one say nothing about it), else the ones
+/// whose file has another root now. The removals are on the drive before a new root vouches for a file.
+fn drop_stale_outboards(
+    dir: &std::path::Path,
+    m: &Manifest,
+    cutoff: u64,
+    reverify: bool,
+) -> std::io::Result<()> {
+    let mut named = Vec::new();
+    let mut removed = false;
+    for (i, e) in m.entries.iter().enumerate() {
+        if e.kind != gen::ENTRY_FILE || e.size < cutoff {
+            continue;
+        }
+        let id = i as u32;
+        let stale = outboard_stale(dir, id, e);
+        if stale || reverify {
+            match std::fs::remove_file(dir.join(format!("{id}.ob"))) {
+                Ok(()) => removed = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if stale {
+            named.extend(e.root.map(|r| (id, r)));
+        }
+    }
+    if named.is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir)?;
+    if removed {
+        crate::journal::sync_dir(dir)?;
+    }
+    for (id, r) in named {
+        std::fs::write(outboard_root(dir, id), r)?;
+    }
+    Ok(())
+}
+
 /// Bytes a relay can withhold from its source: the destination has them durably
 /// and this sender already has their CV. This is the complement of the bytes
 /// `run_upload` reads. If A withholds a byte B reads, B waits forever; if A
@@ -381,9 +436,11 @@ pub fn skip_set(m: &Manifest, durable: &Need, persist: Option<&std::path::Path>)
         let Some(ranges) = durable.partial.get(&id) else {
             continue;
         };
-        let ob = persist.and_then(|dir| {
-            Outboard::open(&dir.join(format!("{id}.ob")), verify::groups(e.size)).ok()
-        });
+        let ob = persist
+            .filter(|dir| !outboard_stale(dir, id, e))
+            .and_then(|dir| {
+                Outboard::open(&dir.join(format!("{id}.ob")), verify::groups(e.size)).ok()
+            });
         let Some(ob) = ob else { continue };
         let mut known = RangeSet::new();
         for g in 0..verify::groups(e.size) {
@@ -1006,7 +1063,6 @@ fn spawn_readers(
         return handles;
     }
     let persist = o.persist.clone();
-    let reverify = o.flags & gen::JF_REVERIFY != 0;
     let mut me = Live::new(&live.large);
     handles.push(tokio::task::spawn_blocking(move || loop {
         if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
@@ -1028,10 +1084,6 @@ fn spawn_readers(
         let mut hasher = FileHasher::new(e.size);
         let mut ob = persist.as_ref().and_then(|d| {
             std::fs::create_dir_all(d).ok()?;
-            if reverify {
-                // JF_REVERIFY: the source moved, so hashes kept of the old one say nothing about it.
-                let _ = std::fs::remove_file(d.join(format!("{id}.ob")));
-            }
             Outboard::open(&d.join(format!("{id}.ob")), verify::groups(e.size)).ok()
         });
         if let Some(ob) = &ob {
@@ -1738,6 +1790,12 @@ pub async fn run_upload(
     sh.chunk.store(first.chunk, Ordering::Relaxed);
     let mut summary = JobSummary::default();
     sh.sched.lock().unwrap().decision = Some(first);
+    if opts.seq.is_some() {
+        // The decode thread takes the files, not the readers. Left here they would look queued for good,
+        // and a `FileRetry` for one would be passed over as asked for already.
+        small.clear();
+        large.clear();
+    }
     let small_q = Arc::new(Mutex::new(small));
     let large_q = Arc::new(Mutex::new(large));
     let (rtx, mut rrx) = mpsc::unbounded_channel();
@@ -1768,6 +1826,14 @@ pub async fn run_upload(
     let (mut skip_sent, mut skip_sent_at) = (0u64, Instant::now());
     let mut skip_next: Option<u64> = None;
     let live_readers = LiveReaders::default();
+    if let Some(dir) = opts.persist.clone() {
+        let (m, cutoff) = (manifest.clone(), opts.cutoff);
+        let reverify = opts.flags & gen::JF_REVERIFY != 0;
+        tokio::task::spawn_blocking(move || drop_stale_outboards(&dir, &m, cutoff, reverify))
+            .await
+            .map_err(|e| SendError::Protocol(e.to_string()))?
+            .map_err(SendError::Source)?;
+    }
     let mut readers = if let Some(seq) = opts.seq.clone() {
         // One decode thread for a forward-only source (SPEC.md §17).
         let chunk_sh = sh.clone();
@@ -3962,53 +4028,84 @@ mod tests {
         // after the first acknowledgement injects the malformed Received.
         let lane_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ls = lane_seen.clone();
+        // One task per connection: `recv` in a `select!` loses the part of a frame it has
+        // read when the other arm wins.
+        let peer_w = Arc::new(tokio::sync::Mutex::new(FrameWriter::new(cbw)));
+        let control_w = peer_w.clone();
         tokio::spawn(async move {
             let mut peer = FrameReader::new(cbr);
             peer.set_max_body(crate::frame::MAX_BODY);
+            loop {
+                match peer.recv().await {
+                    Ok(f) if f.ty == JobOpen::TYPE => {
+                        let open: JobOpen = f.decode().unwrap();
+                        control_w
+                            .lock()
+                            .await
+                            .send_msg(
+                                0,
+                                &JobOpenAck {
+                                    job_id: open.job_id,
+                                    status: 0,
+                                    credit: 64 << 20,
+                                    staged: 1,
+                                    workers: 4,
+                                    message: None,
+                                },
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    Ok(f) if f.ty == ManifestEnd::TYPE => {
+                        control_w
+                            .lock()
+                            .await
+                            .send_msg(
+                                0,
+                                &JobMap {
+                                    job_id: job,
+                                    status: 0,
+                                    last: 1,
+                                    done: vec![],
+                                    partial: vec![],
+                                    message: None,
+                                    held: None,
+                                },
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    Ok(_) => {}
+                    Err(_) => return,
+                }
+            }
+        });
+        tokio::spawn(async move {
             let mut lane_peer = FrameReader::new(lbr);
             lane_peer.set_max_body(crate::frame::MAX_BODY);
-            let mut peer_w = FrameWriter::new(cbw);
             loop {
-                tokio::select! {
-                    f = peer.recv() => match f {
-                        Ok(f) if f.ty == JobOpen::TYPE => {
-                            let open: JobOpen = f.decode().unwrap();
-                            peer_w.send_msg(0, &JobOpenAck {
-                                job_id: open.job_id,
-                                status: 0,
-                                credit: 64 << 20,
-                                staged: 1,
-                                workers: 4,
-                                message: None,
-                            }).await.unwrap();
+                match lane_peer.recv().await {
+                    Ok(f) if is_data_type(f.ty) => {
+                        let n = ls.fetch_add(1, Ordering::Relaxed);
+                        let mut peer_w = peer_w.lock().await;
+                        let _ = peer_w
+                            .send_msg(
+                                0,
+                                &Received {
+                                    job_id: job,
+                                    lane: 1,
+                                    seq: f.channel,
+                                },
+                            )
+                            .await;
+                        if n == 0 {
+                            // The first chunk is acknowledged; now the injected error: a
+                            // Received whose body is just the job id (its decode fails).
+                            peer_w.send(Received::TYPE, 0, &job).await.unwrap();
                         }
-                        Ok(f) if f.ty == ManifestEnd::TYPE => {
-                            peer_w.send_msg(0, &JobMap {
-                                job_id: job,
-                                status: 0,
-                                last: 1,
-                                done: vec![],
-                                partial: vec![],
-                                message: None,
-                                held: None,
-                            }).await.unwrap();
-                        }
-                        Ok(_) => {}
-                        Err(_) => return,
-                    },
-                    f = lane_peer.recv() => match f {
-                        Ok(f) if is_data_type(f.ty) => {
-                            let n = ls.fetch_add(1, Ordering::Relaxed);
-                            let _ = peer_w.send_msg(0, &Received { job_id: job, lane: 1, seq: f.channel }).await;
-                            if n == 0 {
-                                // The first chunk is acknowledged; now the injected error: a
-                                // Received whose body is just the job id (its decode fails).
-                                peer_w.send(Received::TYPE, 0, &job).await.unwrap();
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(_) => return,
-                    },
+                    }
+                    Ok(_) => {}
+                    Err(_) => return,
                 }
             }
         });
@@ -4838,15 +4935,25 @@ mod tests {
         // frame into Received + Credit (what the C receiver does on apply), and ends
         // the job once the received ranges cover the file (re-sent frames overlap).
         tokio::spawn(async move {
-            let mut peer = FrameReader::new(cbr);
-            peer.set_max_body(crate::frame::MAX_BODY);
+            // Read by a task of its own: `recv` in a `select!` loses the part of a frame it
+            // has read when the other arm wins.
+            let (peer_tx, mut peer_rx) = mpsc::channel(1);
+            tokio::spawn(async move {
+                let mut peer = FrameReader::new(cbr);
+                peer.set_max_body(crate::frame::MAX_BODY);
+                while let Ok(f) = peer.recv().await {
+                    if peer_tx.send(f).await.is_err() {
+                        return;
+                    }
+                }
+            });
             let mut peer_w = FrameWriter::new(cbw);
             let (mut manifest_bytes, mut manifest_files) = (0u64, 0u32);
             let mut covered = RangeSet::new();
             loop {
                 tokio::select! {
-                    f = peer.recv() => match f {
-                        Ok(f) if f.ty == JobOpen::TYPE => {
+                    f = peer_rx.recv() => match f {
+                        Some(f) if f.ty == JobOpen::TYPE => {
                             let open: JobOpen = f.decode().unwrap();
                             peer_w.send_msg(0, &JobOpenAck {
                                 job_id: open.job_id,
@@ -4857,7 +4964,7 @@ mod tests {
                                 message: None,
                             }).await.unwrap();
                         }
-                        Ok(f) if f.ty == ManifestEnd::TYPE => {
+                        Some(f) if f.ty == ManifestEnd::TYPE => {
                             let me: ManifestEnd = f.decode().unwrap();
                             manifest_bytes = me.bytes;
                             manifest_files = me.files;
@@ -4871,8 +4978,8 @@ mod tests {
                                 held: None,
                             }).await.unwrap();
                         }
-                        Ok(_) => {}
-                        Err(_) => return,
+                        Some(_) => {}
+                        None => return,
                     },
                     ack = ack_rx.recv() => match ack {
                         Some((seq, len, _file_id, offset, data_len)) => {
