@@ -448,6 +448,7 @@ pub mod ffi {
         pub fn ava1_test_data_delays(open_ms: u32, map_ms: u32);
         pub fn ava1_test_job_attached(id: *const u8) -> c_int;
         pub fn ava1_test_reap_rules(jobs_dir: *const c_char) -> c_int;
+        pub fn ava1_test_fd_limit(jobs_dir: *const c_char) -> c_int;
         pub fn ava1_test_ended_transfers(jobs_dir: *const c_char) -> c_int;
         pub fn ava1_test_retire_unlisted() -> c_int;
         pub fn ava1_test_job_counts(id: *const u8, out: *mut u64) -> c_int;
@@ -1060,6 +1061,12 @@ pub fn c_copy_put_decode_failure() -> i32 {
 pub fn c_copy_retry_changed_message() -> i32 {
     let _lock = C_SERVER.lock().unwrap_or_else(|e| e.into_inner());
     unsafe { ffi::ava1_test_copy_retry_changed_message() }
+}
+
+/// `fd_limit` of the data layer's config, in a process that has not started it yet; 0 or the failed step.
+pub fn c_fd_limit(jobs: &Path) -> i32 {
+    let j = CString::new(jobs.to_str().unwrap()).unwrap();
+    unsafe { ffi::ava1_test_fd_limit(j.as_ptr()) }
 }
 
 /// The reaper's rules, checked in C on a private data layer (0 = all hold, else the step

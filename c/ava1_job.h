@@ -14,6 +14,7 @@
 
 #define AVA1_MAX_JOBS 32
 #define AVA1_PARK_MS (10u * 60u * 1000u)
+#define AVA1_ENDED_MS 10000u
 /* JnlOpen.staged: bit 0 = staged under <root>.ava-part; bit 1 = the receiver created the
  * empty <root> as its lock (SPEC.md §11.6), so an empty <root> on resume is its own. */
 #define AVA1_STAGED_HELD 2
@@ -362,7 +363,7 @@ void ava1_job_park_session(const uint8_t sid[16]); /* every job attached to sid 
 /* One job: detaches it and stamps it parked (a job refused at attach must not stay
  * attached to the session that got the refusal). */
 void ava1_job_park(ava1_job_t *j);
-/* Frees parked jobs older than the park age (data cfg park_ms; finished ones after 10 s). */
+/* Frees parked jobs older than the park age (data cfg park_ms; finished ones after ended_ms). */
 void ava1_job_reap(uint64_t now_ms);
 void ava1_job_free_all(void);
 unsigned ava1_job_count(void);                     /* jobs in the table now (diagnostics, the soak test) */

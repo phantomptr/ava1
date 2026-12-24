@@ -745,7 +745,7 @@ or `job.copy` whose root is, or lies inside or around, the root of another job t
 (and, for a move, its source) is answered `ERR_BUSY`; parked jobs count, because they can resume.
 When a session ends its jobs are parked, not ended: they stay listed, detached, for 10 minutes
 and then leave the table; their journal stays on disk (§14.3), so a later `JobOpen` resumes them.
-A finished upload or download leaves the table 10 s after it ended (its `JobDone` went out or came in), whether
+A finished upload or download leaves the table 10 s after it ended (the C node: `ended_ms`; its `JobDone` went out or came in), whether
 or not its session goes on: a session runs job after job, so the jobs it ended must not hold the table until it
 ends. A `JobOpen` that finds the table full takes the slot of the ended upload or download (with nothing left
 to settle) that ended longest ago instead of answering `ERR_BUSY` (a reopen of an upload replays its journal; a download starts over). A finished local job

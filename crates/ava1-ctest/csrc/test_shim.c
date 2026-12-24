@@ -2387,6 +2387,29 @@ static ava1_job_t *mk(uint8_t tag, const uint8_t *sid) {
 }
 
 /* Rulings 3 and 4. 0, or the step that failed. */
+/* cfg.fd_limit: the host's number is taken, nothing is probed, and the next start without one probes again.
+ * The process must not have started the data layer before. */
+int ava1_test_fd_limit(const char *jobs_dir) {
+    ava1_data_cfg_t dc;
+    memset(&dc, 0, sizeof dc);
+    snprintf(dc.jobs_dir, sizeof dc.jobs_dir, "%s", jobs_dir);
+    dc.fd_limit = 200;
+    if (ava1_data_start(&dc) != 0) return -1;
+    if (ava1_data_test_fd_probes != 0) return -2;
+    if (ava1_fd_budget() != 72) return -3;
+    ava1_data_stop();
+    dc.fd_limit = 100; /* less than what is kept for other files: the smallest share */
+    if (ava1_data_start(&dc) != 0) return -4;
+    if (ava1_fd_budget() != 16) return -5;
+    ava1_data_stop();
+    dc.fd_limit = 0;
+    if (ava1_data_start(&dc) != 0) return -6;
+    if (ava1_data_test_fd_probes != 1) return -7;
+    if (ava1_fd_budget() == 16) return -8;
+    ava1_data_stop();
+    return 0;
+}
+
 int ava1_test_reap_rules(const char *jobs_dir) {
     static const uint8_t SA[16] = { 0xa1 }, SB[16] = { 0xb1 }, SC[16] = { 0xc1 }, SD[16] = { 0xd1 };
     ava1_data_cfg_t dc;
@@ -2618,6 +2641,10 @@ int ava1_test_data_knob(const char *name, uint32_t v) {
     else if (!strcmp(name, "progress_ms")) __atomic_store_n(&c->progress_ms, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "resume_progress_ms")) __atomic_store_n(&c->resume_progress_ms, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "ctl_cap")) __atomic_store_n(&c->ctl_cap, v, __ATOMIC_SEQ_CST);
+    else if (!strcmp(name, "send_window")) __atomic_store_n(&c->send_window, v, __ATOMIC_SEQ_CST);
+    else if (!strcmp(name, "send_ahead")) __atomic_store_n(&c->send_ahead, v, __ATOMIC_SEQ_CST);
+    else if (!strcmp(name, "send_chunk")) __atomic_store_n(&c->send_chunk, v, __ATOMIC_SEQ_CST);
+    else if (!strcmp(name, "ended_ms")) __atomic_store_n(&c->ended_ms, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "retry_gap_ms")) __atomic_store_n(&ava1_send_test_retry_gap_ms, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "walk_gap_ms")) __atomic_store_n(&ava1_send_test_walk_gap_ms, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "send_fail")) __atomic_store_n(&ava1_send_test_fail_sends, v, __ATOMIC_SEQ_CST);
