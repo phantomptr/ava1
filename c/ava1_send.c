@@ -32,6 +32,7 @@ static uint64_t now_us(void) {
 
 uint32_t ava1_send_test_fail_sends;
 uint32_t ava1_send_test_fail_writer_starts;
+uint32_t ava1_send_test_retry_gap_ms;
 uint64_t ava1_send_test_chunk_bytes;
 
 /* ---- the reader --------------------------------------------------------------------- */
@@ -508,17 +509,19 @@ static void *reader_main(void *arg) {
     rc = ava1_read_files(&r, NULL, 0);
     s->reader_end = now_us();
     /* FileRetry: the engine asked for whole files again. */
-    while (rc == 0 && !s->stop && !j->stopping) {
+    while (rc == 0) {
         uint32_t *ids = NULL, n = 0;
+        if (ava1_send_test_retry_gap_ms) ava1_platform_sleep_ms(ava1_send_test_retry_gap_ms);
         pthread_mutex_lock(&j->mu);
-        if (!retry_take_locked(s, &ids, &n)) pthread_cond_wait(&j->cv, &j->mu);
+        /* The end of the job is looked for under the lock, right before each wait: seen before it, one that comes in
+         * between would wake nobody, and whoever joins this thread (role_free) would wait for good. */
+        while (!s->stop && !j->stopping && !retry_take_locked(s, &ids, &n)) pthread_cond_wait(&j->cv, &j->mu);
         pthread_mutex_unlock(&j->mu);
-        if (ids) {
-            r.skip = NULL;    /* a retry is a full re-read of the named files (C8) */
-            r.durable = NULL;
-            rc = ava1_read_files(&r, ids, n);
-            free(ids);
-        }
+        if (!ids) break;
+        r.skip = NULL; /* a retry is a full re-read of the named files (C8) */
+        r.durable = NULL;
+        rc = ava1_read_files(&r, ids, n);
+        free(ids);
     }
     if (rc != 0 && rc != -ECANCELED) ava1_apply_fail(j, AVA1_ERR_IO, "reading the source failed", -rc, 0);
     return NULL;

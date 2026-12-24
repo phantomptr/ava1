@@ -945,7 +945,10 @@ A finished file whose path no longer exists (someone deleted it since) is not in
 the job had ended: the receiver looks for each one, and the sender sends the missing ones again. A path that
 exists counts whatever it holds, since a finished file is its owner's to change. When the job was staged and
 its tree is already at `<root>`, the receiver goes on there as in a merge and journals an Open that is not
-staged; a changed manifest for such a job (§11.5) is taken up the same way.
+staged; a changed manifest for such a job (§11.5) is taken up the same way. So is a job whose progress cannot be
+used (its manifest is unreadable, or is not the one the journal names: a stop between the two writes) when its journal
+says it held `<root>` and the tree has reached it. When the tree has not, the job stages afresh, and what earlier runs
+left in `<root>.ava-part` is removed first.
 
 13.5 Read-back (`JF_READBACK`). Every check above hashes the bytes as they arrived, so a write that
 landed wrong on the drive (a short or misplaced write, a filesystem or drive fault, another process
