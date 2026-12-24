@@ -791,6 +791,18 @@ fields = [
   { name = "bytes_skipped", ty = "u64", doc = "Running total of bytes the sender has read past for this job; informational." },
 ]
 
+# Older receivers ignore SourceChanged as an unknown data-plane type.
+[[message]]
+name = "SourceChanged"
+type = 0x31
+doc = """
+A warning, sender to receiver: this file was written to while it was being read, so what was sent may
+mix old and new content. Sent before the file's `FileRoot`; the transfer goes on (SPEC.md §12.9)."""
+fields = [
+  { name = "job_id", ty = "b16", doc = "The job." },
+  { name = "file_id", ty = "u32", doc = "The file." },
+]
+
 # RPC bodies (SPEC.md §16)
 [[struct]]
 name = "JobCopy"

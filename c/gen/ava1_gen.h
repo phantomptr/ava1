@@ -179,6 +179,7 @@
 #define AVA1_TYPE_JOB_DONE 0x2eu
 #define AVA1_TYPE_JOB_CANCEL 0x2fu
 #define AVA1_TYPE_SKIP_PROGRESS 0x30u
+#define AVA1_TYPE_SOURCE_CHANGED 0x31u
 
 /* The `node.info` reply (SPEC.md §7.1). */
 typedef struct {
@@ -1324,6 +1325,18 @@ typedef struct {
 
 int ava1_skip_progress_encode(const ava1_skip_progress_t *m, ava1_w_t *w);
 int ava1_skip_progress_decode(const uint8_t *buf, size_t len, ava1_skip_progress_t *m);
+
+/* A warning, sender to receiver: this file was written to while it was being read, so what was sent may
+ * mix old and new content. Sent before the file's `FileRoot`; the transfer goes on (SPEC.md §12.9). */
+typedef struct {
+    /* The job. */
+    uint8_t job_id[16];
+    /* The file. */
+    uint32_t file_id;
+} ava1_source_changed_t;
+
+int ava1_source_changed_encode(const ava1_source_changed_t *m, ava1_w_t *w);
+int ava1_source_changed_decode(const uint8_t *buf, size_t len, ava1_source_changed_t *m);
 
 extern const char *const ava1_message_names[];
 extern const size_t ava1_message_count;

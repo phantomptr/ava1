@@ -1008,6 +1008,7 @@ mod tests {
                 file_id, offset, ..
             } => format!("chunk{file_id}@{offset}"),
             Read::Root { file_id, .. } => format!("root{file_id}"),
+            Read::Changed { file_id } => format!("changed{file_id}"),
             Read::Failed(e) => format!("failed {e}"),
         }
     }
@@ -1056,6 +1057,7 @@ mod tests {
                 } => {
                     assert_eq!(root, *blake3::hash(&data).as_bytes(), "id {file_id}");
                 }
+                Read::Changed { file_id } => panic!("file {file_id} changed"),
                 Read::Failed(e) => panic!("{e}"),
             }
             if got.len() == 4 {

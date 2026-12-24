@@ -460,6 +460,7 @@ pub mod ffi {
         pub fn ava1_test_copy_put_decode_failure() -> c_int;
         pub fn ava1_test_copy_retry_changed_message() -> c_int;
         pub fn ava1_test_send_chunk_bytes() -> u64;
+        pub fn ava1_test_send_small_reads() -> u32;
         pub fn ava1_send_timing_enabled() -> c_int;
         pub fn ava1_send_test_begin(credit: u64);
         pub fn ava1_send_test_end();
@@ -928,6 +929,11 @@ impl CServer {
         unsafe { ffi::ava1_test_copy_delete_active() != 0 }
     }
 
+    /// Reads of small source files the C sender has made since the server started (knob "read_gap_ms": how
+    /// long it waits after each read of a source file).
+    pub fn small_reads(&self) -> u32 {
+        unsafe { ffi::ava1_test_send_small_reads() }
+    }
     /// Chunk bytes the C download sender has queued since knob "chunk_bytes" set it.
     pub fn sent_chunk_bytes(&self) -> u64 {
         unsafe { ffi::ava1_test_send_chunk_bytes() }

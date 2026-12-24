@@ -3,6 +3,19 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## 1.0.27
+
+A warning when a file is written to while it is being transferred (C and Rust). The transfer still ends as before. The
+journal is unchanged; the wire format has one new message, which older versions ignore.
+
+- A large file that was overwritten during a transfer could arrive as a mix of old and new content, and nothing said so.
+  Its name is now in `Progress::changed_files`, on both sides, so that an application can suggest sending it again. The
+  C library also writes it to its log, for copies on the device too.
+- A small file (under 256 KiB unless configured otherwise) that is overwritten while it is read is now read again, so that
+  it arrives as one version. It is named only if it keeps changing.
+- For downloads, the sending side must be 1.0.27 or newer. For uploads from a source of your own (`ReadAt`), implement the
+  new `ReadAt::stamp`; without it nothing is noticed, as before.
+
 ## 1.0.26
 
 Settings for hosts with little memory, and downloads of very large folders (C). The wire format and the journal are

@@ -10,6 +10,24 @@ pub trait ReadAt: Send {
     /// were read; 0 means `off` is at or past the end. May return fewer bytes than asked
     /// (see [`read_full_at`]).
     fn read_at(&mut self, off: u64, buf: &mut [u8]) -> io::Result<usize>;
+    /// Which version of the file this is now, asked of the open file. The sender compares it before
+    /// and after its reads: a file written to meanwhile is read again (a small one) or named in
+    /// [`Progress::changed_files`](crate::send::Progress::changed_files). `None` (the default):
+    /// this backend cannot say, and no change is noticed. Asked twice per file, so it should be cheap.
+    fn stamp(&mut self) -> Option<FileStamp> {
+        None
+    }
+}
+
+/// A version of a file: a write to the file changes it (see [`ReadAt::stamp`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FileStamp {
+    /// Length in bytes.
+    pub size: u64,
+    /// Last write, in seconds since the Unix epoch, by the same clock as [`SourceMeta::mtime`].
+    pub mtime: u64,
+    /// The part of the last write's time below a second, in nanoseconds; 0 when unknown.
+    pub nanos: u32,
 }
 
 /// Reads until `buf` is full or the file ends; returns the bytes read.
@@ -80,6 +98,29 @@ impl<T: Read + Seek + Send> ReadAt for SeekReader<T> {
     }
 }
 
+/// An open file of this computer's disk.
+struct LocalFile(SeekReader<std::fs::File>);
+
+impl ReadAt for LocalFile {
+    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read_at(off, buf)
+    }
+
+    fn stamp(&mut self) -> Option<FileStamp> {
+        let m = self.0.inner.metadata().ok()?;
+        let t = m
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        Some(FileStamp {
+            size: m.len(),
+            mtime: t.as_secs(),
+            nanos: t.subsec_nanos(),
+        })
+    }
+}
+
 /// This computer's disk under `root`.
 pub struct LocalSource {
     root: PathBuf,
@@ -120,9 +161,8 @@ pub(crate) fn meta_of(m: &std::fs::Metadata) -> SourceMeta {
 
 impl Source for LocalSource {
     fn open(&self, rel: &str) -> io::Result<Box<dyn ReadAt>> {
-        Ok(Box::new(SeekReader::new(std::fs::File::open(
-            self.path(rel),
-        )?)))
+        let f = std::fs::File::open(self.path(rel))?;
+        Ok(Box::new(LocalFile(SeekReader::new(f))))
     }
 
     fn list(&self, rel: &str) -> io::Result<Vec<(String, SourceMeta)>> {

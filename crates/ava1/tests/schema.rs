@@ -76,6 +76,14 @@ fn every_data_message_starts_with_the_job_id() {
         job_id: J,
         ..Default::default()
     });
+    first16(SkipProgress {
+        job_id: J,
+        ..Default::default()
+    });
+    first16(SourceChanged {
+        job_id: J,
+        ..Default::default()
+    });
 }
 
 #[test]

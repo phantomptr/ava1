@@ -63,7 +63,8 @@ these.
 6. `ava1_server_start(&cfg)`. Stop with `ava1_server_stop()` and `ava1_data_stop()`.
 
 `ava1_events_set_path(path)` turns on a small human-readable event log (one line per job event,
-rolled at 1 MiB) that is useful in bug reports.
+rolled at 1 MiB) that is useful in bug reports. A `source-changed` line names a file that was written to
+while the node was sending or copying it, so that the copy may mix old and new content (SPEC.md §12.9).
 
 ## A host with little memory
 

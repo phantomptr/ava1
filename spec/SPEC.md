@@ -792,6 +792,7 @@ peers for the job (§11.3), not who opened it.
 | 0x2E | `JobDone{status, files, bytes}` | receiver → sender | control |
 | 0x2F | `JobCancel` | either | control |
 | 0x30 | `SkipProgress{bytes_skipped}` | sender → receiver | control |
+| 0x31 | `SourceChanged{file_id}` | sender → receiver | control |
 
 `FileRetry.reason` is `RETRY_VERIFY` (1, the root did not match), `RETRY_IO` (2, the receiver lost
 the part file or outboard) or `RETRY_CHANGED` (3, the record's length disagrees with the manifest).
@@ -916,6 +917,20 @@ durable stretches of a partly held large file) sends no data frame while it does
 `bytes_skipped` is the running total the sender has read past for this job (informational). A
 receiver counts it as progress for that job, only from the session the job is attached to, and
 answers nothing. Receivers that predate it ignore it as an unknown data-plane type.
+
+12.9 A source that changes. The roots prove that the receiver has what the sender read, not that the
+sender read one version of the file. A sender that can ask an open file for its size and last write
+compares them before and after it reads the file. A small file that was written to meanwhile is read
+again (both senders: up to four reads), so what is sent is one version. For a large file, or a small one
+that never holds still, it sends `SourceChanged{job_id, file_id}` (0x31) before the file's `FileRoot`
+(a small file's: before its `Bundle` is queued) and goes on. A resumed large file counts as changed too
+when its last write is not the manifest's, since its durable start was read from the older version.
+`SourceChanged` is a warning for the application: the receiver takes the file as it comes, answers
+nothing, and the job ends as it would without it (a log file that is always written to must not fail a
+folder). A `FileRetry` or a new start of the file voids it. It is best effort: a write that leaves size and time as they were
+(within a filesystem's time step, 2 s on exFAT) is not seen. Receivers that predate it ignore it as
+an unknown data-plane type. The Rust side lists the files in `Progress::changed_files`; the C sender also logs them
+(`source-changed`), for its on-device copies too.
 
 ## 13. Verification
 

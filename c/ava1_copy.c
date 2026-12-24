@@ -24,6 +24,7 @@ typedef struct {
     ava1_rset_t **durable;
     uint32_t n; /* entries of `durable`: the copied manifest's, which the job's own is only once adopted */
     int have_map, reader_started, move;
+    uint32_t changed_n; /* reader thread only: source files that changed while they were read */
     _Atomic int stop;
     pthread_t reader;
 } cp_t;
@@ -92,6 +93,11 @@ int ava1_copy_put(void *ctx, uint8_t type, uint8_t *msg, size_t len) {
 
 static void cp_root(void *ctx, uint32_t id, const uint8_t root[32]) { (void)ava1_apply_root(ctx, id, root); }
 
+static void cp_changed(void *ctx, uint32_t id) {
+    ava1_job_t *j = ctx;
+    ava1_send_note_changed(j, id, C_(j)->changed_n++);
+}
+
 static void *cp_reader(void *arg) {
     ava1_job_t *j = arg;
     cp_t *c = C_(j);
@@ -115,6 +121,7 @@ static void *cp_reader(void *arg) {
     r.durable = c->durable;
     r.put = ava1_copy_put;
     r.root = cp_root;
+    r.changed = cp_changed;
     r.ctx = j;
     r.stop = &c->stop;
     rc = ava1_read_files(&r, NULL, 0);
