@@ -1150,8 +1150,21 @@ async fn a_blocked_device_sending_a_token_is_still_refused() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_c_server_notifies_only_once_welcome_is_sent() {
+    // On a busy machine the reset can land after the Welcome went out, and then the stranger was rightly shown:
+    // another try, on a fresh server.
+    for _ in 0..10 {
+        if welcome_undelivered_is_not_shown().await {
+            return;
+        }
+    }
+    panic!("the Welcome went out before the reset in 10 of 10 tries");
+}
+
+/// False: the Welcome could be sent after all, so this try says nothing.
+async fn welcome_undelivered_is_not_shown() -> bool {
     let d = dir("notify-after-welcome");
     let srv = CServer::start_with(SECRET, &d.join("peers"), opts(60));
+    srv.clear_ends();
     // A stranger that finishes the Noise handshake and resets the connection at once: the
     // server's Welcome cannot be delivered, so nobody is there to pair with.
     {
@@ -1180,11 +1193,20 @@ async fn the_c_server_notifies_only_once_welcome_is_sent() {
         w.send_msg(0, &gen::Hs3 { noise }).await.unwrap();
         // Dropping both halves with a zero linger sends RST.
     }
+    let t = Instant::now();
+    while srv.ends().is_empty() && t.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let ends = srv.ends();
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    if !ends[0].contains("sending the Welcome") {
+        return false;
+    }
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         srv.pair_requests().0,
         0,
-        "nobody was welcomed, nothing shown"
+        "nobody was welcomed, nothing shown: {ends:?}"
     );
     // A real device asking a moment later is shown: the ghost spent no notification.
     let _p = stranger(&srv).await.unwrap();
@@ -1193,6 +1215,7 @@ async fn the_c_server_notifies_only_once_welcome_is_sent() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(srv.pair_requests().0, 1, "the real request was not shown");
+    true
 }
 
 /// Completes the Noise handshake as `me` and resets the connection before the Welcome can

@@ -564,6 +564,80 @@ async fn a_download_survives_writer_starts_that_fail() {
     fix_download(&[("writer_start_fail", 24)], "dl-wstartfail", 0x67).await;
 }
 
+/// The job ends while the reader, its first pass done, is between its look at the stop flag and its wait
+/// for a FileRetry. Pre-fix it missed that wakeup and slept for good, and so did whoever joined it: the
+/// next open of the job (with every other download open behind it) and the node's stop, as here.
+#[test]
+fn a_download_that_ends_while_its_reader_is_about_to_wait_is_freed() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(fix_download(&[("retry_gap_ms", 4000)], "dl-gap", 0x68)); // stops the node at its end
+        let _ = tx.send(());
+    });
+    if rx.recv_timeout(FIX_DEADLINE) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+        panic!("the node did not stop: the download's reader sleeps");
+    }
+    t.join().unwrap();
+}
+
+/// A client goes away while its open still reads a folder (12 s here), and the device's next session opens the
+/// same job. Pre-fix it was refused, with no reason given, until the whole folder had been read for nobody.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_whose_client_has_gone_soon_frees_its_job_id() {
+    ava1_ctest::c_set_read_allowed(true);
+    let d = dir("dl-gone");
+    write_tree(&d.join("console/big"), 1300, |_| 1);
+    std::fs::write(d.join("console/f.bin"), b"small").unwrap();
+    let (me, mine) = paired_client(&d.join("peers"));
+    let (peers, jobs) = (d.join("peers"), d.join("jobs"));
+    let srv = CServer::start_data(SECRET, &peers, &jobs, 200, 2000, 2000, 0);
+    srv.knob("walk_gap_ms", 600);
+    let open = |root: &str| JobOpen {
+        job_id: [0x69; 16],
+        kind: gen::JOB_DOWNLOAD,
+        root: d.join(root).to_str().unwrap().into(),
+        credit: Some(4 << 20),
+        ..Default::default()
+    };
+    let a = connect(&srv.addr(), me.clone(), mine.clone(), "rust", calm())
+        .await
+        .unwrap();
+    a.job([0x69; 16])
+        .control
+        .send(&open("console/big"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    a.close().await;
+    let b = connect(&srv.addr(), me, mine, "rust", calm())
+        .await
+        .unwrap();
+    let mut link = b.job([0x69; 16]);
+    let (t, mut refused) = (std::time::Instant::now(), 0);
+    loop {
+        // A single file: its own open reads no folder.
+        link.control.send(&open("console/f.bin")).await.unwrap();
+        let ack: JobOpenAck = next_control_of(&mut link, JobOpenAck::TYPE)
+            .await
+            .decode()
+            .unwrap();
+        if ack.status == gen::STATUS_OK {
+            break;
+        }
+        assert_eq!(ack.status, gen::ERR_BUSY);
+        assert!(
+            ack.message.is_some_and(|m| m.contains("still closing")),
+            "refused without a reason"
+        );
+        refused += 1;
+        assert!(t.elapsed() < Duration::from_secs(5), "the id stays taken");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(refused > 0, "the first open had already ended");
+}
+
 async fn next_control_of(link: &mut JobLink, ty: u8) -> ava1::conn::Frame {
     loop {
         match tokio::time::timeout(Duration::from_secs(10), link.rx.recv())

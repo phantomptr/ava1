@@ -23,6 +23,27 @@
  * until their Received, so the window is what bounds them. A version 1 receiver grants 64 MiB
  * (SPEC.md §12.4); credit past this is left unused, never refused. */
 #define WINDOW_MAX (64ull << 20)
+#define CHUNK_MAX (4u << 20)
+#define BUNDLE (1u << 20)
+
+/* The settings of ava1_data_cfg_t, 0 = the default. */
+static uint32_t cfg_chunk(void) {
+    uint32_t c = ava1_data_cfg()->send_chunk & ~(uint32_t)(AVA1_GROUP_LEN - 1);
+    if (!ava1_data_cfg()->send_chunk || c > CHUNK_MAX) return CHUNK_MAX;
+    return c ? c : AVA1_GROUP_LEN; /* whole verification groups */
+}
+
+static uint64_t cfg_window(void) {
+    uint64_t v = ava1_data_cfg()->send_window, frame = cfg_chunk();
+    if (!v || v > WINDOW_MAX) return WINDOW_MAX;
+    /* A frame larger than the window would never go out. */
+    if (frame < BUNDLE) frame = BUNDLE;
+    if (frame < ava1_data_cfg()->cutoff) frame = ava1_data_cfg()->cutoff;
+    frame += 64u << 10; /* its header, and a bundle's last record's path */
+    return v < frame ? frame : v;
+}
+
+static uint64_t cfg_ahead(void) { return ava1_data_cfg()->send_ahead ? ava1_data_cfg()->send_ahead : READ_AHEAD; }
 
 static uint64_t now_us(void) {
     struct timespec t;
@@ -32,6 +53,8 @@ static uint64_t now_us(void) {
 
 uint32_t ava1_send_test_fail_sends;
 uint32_t ava1_send_test_fail_writer_starts;
+uint32_t ava1_send_test_retry_gap_ms;
+uint32_t ava1_send_test_walk_gap_ms;
 uint64_t ava1_send_test_chunk_bytes;
 
 /* ---- the reader --------------------------------------------------------------------- */
@@ -429,9 +452,9 @@ static int put_frame(void *ctx, uint8_t type, uint8_t *msg, size_t len) {
     f->len = len;
     f->type = type;
     pthread_mutex_lock(&j->mu);
-    if (s->queued >= READ_AHEAD) {
+    if (s->queued >= cfg_ahead()) {
         uint64_t w0 = now_us();
-        while (s->queued >= READ_AHEAD && !s->stop && !j->stopping) pthread_cond_wait(&j->cv, &j->mu);
+        while (s->queued >= cfg_ahead() && !s->stop && !j->stopping) pthread_cond_wait(&j->cv, &j->mu);
         s->reader_wait_us += now_us() - w0;
     }
     if (s->stop || j->stopping) { /* the job is ending: the read-ahead bound holds to the end */
@@ -495,8 +518,8 @@ static void *reader_main(void *arg) {
     r.src_root = j->src;
     r.single = s->single;
     r.cutoff = cfg->cutoff ? cfg->cutoff : (256u << 10); /* JobOpen carries no cutoff (C6) */
-    r.chunk = 4u << 20;
-    r.bundle = 1u << 20;
+    r.chunk = cfg_chunk();
+    r.bundle = BUNDLE;
     r.skip = &s->skip;
     r.durable = s->durable;
     r.put = put_frame;
@@ -508,17 +531,19 @@ static void *reader_main(void *arg) {
     rc = ava1_read_files(&r, NULL, 0);
     s->reader_end = now_us();
     /* FileRetry: the engine asked for whole files again. */
-    while (rc == 0 && !s->stop && !j->stopping) {
+    while (rc == 0) {
         uint32_t *ids = NULL, n = 0;
+        if (ava1_send_test_retry_gap_ms) ava1_platform_sleep_ms(ava1_send_test_retry_gap_ms);
         pthread_mutex_lock(&j->mu);
-        if (!retry_take_locked(s, &ids, &n)) pthread_cond_wait(&j->cv, &j->mu);
+        /* The end of the job is looked for under the lock, right before each wait: seen before it, one that comes in
+         * between would wake nobody, and whoever joins this thread (role_free) would wait for good. */
+        while (!s->stop && !j->stopping && !retry_take_locked(s, &ids, &n)) pthread_cond_wait(&j->cv, &j->mu);
         pthread_mutex_unlock(&j->mu);
-        if (ids) {
-            r.skip = NULL;    /* a retry is a full re-read of the named files (C8) */
-            r.durable = NULL;
-            rc = ava1_read_files(&r, ids, n);
-            free(ids);
-        }
+        if (!ids) break;
+        r.skip = NULL; /* a retry is a full re-read of the named files (C8) */
+        r.durable = NULL;
+        rc = ava1_read_files(&r, ids, n);
+        free(ids);
     }
     if (rc != 0 && rc != -ECANCELED) ava1_apply_fail(j, AVA1_ERR_IO, "reading the source failed", -rc, 0);
     return NULL;
@@ -532,11 +557,11 @@ typedef struct {
 } wctx2_t;
 
 static uint64_t sat_add(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
-/* Adds to the window, at most WINDOW_MAX: the bytes are peer-controlled (no wrap, no unbounded
+/* Adds to the window, at most cfg_window(): the bytes are peer-controlled (no wrap, no unbounded
  * read-ahead in flight). */
 static uint64_t window_add(uint64_t a, uint64_t b) {
-    uint64_t v = sat_add(a, b);
-    return v > WINDOW_MAX ? WINDOW_MAX : v;
+    uint64_t v = sat_add(a, b), max = cfg_window();
+    return v > max ? max : v;
 }
 
 static void unlink_inflight(snd_t *s, sframe_t *f) {
@@ -836,7 +861,7 @@ static sframe_t *received_locked(ava1_job_t *j, snd_t *s, uint32_t seq) {
 }
 
 /* More window from the receiver (caller holds mu). Credit frames are incremental (R2);
- * the bytes are peer-controlled, so the add saturates at WINDOW_MAX instead of wrapping. */
+ * the bytes are peer-controlled, so the add saturates at cfg_window() instead of wrapping. */
 static void credit_locked(snd_t *s, uint64_t n) { s->credit = window_add(s->credit, n); }
 
 /* One JobMap page against the manifest (caller holds mu): what a receiver may name is bounded by
@@ -1046,6 +1071,14 @@ static void role_free(ava1_job_t *j) {
  * session ended while it waited for the drive must not end the job the device's next session opened. */
 static pthread_mutex_t g_take_mu = PTHREAD_MUTEX_INITIALIZER;
 
+/* Nobody is left to answer once the session has ended, and the job id stays taken until this open is done:
+ * the device's next session would be refused for as long as the rest of the walk takes. */
+static int walk_stop(void *sid) {
+    uint32_t gap = __atomic_load_n(&ava1_send_test_walk_gap_ms, __ATOMIC_SEQ_CST);
+    if (gap) ava1_platform_sleep_ms(gap);
+    return sid && !ava1_server_alive(sid);
+}
+
 ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], const uint8_t *sid,
                            ava1_job_open_ack_t *ack, char *msg, size_t cap) {
     const ava1_data_cfg_t *cfg = ava1_data_cfg();
@@ -1112,18 +1145,23 @@ ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], con
     }
     j = ava1_job_create(o->job_id, peer);
     pthread_mutex_unlock(&g_take_mu);
-    s = j ? calloc(1, sizeof *s) : NULL;
-    if (s) pthread_mutex_init(&s->pump_mu, NULL);
-    if (!j || !s) {
-        if (j) {
-            ava1_job_free_one(o->job_id);
-            ava1_job_put(j);
-        }
-        if (s) pthread_mutex_destroy(&s->pump_mu);
-        free(s);
+    if (!j) {
         ack->status = AVA1_ERR_BUSY;
+        snprintf(msg, cap, "too many jobs, or this job is still closing; try again");
         return NULL;
     }
+    s = calloc(1, sizeof *s);
+    if (!s) {
+        ava1_job_free_one(o->job_id);
+        ava1_job_put(j);
+        ack->status = AVA1_ERR_BUSY;
+        snprintf(msg, cap, "not enough memory for the job");
+        return NULL;
+    }
+    pthread_mutex_init(&s->pump_mu, NULL);
+    /* No park stamp until the open is done: reading a big folder may take longer than park_ms, and the reaper
+     * would take the job away under it. Every way out of here ends the job or stamps it. */
+    j->parked_at_ms = 0;
     j->kind = AVA1_JOB_DOWNLOAD;
     j->flags = o->flags;
     snprintf(j->src, sizeof j->src, "%s", root);
@@ -1131,7 +1169,8 @@ ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], con
     j->role_free = role_free;
     s->single = !S_ISDIR(st.st_mode);
     s->t_open = now_us();
-    rc = s->single ? ava1_mstore_single(&j->m, root) : ava1_mstore_walk_deny(&j->m, root, AVA1_WALK_FOLLOW, cfg->refuse_link);
+    rc = s->single ? ava1_mstore_single(&j->m, root)
+                   : ava1_mstore_walk_until(&j->m, root, AVA1_WALK_FOLLOW, cfg->refuse_link, walk_stop, (void *)(uintptr_t)sid);
     s->walk_us = now_us() - s->t_open;
     s->credit = window_add(0, o->has_credit ? o->credit : (16u << 20));
     if (rc != 0 || ava1_bits_init(&s->skip, j->m.n) != 0 ||
@@ -1148,10 +1187,12 @@ ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], con
     j->on_tick = on_tick;
     if (ava1_apply_start(j) != 0) {
         ack->status = AVA1_ERR_INTERNAL;
+        snprintf(msg, cap, "cannot start the job's threads");
         ava1_job_free_one(o->job_id);
         ava1_job_put(j);
         return NULL;
     }
+    j->parked_at_ms = ava1_mono_ms(); /* until a session attaches */
     ack->status = AVA1_STATUS_OK;
     return j;
 }

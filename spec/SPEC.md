@@ -745,7 +745,7 @@ or `job.copy` whose root is, or lies inside or around, the root of another job t
 (and, for a move, its source) is answered `ERR_BUSY`; parked jobs count, because they can resume.
 When a session ends its jobs are parked, not ended: they stay listed, detached, for 10 minutes
 and then leave the table; their journal stays on disk (§14.3), so a later `JobOpen` resumes them.
-A finished upload or download leaves the table 10 s after it ended (its `JobDone` went out or came in), whether
+A finished upload or download leaves the table 10 s after it ended (the C node: `ended_ms`; its `JobDone` went out or came in), whether
 or not its session goes on: a session runs job after job, so the jobs it ended must not hold the table until it
 ends. A `JobOpen` that finds the table full takes the slot of the ended upload or download (with nothing left
 to settle) that ended longest ago instead of answering `ERR_BUSY` (a reopen of an upload replays its journal; a download starts over). A finished local job
@@ -945,7 +945,10 @@ A finished file whose path no longer exists (someone deleted it since) is not in
 the job had ended: the receiver looks for each one, and the sender sends the missing ones again. A path that
 exists counts whatever it holds, since a finished file is its owner's to change. When the job was staged and
 its tree is already at `<root>`, the receiver goes on there as in a merge and journals an Open that is not
-staged; a changed manifest for such a job (§11.5) is taken up the same way.
+staged; a changed manifest for such a job (§11.5) is taken up the same way. So is a job whose progress cannot be
+used (its manifest is unreadable, or is not the one the journal names: a stop between the two writes) when its journal
+says it held `<root>` and the tree has reached it. When the tree has not, the job stages afresh, and what earlier runs
+left in `<root>.ava-part` is removed first.
 
 13.5 Read-back (`JF_READBACK`). Every check above hashes the bytes as they arrived, so a write that
 landed wrong on the drive (a short or misplaced write, a filesystem or drive fault, another process

@@ -3,6 +3,44 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## 1.0.26
+
+Settings for hosts with little memory, and downloads of very large folders (C). The wire format and the journal are
+unchanged, and without the new settings everything works as before.
+
+- Opening a download could fail with "the job could not be attached" when reading its folder took longer than a parked
+  job is kept (10 minutes, or less where an application sets `park_ms`). That time now starts after the folder is read.
+- New settings: how much memory a download may use (`send_window`, `send_ahead`, `send_chunk`), how long an ended transfer
+  keeps its threads (`ended_ms`), and how many files the program may have open (`fd_limit`), so that AVA1 need not find
+  out by opening files until the system refuses. See [the C library's guide](docs/c-library.md).
+- Log lines name what could not be sent when a connection breaks, and print addresses correctly on every processor.
+
+An application built from the C source must be compiled again as a whole: the settings structure has grown.
+
+## 1.0.25
+
+Reopening a download right after its app was killed (C). The wire format and the journal are unchanged.
+
+- When an app went away while the sender was still reading the folder to send, the sender read it to the end for nobody,
+  and refused to open the same download again until then. It now stops soon after the app is gone. An app that reopens at
+  once can still be refused for a moment and should try again.
+- That refusal, and two rarer ones (out of memory, threads that cannot start), now say why.
+
+## 1.0.24
+
+Folder updates that got stuck, and downloads that could block the node (C). The wire format and the journal are
+unchanged.
+
+- A finished folder that was sent again with changes could get stuck: if the receiver could not save its records at that
+  moment (a full drive, a failed write, a power cut), every later send under the same job id ended with "the destination
+  is not empty". The folder itself was not damaged, but never got the update. It is now updated in place.
+- An unfinished new folder that had to start over after such a failure could be delivered with files that are no longer
+  in the source. What the earlier runs left is now removed first.
+- A folder already stuck this way with an older version goes through once something in it has changed, or under a new
+  job id. In the first case the copy left beside it (`.ava-part`) is now removed; before, it stayed for good.
+- A download that ended or was cut off at the wrong moment could leave one of its threads asleep for good. Opening the
+  same download again then hung, every other new download with it, and the node could not be stopped.
+
 ## 1.0.23
 
 Files lost after a power cut when the receiver had been out of memory (C). The wire format and the journal are unchanged.

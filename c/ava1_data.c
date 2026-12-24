@@ -164,7 +164,9 @@ static void *recover_main(void *arg) {
 
 uint32_t ava1_data_test_fd_budget;
 uint32_t ava1_data_test_cal_peak;
+uint32_t ava1_data_test_fd_probes;
 static uint32_t g_fd_budget = 512 - 128;
+static uint32_t g_fd_set; /* cfg.fd_limit's budget; 0 = g_fd_budget */
 static uint32_t g_pend_open, g_pend_peak;
 static int g_fd_logged;
 
@@ -174,6 +176,7 @@ static int g_fd_logged;
 static uint32_t fd_probe(int *stop_errno) {
     int *fds = malloc(FD_PROBE_MAX * sizeof *fds);
     uint32_t n = 0;
+    ava1_data_test_fd_probes++;
     *stop_errno = 0;
     if (!fds) { *stop_errno = ENOMEM; return 0; }
     while (n < FD_PROBE_MAX) {
@@ -190,6 +193,8 @@ static uint32_t fd_probe(int *stop_errno) {
 }
 
 static int g_fd_probed;
+
+static uint32_t fd_share(uint64_t limit) { return limit > 144 ? (uint32_t)(limit - 128) : 16; }
 
 static void fd_limit_init(void) {
     struct rlimit rl;
@@ -221,11 +226,11 @@ static void fd_limit_init(void) {
     } else if (!g_fd_logged) {
         fprintf(stderr, "[ava1] getrlimit(RLIMIT_NOFILE) failed: %s; assuming 512\n", strerror(errno));
     }
-    g_fd_budget = soft > 144 ? (uint32_t)(soft - 128) : 16;
+    g_fd_budget = fd_share(soft);
     {
         int e;
         uint32_t got = fd_probe(&e);
-        uint32_t cap = got > 144 ? got - 128 : 16;
+        uint32_t cap = fd_share(got);
         if (!g_fd_logged)
             fprintf(stderr, "[ava1] fd probe: %u opened, stopped by %s%s\n", got, e ? strerror(e) : "the probe bound",
                     e ? "" : " (4096)");
@@ -240,7 +245,7 @@ void ava1_fd_limits_probe(void) { fd_limit_init(); }
 
 uint32_t ava1_fd_budget(void) {
     uint32_t t = __atomic_load_n(&ava1_data_test_fd_budget, __ATOMIC_SEQ_CST);
-    return t ? t : g_fd_budget;
+    return t ? t : g_fd_set ? g_fd_set : g_fd_budget;
 }
 
 uint32_t ava1_pend_share(void) {
@@ -389,7 +394,8 @@ int ava1_data_start(const ava1_data_cfg_t *cfg) {
     if (!D.cfg.recover_every_ms) D.cfg.recover_every_ms = 10000u;
     if (!D.cfg.recover_max) D.cfg.recover_max = 4u;
     D.budget_free = D.cfg.budget;
-    fd_limit_init();
+    g_fd_set = D.cfg.fd_limit ? fd_share(D.cfg.fd_limit) : 0;
+    if (!g_fd_set) fd_limit_init();
     __atomic_store_n(&g_pend_open, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&ava1_data_test_fd_budget, 0, __ATOMIC_SEQ_CST);
     D.admitted = 0;

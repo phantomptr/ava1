@@ -50,6 +50,9 @@ void ava1_send_start(ava1_job_t *j);
  * adds every Chunk byte the download sender queues. */
 extern uint32_t ava1_send_test_fail_sends;
 extern uint32_t ava1_send_test_fail_writer_starts;
+/* The reader, done with its first pass, waits this long before it takes the job's lock to look for a FileRetry. */
+extern uint32_t ava1_send_test_retry_gap_ms;
+extern uint32_t ava1_send_test_walk_gap_ms; /* an open's walk waits this long each time it asks whether to go on */
 extern uint64_t ava1_send_test_chunk_bytes;
 /* Whether the per-download stage-timer line is on (flag file or AVA1_TIMING). */
 int ava1_send_timing_enabled(void);

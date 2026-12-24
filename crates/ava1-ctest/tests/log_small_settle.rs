@@ -98,9 +98,12 @@ async fn a_settle_wait_that_times_out_is_a_warning_not_a_clean_success() {
 async fn cancelling_ends_the_settle_wait_at_once_with_a_warning() {
     let t = Instant::now();
     let (r, _pg, _root, _d) = send_once("settle-cancel", 0x83, |o| {
-        let c = o.cancel.clone();
+        let (c, pg) = (o.cancel.clone(), o.progress.clone());
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            // only once the upload itself is done: on a slow machine that took longer than a fixed wait
+            while !pg.settling.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             c.store(true, Ordering::Relaxed);
         });
     })
