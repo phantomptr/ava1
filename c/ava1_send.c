@@ -23,6 +23,27 @@
  * until their Received, so the window is what bounds them. A version 1 receiver grants 64 MiB
  * (SPEC.md §12.4); credit past this is left unused, never refused. */
 #define WINDOW_MAX (64ull << 20)
+#define CHUNK_MAX (4u << 20)
+#define BUNDLE (1u << 20)
+
+/* The settings of ava1_data_cfg_t, 0 = the default. */
+static uint32_t cfg_chunk(void) {
+    uint32_t c = ava1_data_cfg()->send_chunk & ~(uint32_t)(AVA1_GROUP_LEN - 1);
+    if (!ava1_data_cfg()->send_chunk || c > CHUNK_MAX) return CHUNK_MAX;
+    return c ? c : AVA1_GROUP_LEN; /* whole verification groups */
+}
+
+static uint64_t cfg_window(void) {
+    uint64_t v = ava1_data_cfg()->send_window, frame = cfg_chunk();
+    if (!v || v > WINDOW_MAX) return WINDOW_MAX;
+    /* A frame larger than the window would never go out. */
+    if (frame < BUNDLE) frame = BUNDLE;
+    if (frame < ava1_data_cfg()->cutoff) frame = ava1_data_cfg()->cutoff;
+    frame += 64u << 10; /* its header, and a bundle's last record's path */
+    return v < frame ? frame : v;
+}
+
+static uint64_t cfg_ahead(void) { return ava1_data_cfg()->send_ahead ? ava1_data_cfg()->send_ahead : READ_AHEAD; }
 
 static uint64_t now_us(void) {
     struct timespec t;
@@ -431,9 +452,9 @@ static int put_frame(void *ctx, uint8_t type, uint8_t *msg, size_t len) {
     f->len = len;
     f->type = type;
     pthread_mutex_lock(&j->mu);
-    if (s->queued >= READ_AHEAD) {
+    if (s->queued >= cfg_ahead()) {
         uint64_t w0 = now_us();
-        while (s->queued >= READ_AHEAD && !s->stop && !j->stopping) pthread_cond_wait(&j->cv, &j->mu);
+        while (s->queued >= cfg_ahead() && !s->stop && !j->stopping) pthread_cond_wait(&j->cv, &j->mu);
         s->reader_wait_us += now_us() - w0;
     }
     if (s->stop || j->stopping) { /* the job is ending: the read-ahead bound holds to the end */
@@ -497,8 +518,8 @@ static void *reader_main(void *arg) {
     r.src_root = j->src;
     r.single = s->single;
     r.cutoff = cfg->cutoff ? cfg->cutoff : (256u << 10); /* JobOpen carries no cutoff (C6) */
-    r.chunk = 4u << 20;
-    r.bundle = 1u << 20;
+    r.chunk = cfg_chunk();
+    r.bundle = BUNDLE;
     r.skip = &s->skip;
     r.durable = s->durable;
     r.put = put_frame;
@@ -536,11 +557,11 @@ typedef struct {
 } wctx2_t;
 
 static uint64_t sat_add(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
-/* Adds to the window, at most WINDOW_MAX: the bytes are peer-controlled (no wrap, no unbounded
+/* Adds to the window, at most cfg_window(): the bytes are peer-controlled (no wrap, no unbounded
  * read-ahead in flight). */
 static uint64_t window_add(uint64_t a, uint64_t b) {
-    uint64_t v = sat_add(a, b);
-    return v > WINDOW_MAX ? WINDOW_MAX : v;
+    uint64_t v = sat_add(a, b), max = cfg_window();
+    return v > max ? max : v;
 }
 
 static void unlink_inflight(snd_t *s, sframe_t *f) {
@@ -840,7 +861,7 @@ static sframe_t *received_locked(ava1_job_t *j, snd_t *s, uint32_t seq) {
 }
 
 /* More window from the receiver (caller holds mu). Credit frames are incremental (R2);
- * the bytes are peer-controlled, so the add saturates at WINDOW_MAX instead of wrapping. */
+ * the bytes are peer-controlled, so the add saturates at cfg_window() instead of wrapping. */
 static void credit_locked(snd_t *s, uint64_t n) { s->credit = window_add(s->credit, n); }
 
 /* One JobMap page against the manifest (caller holds mu): what a receiver may name is bounded by
@@ -1138,6 +1159,9 @@ ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], con
         return NULL;
     }
     pthread_mutex_init(&s->pump_mu, NULL);
+    /* No park stamp until the open is done: reading a big folder may take longer than park_ms, and the reaper
+     * would take the job away under it. Every way out of here ends the job or stamps it. */
+    j->parked_at_ms = 0;
     j->kind = AVA1_JOB_DOWNLOAD;
     j->flags = o->flags;
     snprintf(j->src, sizeof j->src, "%s", root);
@@ -1168,6 +1192,7 @@ ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], con
         ava1_job_put(j);
         return NULL;
     }
+    j->parked_at_ms = ava1_mono_ms(); /* until a session attaches */
     ack->status = AVA1_STATUS_OK;
     return j;
 }

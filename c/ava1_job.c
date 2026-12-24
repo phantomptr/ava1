@@ -401,7 +401,8 @@ void ava1_job_reap(uint64_t now_ms) {
     ava1_job_t *gone[AVA1_MAX_JOBS];
     int i, n = 0;
     uint64_t age = ava1_data_cfg()->park_ms ? ava1_data_cfg()->park_ms : AVA1_PARK_MS;
-    uint64_t done_age = age < 10000u ? age : 10000u;
+    uint64_t ended = ava1_data_cfg()->ended_ms ? ava1_data_cfg()->ended_ms : AVA1_ENDED_MS;
+    uint64_t done_age = age < ended ? age : ended;
     pthread_mutex_lock(&T.mu);
     for (i = 0; i < AVA1_MAX_JOBS; i++) {
         ava1_job_t *j = T.jobs[i];
@@ -415,7 +416,7 @@ void ava1_job_reap(uint64_t now_ms) {
         if (!j) continue;
         if (j->attached) {
             /* An upload or download ends on the session that ran it, and that session goes on to the
-             * next job: the ended one leaves the table 10 s after it ended, as if its session had let go
+             * next job: the ended one leaves the table ended_ms after it ended, as if its session had let go
              * of it (SPEC.md §11.7), not when the session ends (#475). */
             if (transfer_ended(j) && now_ms > j->concluded_ms + done_age) {
                 gone[n++] = j;

@@ -3,6 +3,20 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## 1.0.26
+
+Settings for hosts with little memory, and downloads of very large folders (C). The wire format and the journal are
+unchanged, and without the new settings everything works as before.
+
+- Opening a download could fail with "the job could not be attached" when reading its folder took longer than a parked
+  job is kept (10 minutes, or less where an application sets `park_ms`). That time now starts after the folder is read.
+- New settings: how much memory a download may use (`send_window`, `send_ahead`, `send_chunk`), how long an ended transfer
+  keeps its threads (`ended_ms`), and how many files the program may have open (`fd_limit`), so that AVA1 need not find
+  out by opening files until the system refuses. See [the C library's guide](docs/c-library.md).
+- Log lines name what could not be sent when a connection breaks, and print addresses correctly on every processor.
+
+An application built from the C source must be compiled again as a whole: the settings structure has grown.
+
 ## 1.0.25
 
 Reopening a download right after its app was killed (C). The wire format and the journal are unchanged.

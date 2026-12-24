@@ -65,6 +65,25 @@ these.
 `ava1_events_set_path(path)` turns on a small human-readable event log (one line per job event,
 rolled at 1 MiB) that is useful in bug reports.
 
+## A host with little memory
+
+The defaults suit a console with room to spare. In `ava1_data_cfg_t`, 0 keeps the default:
+
+| Field | Default | What it bounds |
+|---|---|---|
+| `budget` | 96 MiB | uploads: data received and not yet written, all jobs together. At least 8 MiB. |
+| `ctl_cap` | 64 MiB | control messages waiting for their job (a worst case, not normal use) |
+| `workers_start`, `workers_min`, `workers_max` | 4, 2, 16 | threads that write an upload |
+| `send_window` | 64 MiB | a download: data under way and not yet confirmed |
+| `send_ahead` | 32 MiB | a download: data read and waiting for a lane |
+| `send_chunk` | 4 MiB | a download: one piece of a large file |
+| `ended_ms` | 10 s | how long an ended transfer keeps its threads, for a late status question |
+| `fd_limit` | probed | how many files the program may have open. Set it where opening files until the system refuses would disturb others. |
+
+A download holds up to `send_window` + `send_ahead` and a few pieces of `send_chunk` (a file of 64 MiB or more is read
+`copy_ahead` pieces ahead, see `ava1_tune.h`). Smaller values make a fast link slower. For a program with 64 MiB in
+all, 8, 4 and 1 MiB are a start. The file list of a job is in memory too and grows with the number of files.
+
 ## Long operations
 
 An application's long-running work (deleting a tree, hashing, unpacking) can run as a job that

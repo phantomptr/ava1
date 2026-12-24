@@ -25,7 +25,8 @@ typedef struct {
     int (*refuse_link)(const char *abs);
     uint32_t fsync_delay_us;              /* tests: a slow disk */
     int crash_at;                         /* tests: AVA1_CRASH_* */
-    uint32_t park_ms;                     /* a parked job is freed after this; 0 = AVA1_PARK_MS */
+    uint32_t park_ms;                     /* a parked job is freed after this; 0 = AVA1_PARK_MS. An open that still
+                                           * reads its folder is not parked. */
     /* Control-frame bytes queued for jobs (their inboxes and the frames behind a JobOpen
      * still opening), all jobs together; 0 = 64 MiB. Past it, the job ends with ERR_BUSY. */
     uint32_t ctl_cap;
@@ -43,6 +44,18 @@ typedef struct {
      * resumed (its journal held done or partial files when it opened or reattached) uses resume_progress_ms. */
     uint32_t progress_ms;
     uint32_t resume_progress_ms;          /* the same for a resumed job; 0 = AVA1_RESUME_PROGRESS_MS */
+    /* The memory one download (a job this node sends) may hold; 0 = the default, which is also the most for
+     * send_window and send_chunk. */
+    uint32_t send_window;                 /* bytes under way, not yet confirmed; 0 = 64 MiB. At least one frame. */
+    uint32_t send_ahead;                  /* bytes read and waiting for a lane; 0 = 32 MiB. One frame may go past it. */
+    uint32_t send_chunk;                  /* a large file's piece, whole MiB from 1 to 4; 0 = 4 MiB */
+    /* An ended upload or download keeps its threads and its place in the job table this long, for a late
+     * Status; 0 = 10000, and never longer than park_ms. */
+    uint32_t ended_ms;
+    /* The descriptors this program may have open, when the host knows: nothing is probed and RLIMIT_NOFILE is
+     * left alone. 128 of them are kept for connections and other files. 0 = raise the limit and probe
+     * (ava1_fd_limits_probe). */
+    uint32_t fd_limit;
 } ava1_data_cfg_t;
 /* 3 x dead_after (12 s): generous, so a slow-but-moving link or drive is never cut. A resumed job may
  * spend a long time with the sender hashing durable groups it will not resend (no frame), so it waits
@@ -108,6 +121,7 @@ int ava1_pend_full(void);  /* the global pending-fd count has reached its share 
 /* Tests only: 0 = derive from the limit; else forces the budget. Peaks are high-water marks
  * since the last reset. */
 extern uint32_t ava1_data_test_fd_budget;
+extern uint32_t ava1_data_test_fd_probes; /* how often the descriptor ceiling was probed */
 /* Large-file descriptors (a part file, and an outboard from two groups up, per open file): all jobs
  * share a quarter of the budget, one job half of that. try_reserve takes `n` or returns 0. */
 uint32_t ava1_lf_share(void);
