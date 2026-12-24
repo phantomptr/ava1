@@ -3,6 +3,18 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## 1.0.24
+
+Updating a folder that was already sent (C). The wire format and the journal are unchanged.
+
+- A finished folder that was sent again with changes could get stuck: if the receiver could not save its records at that
+  moment (a full drive, a failed write, a power cut), every later send under the same job id ended with "the destination
+  is not empty". The folder itself was not damaged, but never got the update. It is now updated in place.
+- An unfinished new folder that had to start over after such a failure could be delivered with files that are no longer
+  in the source. What the earlier runs left is now removed first.
+- A folder already stuck this way with an older version goes through once something in it has changed, or under a new
+  job id. In the first case the copy left beside it (`.ava-part`) is now removed; before, it stayed for good.
+
 ## 1.0.23
 
 Files lost after a power cut when the receiver had been out of memory (C). The wire format and the journal are unchanged.

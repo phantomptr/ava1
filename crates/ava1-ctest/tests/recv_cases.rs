@@ -153,3 +153,23 @@ fn a_sweep_that_cannot_note_a_folder_is_tried_again() {
 fn files_of_failed_sweeps_keep_their_place() {
     case(27, "sweepback");
 }
+
+#[test]
+fn a_finished_folder_whose_change_was_not_journaled_is_updated_in_place() {
+    case(28, "notjournaled");
+}
+
+#[test]
+fn a_finished_folder_whose_manifest_is_gone_is_updated_in_place() {
+    case(29, "nomanifest");
+}
+
+#[test]
+fn a_staged_folder_that_starts_over_leaves_nothing_behind() {
+    case(30, "startover");
+}
+
+#[test]
+fn a_refused_folder_sent_with_changes_leaves_no_copy() {
+    case(31, "refused");
+}

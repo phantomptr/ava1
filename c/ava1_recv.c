@@ -314,6 +314,23 @@ static int done_is_final(uint16_t status) {
     return status == AVA1_STATUS_OK || status == AVA1_ERR_EXISTS || status == AVA1_ERR_CROSS_DEVICE;
 }
 
+/* A job whose progress cannot be used, and whose journal says it staged and held <root>: nonzero when <root> is
+ * its finished folder. Then <root> has entries (while the job stages, it is our empty lock folder) and the
+ * .ava-part is gone, or the journal has the Done (`ended_ok`), whatever has taken that name since. */
+static int landed_before(const ava1_job_t *j, int ended_ok) {
+    char part[AVA1_PATH_CAP];
+    struct stat st;
+    struct dirent *de;
+    DIR *d;
+    int any = 0;
+    snprintf(part, sizeof part, "%s.ava-part", j->root);
+    if (!ended_ok && (lstat(part, &st) == 0 || errno != ENOENT)) return 0;
+    if (lstat(j->root, &st) != 0 || !S_ISDIR(st.st_mode) || !(d = opendir(j->root))) return 0;
+    while (!any && (de = readdir(d)) != NULL) any = strcmp(de->d_name, ".") != 0 && strcmp(de->d_name, "..") != 0;
+    closedir(d);
+    return any;
+}
+
 #define LOAD_UNRECOVERED (-2) /* load_from_disk: its log could not be recovered now; the directory must stay */
 
 /* Loads <dir>/manifest and replays <dir>/journal. 0 when a usable earlier job was found:
@@ -425,7 +442,7 @@ uint32_t ava1_recv_recover_pass(const char *jobs_dir, uint32_t max) {
         cursor = at + 1; /* the next pass starts behind this one, whatever came of it */
         tried++;
         if (ava1_jnl_peek_open(dir, buf, sizeof buf, &o) != 0 || o.kind != AVA1_JOB_UPLOAD || o.root_len >= AVA1_MAX_PATH) {
-            fprintf(stderr, "[ava1] recovery: %s holds a log but its journal cannot be opened; left for the GC ceiling\n", names[at]);
+            fprintf(stderr, "[ava1] recovery: %s holds a log but no journal that can be read now; skipped\n", names[at]);
             continue;
         }
         if (!(j = ava1_job_create(id, zero_owner))) continue; /* listed: a real session owns it */
@@ -709,6 +726,7 @@ ava1_job_t *ava1_recv_open(const ava1_recv_spec_t *s, ava1_job_open_ack_t *ack, 
         return refuse(ack, AVA1_ERR_BUSY, msg, cap, "files of this job could not be recovered on the console; try again");
     }
     if (loaded != 0) {
+        int ended_ok = j->replay_done && j->replay_status == AVA1_STATUS_OK;
         drop_state(j); /* no usable progress on disk: a new job */
         if (peeked) {
             /* Its journal is this job's, only its progress is not usable (a crash between
@@ -716,6 +734,10 @@ ava1_job_t *ava1_recv_open(const ava1_recv_spec_t *s, ava1_job_open_ack_t *ack, 
              * <root> still stand, or our own lock folder would turn into a merge target. */
             j->staged = peek_staged & 1;
             j->dest_held = (peek_staged & AVA1_STAGED_HELD) != 0;
+            /* But a folder that has reached its place is updated there. Staged again, it would end as a second
+             * one that cannot replace the first: ERR_EXISTS, on this run and every later one. */
+            if (j->staged && j->dest_held && !(j->flags & AVA1_JF_SINGLE_FILE) && landed_before(j, ended_ok))
+                j->staged = j->dest_held = 0;
         } else {
             j->staged = !(s->flags & AVA1_JF_SINGLE_FILE) && stat(s->root, &st) != 0;
         }
@@ -1563,6 +1585,17 @@ static void answer(ava1_job_t *j) {
     ava1_apply_readback_resumed(j);
 }
 
+/* Removes what this job staged in <root>.ava-part (not when another job's journal names it too). An errno. */
+static int clear_staged(const ava1_job_t *j) {
+    const char *self = strrchr(j->dir, '/');
+    char part[AVA1_PATH_CAP];
+    int rc;
+    snprintf(part, sizeof part, "%s.ava-part", j->root);
+    if (!self || ava1_part_shared(ava1_data_cfg()->jobs_dir, self + 1, part)) return 0;
+    rc = ava1_rm_tree(part);
+    return rc == -ENOENT ? 0 : -rc;
+}
+
 /* A new or changed manifest becomes the job's: written, then journaled. */
 static uint16_t adopt(ava1_job_t *j, ava1_mstore_t *in, const uint8_t hash[32], char *msg, size_t cap) {
     ava1_bits_t changed;
@@ -1613,6 +1646,13 @@ static uint16_t adopt(ava1_job_t *j, ava1_mstore_t *in, const uint8_t hash[32], 
     }
     if (fresh) {
         ava1_jnl_open_t o;
+        /* A staged job that starts over (one that is new holds nothing yet): what its earlier runs left goes, or
+         * the final rename would deliver files the new manifest does not have. */
+        int e = j->staged && j->dest_held && !(j->flags & AVA1_JF_SINGLE_FILE) ? clear_staged(j) : 0;
+        if (e) {
+            snprintf(msg, cap, "clearing the unfinished copy failed: %s", strerror(e));
+            return AVA1_ERR_IO;
+        }
         if ((st = take_dest(j, 1, msg, cap)) != AVA1_STATUS_OK) return st;
         if (ava1_data_cfg()->crash_at == AVA1_CRASH_AFTER_TAKE) {
             ava1_apply_crash(j);
@@ -1679,6 +1719,7 @@ static void recv_events_take(ava1_job_t *j) {
     uint8_t ehash[32], hash[32];
     char msg[160] = "";
     uint16_t st;
+    int refused = 0; /* it had ended ERR_EXISTS: its whole tree is still in the .ava-part */
     pthread_mutex_lock(&j->mu);
     end = j->ev_end;
     res = j->ev_resume;
@@ -1730,8 +1771,10 @@ static void recv_events_take(ava1_job_t *j) {
     /* A new file list for a staged job whose tree has reached its place (it had finished): the changes are
      * made there. Staged again, they would end as a second tree that cannot replace the first. */
     if (j->have_manifest && !j->prepared && memcmp(hash, j->manifest_hash, 32) != 0 && tree_in_place(j) &&
-        (j->replay_done || (j->m.files > 0 && j->files_done >= j->m.files)))
+        (j->replay_done || (j->m.files > 0 && j->files_done >= j->m.files))) {
+        refused = j->replay_done && j->replay_status == AVA1_ERR_EXISTS;
         work_in_place(j);
+    }
     /* A merge writes each file through `<path>.ava-part` beside it: an entry of that name would share
      * it with the file's part, and either one's bytes would land in the other. Refused before the
      * manifest is stored or journaled (and for one an earlier version stored: it is checked again). */
@@ -1778,6 +1821,8 @@ static void recv_events_take(ava1_job_t *j) {
             ava1_apply_fail(j, st, msg, 0, 0);
             return;
         }
+        /* The journal says "in place" from here on, so nothing else would ever remove that copy. */
+        if (refused) (void)clear_staged(j);
     }
     answer(j);
 }

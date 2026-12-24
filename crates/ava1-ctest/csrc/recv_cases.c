@@ -950,6 +950,129 @@ static const char *files_of_failed_sweeps_keep_their_place(void) {
     return NULL;
 }
 
+/* TREE with b changed and a file more. */
+static const ent_t TREE2[4] = { { "b", 4000, 6 }, { "n", 4000, 5 }, { "sce_sys/param.json", 4000, 5 }, { "z", 262144, 5 } };
+
+/* The journal of the job cannot be written, or can again. */
+static int journal_blocked(int on) {
+    char d[600], t[700];
+    ava1_job_dir(cfg.jobs_dir, ID, d, sizeof d);
+    snprintf(t, sizeof t, "%s/journal.tmp", d);
+    return on ? mkdir(t, 0755) : rmdir(t);
+}
+
+/* `e` is offered, and stored, but its journal cannot be written: on the drive as after a power cut between the two. */
+static const char *offer_without_journal(const ent_t *e, uint32_t n) {
+    ava1_job_t *j;
+    counts_reset();
+    CHECK(journal_blocked(1) == 0);
+    CHECK((j = open_job(0, NULL)) != NULL);
+    manifest(j, e, n);
+    WAIT(GET(n_maps) && GET(n_dones), 30000);
+    CHECK(GET(map_status) == AVA1_ERR_IO && GET(done_status) == AVA1_ERR_IO);
+    ava1_job_put(j);
+    CHECK(journal_blocked(0) == 0);
+    return NULL;
+}
+
+/* TREE2 goes into the folder that is there: nothing is staged beside it. */
+static const char *send_tree2(void) {
+    ava1_job_t *j;
+    TRY(offer(TREE2, 4, &j));
+    CHECK(!there(".ava-part"));
+    send_small(j, 0, 'b', 4000);
+    send_small(j, 1, 'N', 4000);
+    send_small(j, 2, 'P', 4000);
+    send_root(j, 3, 262144);
+    send_chunk(j, 3, 262144);
+    WAIT(GET(n_dones), 30000);
+    CHECK(GET(done_status) == AVA1_STATUS_OK);
+    ava1_job_put(j);
+    CHECK(is_file("b", 'b', 4000) && is_file("n", 'N', 4000) && is_file("sce_sys/param.json", 'P', 4000));
+    CHECK(there("/z") && there("/own") && !there(".ava-part") && !there("/z.ava-part"));
+    return NULL;
+}
+
+/* A file of the user's own in the finished folder: it stays. */
+static const char *own_file(void) {
+    char p[600];
+    FILE *f;
+    snprintf(p, sizeof p, "%s/own", root);
+    CHECK((f = fopen(p, "w")) != NULL);
+    fclose(f);
+    return NULL;
+}
+
+/* A finished folder is sent again with changes and the journal cannot be written at that moment. Every later
+ * run once staged the whole folder again and ended ERR_EXISTS, for good. */
+static const char *a_finished_folder_whose_change_was_not_journaled(void) {
+    TRY(send_tree());
+    TRY(own_file());
+    restart();
+    TRY(offer_without_journal(TREE2, 4));
+    TRY(send_tree2());
+    restart(); /* and it is a finished job like any other */
+    TRY(offer_without_journal(TREE, 3));
+    restart(); /* the same, with the node started again in between */
+    return send_tree2();
+}
+
+/* The same without a stored manifest (it cannot be read, or memory ran out loading it). */
+static const char *a_finished_folder_whose_manifest_is_gone(void) {
+    char d[600], p[700];
+    TRY(send_tree());
+    TRY(own_file());
+    ava1_data_stop();
+    ava1_job_dir(cfg.jobs_dir, ID, d, sizeof d);
+    snprintf(p, sizeof p, "%s/manifest", d);
+    CHECK(unlink(p) == 0);
+    restart();
+    return send_tree2();
+}
+
+/* An unfinished folder that has to start over stays staged, and nothing of the earlier runs is delivered with it. */
+static const char *a_staged_folder_that_starts_over_leaves_nothing_behind(void) {
+    static const ent_t first[3] = { { "a", 4000, 5 }, { "b", 4000, 5 }, { "c", 4000, 5 } };
+    static const ent_t second[3] = { { "a", 4000, 5 }, { "b", 4000, 5 }, { "e", 4000, 5 } };
+    static const ent_t third[2] = { { "b", 4000, 5 }, { "e", 4000, 5 } };
+    ava1_job_t *j;
+    TRY(offer(first, 3, &j));
+    send_small(j, 0, 'A', 4000);
+    send_small(j, 1, 'B', 4000);
+    WAIT(j->files_done == 2, 30000);
+    ava1_job_put(j);
+    restart();
+    TRY(offer_without_journal(second, 3));
+    restart();
+    TRY(offer(third, 2, &j));
+    CHECK(there(".ava-part") && !there("/b") && !j->files_done);
+    send_small(j, 0, 'b', 4000);
+    send_small(j, 1, 'E', 4000);
+    WAIT(GET(n_dones), 30000);
+    CHECK(GET(done_status) == AVA1_STATUS_OK);
+    ava1_job_put(j);
+    CHECK(is_file("b", 'b', 4000) && is_file("e", 'E', 4000) && !there(".ava-part"));
+    CHECK(!there("/a"));
+    return NULL;
+}
+
+/* A folder that could not take its place (something was in the way) and is then sent with changes goes into
+ * that place, and the copy that waited beside it does not stay for good. */
+static const char *a_refused_folder_sent_with_changes_leaves_no_copy(void) {
+    ava1_job_t *j;
+    TRY(offer(TREE, 3, &j));
+    TRY(own_file());
+    send_small(j, 0, 'B', 4000);
+    send_small(j, 1, 'P', 4000);
+    send_root(j, 2, 262144);
+    send_chunk(j, 2, 262144);
+    WAIT(GET(n_dones), 30000);
+    CHECK(GET(done_status) == AVA1_ERR_EXISTS && there(".ava-part"));
+    ava1_job_put(j);
+    restart();
+    return send_tree2();
+}
+
 const char *ava1_test_recv_case(int n, const char *base) {
     static const char *(*const cases[])(void) = {
         recovery_keeps_the_log,
@@ -980,6 +1103,10 @@ const char *ava1_test_recv_case(int n, const char *base) {
         a_batch_the_sweep_queue_has_no_room_for_fails,
         a_sweep_that_cannot_note_a_folder_is_tried_again,
         files_of_failed_sweeps_keep_their_place,
+        a_finished_folder_whose_change_was_not_journaled,
+        a_finished_folder_whose_manifest_is_gone,
+        a_staged_folder_that_starts_over_leaves_nothing_behind,
+        a_refused_folder_sent_with_changes_leaves_no_copy,
     };
     int (*was)(ava1_job_t *, int, uint32_t) = ava1_apply_fault;
     const char *r;
