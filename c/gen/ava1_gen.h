@@ -1148,6 +1148,13 @@ typedef struct {
     /* Whole 1 MiB groups, except at the end of the file. */
     const uint8_t *data;
     uint32_t data_len;
+    /* What the sender hashed each group of `data` to when it read it: 32 bytes per group, in order, the group's
+     * chaining value, or the file's root when the file has one group. A receiver that checks them refuses a
+     * chunk whose bytes were damaged since and asks for that range alone (`FileRetry` with `offset` and `len`).
+     * Sent by senders that can read a range again (SPEC.md §13.6). */
+    int has_cvs;
+    const uint8_t *cvs;
+    uint32_t cvs_len;
 } ava1_chunk_t;
 
 int ava1_chunk_encode(const ava1_chunk_t *m, ava1_w_t *w);
@@ -1220,7 +1227,7 @@ typedef struct {
 int ava1_file_root_encode(const ava1_file_root_t *m, ava1_w_t *w);
 int ava1_file_root_decode(const uint8_t *buf, size_t len, ava1_file_root_t *m);
 
-/* The receiver dropped this file; send all of it again (SPEC.md §11.9, §13.3). */
+/* The receiver dropped this file; send all of it again, or with `offset` and `len` only that range (SPEC.md §11.9, §13.3, §13.6). */
 typedef struct {
     /* The job. */
     uint8_t job_id[16];
@@ -1228,6 +1235,12 @@ typedef struct {
     uint32_t file_id;
     /* A `RETRY_*` code. */
     uint16_t reason;
+    /* With `len`: the range of a large file to read from the source and send again, a multiple of 1 MiB. Asked only of a sender whose `Chunk` carried `cvs` (SPEC.md §13.6). */
+    int has_offset;
+    uint64_t offset;
+    /* With `offset`: whole 1 MiB groups, except at the end of the file. */
+    int has_len;
+    uint64_t len;
 } ava1_file_retry_t;
 
 int ava1_file_retry_encode(const ava1_file_retry_t *m, ava1_w_t *w);

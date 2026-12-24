@@ -23,7 +23,7 @@ use crate::governor::{self, Class, Governor, GovernorOptions, JobSummary, Mode, 
 use crate::manifest::Manifest;
 use crate::ranges::{MapSeen, Need, RangeSet};
 use crate::router::{BoxFut, ConnTx, Inbound, JobLink, LaneOpener, LaneTx};
-use crate::source::{read_full_at, ReadAt, Source};
+use crate::source::{read_full_at, FileStamp, ReadAt, Source};
 use crate::verify::{self, FileHasher, Outboard, GROUP};
 use crate::wire::{FrameMessage, Message, Writer};
 
@@ -231,6 +231,14 @@ pub struct Progress {
     /// start leaves the set until it changes again. On an upload it depends on the source
     /// ([`ReadAt::stamp`]), on a download on the sender being 1.0.27 or newer (SPEC.md §12.9).
     pub changed_files: Mutex<BTreeSet<String>>,
+    /// 1 MiB blocks that arrived other than they were read and were asked for again, each time counted
+    /// (SPEC.md §13.6). Sender and receiver count them; over all attempts.
+    pub damaged_blocks: AtomicU64,
+    /// Times a file was asked for again from its first byte: its whole hash did not match, or the
+    /// receiver lost what it had of it. Sender and receiver count them; over all attempts.
+    pub files_restarted: AtomicU64,
+    /// What ends a job whose blocks or files never arrive as they were read.
+    pub damage: Mutex<crate::damage::Damage>,
     /// What the per-job telemetry record keeps beyond the counters above.
     pub telemetry: Mutex<Telemetry>,
 }
@@ -296,6 +304,10 @@ pub struct SendReport {
     pub bytes: u64,
     /// [`Progress::resent_bytes`] when the job ended.
     pub resent: u64,
+    /// [`Progress::damaged_blocks`] when the job ended.
+    pub damaged_blocks: u64,
+    /// [`Progress::files_restarted`] when the job ended.
+    pub files_restarted: u64,
     /// The most data lanes open at once during this attempt.
     pub max_lanes: u8,
     /// The governor's last reported bottleneck, a `BN_*` code.
@@ -707,6 +719,19 @@ struct Shared {
     /// queued frame, cleared by any progress (a send, Received or Credit) or by a
     /// re-check that finds the smallest queued frame fits the window again.
     stall: Mutex<Option<Stall>>,
+    again: Mutex<Again>,
+}
+
+/// Ranges of large files the receiver found damaged (SPEC.md §13.6). Locked after the large files' queue
+/// where both are held.
+#[derive(Default)]
+struct Again {
+    /// (file, offset, length), in the order asked; each range waits at most once.
+    queue: VecDeque<(u32, u64, u64)>,
+    /// The hashes of the files read to their end and not yet finished at the receiver: a range that is
+    /// read again gives a new root without reading the rest. With each, the version of the file that was
+    /// read ([`ReadAt::stamp`]).
+    hashers: HashMap<u32, (FileHasher, Option<FileStamp>)>,
 }
 
 impl Shared {
@@ -727,6 +752,10 @@ pub(crate) enum Read {
         file_id: u32,
         offset: u64,
         data: Vec<u8>,
+        /// What each group of `data` hashed to when it was read (`Chunk.cvs`); empty: not sent.
+        cvs: Vec<[u8; 32]>,
+        /// The receiver asked for it again: it goes before everything queued.
+        again: bool,
         budget: OwnedSemaphorePermit,
     },
     Root {
@@ -749,6 +778,10 @@ const OUTBOARD_SYNC_EVERY: Duration = Duration::from_secs(1);
 /// extension count 2): the window counts lane-frame *body* bytes, so a piece's data must
 /// leave room for these (I2).
 const CHUNK_HDR: u64 = 34;
+
+/// What `Chunk.cvs` adds besides its 32 bytes per group: the field's tag 2, its length 4 and the list's
+/// own length 4.
+const CHUNK_CVS_HDR: u64 = 10;
 
 /// The Bundle message overhead over its records (job 16 + list length 4 + extension
 /// count 2) and each record's over its data (item length 4 + file 4 + root 32 + data
@@ -1125,104 +1158,198 @@ fn spawn_readers(
     if !with_large {
         return handles;
     }
-    let persist = o.persist.clone();
+    let r = LargeReader {
+        cvs: src.can_reread(),
+        m,
+        src,
+        sh,
+        tx,
+        rt,
+        stop,
+        cancel,
+        persist: o.persist.clone(),
+    };
     let mut me = Live::new(&live.large);
     handles.push(tokio::task::spawn_blocking(move || loop {
-        if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+        if r.stopped() || !r.read_again(None) {
             return;
         }
-        let Some((id, durable)) = ({
+        let (id, durable) = {
             let mut q = large.lock().unwrap();
-            let next = q.pop_front();
-            if next.is_none() {
-                me.leave();
+            match q.pop_front() {
+                Some(next) => next,
+                // A range asked for since: whoever queued it saw this thread live.
+                None if !r.sh.again.lock().unwrap().queue.is_empty() => continue,
+                None => {
+                    me.leave();
+                    return;
+                }
             }
-            next
-        }) else {
-            return;
         };
-        let Some(e) = m.entry(id).cloned() else {
+        if !r.read_file(id, &durable) {
             return;
+        }
+    }));
+    handles
+}
+
+/// The thread that reads large files: file by file, piece by piece, and between two pieces the ranges the
+/// receiver asked for again.
+struct LargeReader {
+    m: Arc<Manifest>,
+    src: Arc<dyn Source>,
+    sh: Arc<Shared>,
+    tx: mpsc::UnboundedSender<Read>,
+    rt: tokio::runtime::Handle,
+    stop: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    persist: Option<PathBuf>,
+    /// Chunks carry their groups' hashes, so the receiver may ask for a range again (SPEC.md §13.6).
+    cvs: bool,
+}
+
+/// The file a [`LargeReader`] is in the middle of.
+struct OpenFile {
+    id: u32,
+    f: Box<dyn ReadAt>,
+    hasher: FileHasher,
+    ob: Option<Outboard>,
+}
+
+impl LargeReader {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed) || self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn fail(&self, e: std::io::Error) -> bool {
+        let _ = self.tx.send(Read::Failed(e));
+        false
+    }
+
+    fn outboard(&self, id: u32, size: u64) -> Option<Outboard> {
+        let d = self.persist.as_ref()?;
+        std::fs::create_dir_all(d).ok()?;
+        Outboard::open(&d.join(format!("{id}.ob")), verify::groups(size)).ok()
+    }
+
+    /// I2: a piece is never larger than the credit the receiver has already granted.
+    /// The window counts frame *body* bytes, so a piece's data leaves room for the message
+    /// around it, floored to whole groups — one group minimum (`pieces` floors
+    /// again, idempotently). A grant that cannot hold one group leaves the lane-side
+    /// stall to fail the job loudly instead of parking forever.
+    fn piece_max(&self) -> u64 {
+        let chunk = self.sh.chunk.load(Ordering::Relaxed) as u64;
+        let grant = self.sh.window.lock().unwrap().available();
+        let (hdr, group) = if self.cvs {
+            (CHUNK_HDR + CHUNK_CVS_HDR, GROUP + 32)
+        } else {
+            (CHUNK_HDR, GROUP)
         };
-        let mut hasher = FileHasher::new(e.size);
-        let mut ob = persist.as_ref().and_then(|d| {
-            std::fs::create_dir_all(d).ok()?;
-            Outboard::open(&d.join(format!("{id}.ob")), verify::groups(e.size)).ok()
+        let fits = grant.saturating_sub(hdr) / group * GROUP;
+        (chunk.min(fits) / GROUP * GROUP).max(GROUP)
+    }
+
+    /// Read-ahead permits for `len` bytes. I1: `None` when the job ended while this reader was parked on them.
+    fn budget(&self, len: u64) -> Option<OwnedSemaphorePermit> {
+        let all = self.sh.bytes_budget.clone();
+        self.rt
+            .block_on(all.acquire_many_owned((len / 1024 + 1) as u32))
+            .ok()
+    }
+
+    fn read(&self, f: &mut dyn ReadAt, id: u32, off: u64, len: u64) -> std::io::Result<Vec<u8>> {
+        let mut data = vec![0u8; len as usize];
+        if read_full_at(f, off, &mut data)? as u64 != len {
+            return Err(std::io::Error::other(format!(
+                "{} changed while it was being sent",
+                self.m.entry(id).map_or("a file", |e| e.path.as_str())
+            )));
+        }
+        Ok(data)
+    }
+
+    fn send(
+        &self,
+        file_id: u32,
+        offset: u64,
+        mut data: Vec<u8>,
+        hashes: Vec<[u8; 32]>,
+        budget: OwnedSemaphorePermit,
+        again: bool,
+    ) {
+        crate::damage::test::apply(file_id, offset, &mut data);
+        let _ = self.tx.send(Read::Chunk {
+            file_id,
+            offset,
+            data,
+            cvs: if self.cvs { hashes } else { Vec::new() },
+            again,
+            budget,
         });
-        if let Some(ob) = &ob {
+    }
+
+    /// One large file: what the receiver lacks is sent, every group is hashed. `false` ends the thread.
+    fn read_file(&self, id: u32, durable: &RangeSet) -> bool {
+        let Some(e) = self.m.entry(id).cloned() else {
+            return false;
+        };
+        let mut o = OpenFile {
+            id,
+            f: match self.src.open(&e.path) {
+                Ok(f) => f,
+                Err(err) => return self.fail(err),
+            },
+            hasher: FileHasher::new(e.size),
+            ob: self.outboard(id, e.size),
+        };
+        if let Some(ob) = &o.ob {
             for g in 0..verify::groups(e.size) {
                 if let Some(cv) = ob.get(g) {
-                    hasher.set_cv(g, cv);
+                    o.hasher.set_cv(g, cv);
                 }
             }
         }
-        let mut f = match src.open(&e.path) {
-            Ok(f) => f,
-            Err(err) => {
-                let _ = tx.send(Read::Failed(err));
-                return;
-            }
-        };
-        let was = f.stamp();
+        let mut was = o.f.stamp();
         // Part of it is an earlier attempt's, read when the file was as the manifest has it.
         let mut changed = durable.covered() > 0
             && e.mtime != 0
             && was.is_some_and(|s| s.mtime != 0 && s.mtime != e.mtime);
-        let chunk = sh.chunk.load(Ordering::Relaxed) as u64;
-        // I2: a piece is never larger than the credit the receiver has already granted.
-        // The window counts frame *body* bytes, so the piece data is capped at
-        // floor((grant − CHUNK_HDR) / GROUP) groups — one group minimum (`pieces` floors
-        // again, idempotently). A grant that cannot hold one group leaves the lane-side
-        // stall to fail the job loudly instead of parking forever.
-        let grant = sh.window.lock().unwrap().available();
-        let chunk = (chunk.min(grant.saturating_sub(CHUNK_HDR)) / GROUP * GROUP).max(GROUP);
         // A resumed file (some of it already durable) goes in one-group pieces: on a link
         // that keeps dropping, a whole-chunk piece can be cut every attempt before it is
         // durable, and the job then retries the same tail forever. Smaller pieces make each
         // attempt land something.
-        let chunk = if durable.covered() == 0 { chunk } else { GROUP };
-        let plan = pieces(e.size, &durable, &|g| hasher.cv(g).is_some(), chunk);
+        let chunk = if durable.covered() == 0 {
+            self.piece_max()
+        } else {
+            GROUP
+        };
+        let plan = pieces(e.size, durable, &|g| o.hasher.cv(g).is_some(), chunk);
         let last_piece = plan.len().saturating_sub(1);
         let mut ob_synced = Instant::now();
         for (pi, p) in plan.into_iter().enumerate() {
-            if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
-                return;
+            if self.stopped() || !self.read_again(Some(&mut o)) {
+                return false;
             }
             // The permit is acquired before the read and rides with the frame: only the
             // frame's final drop releases it (correction 1). Hash-only pieces are read
             // into one transient buffer and never enter a queue, so they hold none.
             let budget = if p.send {
-                match rt.block_on(
-                    sh.bytes_budget
-                        .clone()
-                        .acquire_many_owned((p.len / 1024 + 1) as u32),
-                ) {
-                    // I1: the job ended while this reader was parked on the budget.
-                    Ok(b) => Some(b),
-                    Err(_) => return,
+                match self.budget(p.len) {
+                    Some(b) => Some(b),
+                    None => return false,
                 }
             } else {
                 None
             };
-            let mut data = vec![0u8; p.len as usize];
-            match read_full_at(f.as_mut(), p.offset, &mut data) {
-                Ok(n) if n as u64 == p.len => {}
-                Ok(_) => {
-                    let _ = tx.send(Read::Failed(std::io::Error::other(format!(
-                        "{} changed while it was being sent",
-                        e.path
-                    ))));
-                    return;
-                }
-                Err(err) => {
-                    let _ = tx.send(Read::Failed(err));
-                    return;
-                }
-            }
-            for (k, g) in data.chunks(GROUP as usize).enumerate() {
+            let data = match self.read(o.f.as_mut(), id, p.offset, p.len) {
+                Ok(d) => d,
+                Err(err) => return self.fail(err),
+            };
+            let hashes = verify::group_hashes(e.size, p.offset, &data);
+            for (k, h) in hashes.iter().enumerate() {
                 let gi = p.offset / GROUP + k as u64;
-                hasher.add_group(gi, g);
-                if let (Some(ob), Some(cv)) = (ob.as_mut(), hasher.cv(gi)) {
+                o.hasher.set_hash(gi, *h);
+                if let (Some(ob), Some(cv)) = (o.ob.as_mut(), o.hasher.cv(gi)) {
                     let _ = ob.put(gi, &cv);
                 }
             }
@@ -1231,32 +1358,138 @@ fn spawn_readers(
             // at the file's last piece, not once per 4 MiB piece. A crash between syncs only
             // loses the CVs since the last one, which the resume re-hashes.
             if pi == last_piece || ob_synced.elapsed() >= OUTBOARD_SYNC_EVERY {
-                if let Some(ob) = ob.as_mut() {
+                if let Some(ob) = o.ob.as_mut() {
                     let _ = ob.sync();
                 }
                 ob_synced = Instant::now();
             }
-            if p.send {
-                let budget = budget.expect("send pieces hold a read-ahead permit");
-                let _ = tx.send(Read::Chunk {
-                    file_id: id,
-                    offset: p.offset,
-                    data,
-                    budget,
-                });
+            if let Some(budget) = budget {
+                self.send(id, p.offset, data, hashes, budget, false);
             }
         }
-        if let (false, Some(was)) = (changed, was) {
-            changed = f.stamp().is_some_and(|now| now != was);
+        if let (false, Some(before)) = (changed, was) {
+            changed = o.f.stamp().is_some_and(|now| now != before);
         }
         if changed {
-            let _ = tx.send(Read::Changed { file_id: id });
+            let _ = self.tx.send(Read::Changed { file_id: id });
+            was = o.f.stamp();
         }
-        if let Some(root) = hasher.root() {
-            let _ = tx.send(Read::Root { file_id: id, root });
+        let Some(root) = o.hasher.root() else {
+            return true;
+        };
+        // Kept before the root goes: a range asked for from here on is read by `read_again(None)`.
+        if self.cvs {
+            let mut a = self.sh.again.lock().unwrap();
+            a.hashers.insert(id, (o.hasher, was));
         }
-    }));
-    handles
+        let _ = self.tx.send(Read::Root { file_id: id, root });
+        true
+    }
+
+    /// Reads from the source, never from memory, what the receiver found damaged, and sends it with new
+    /// hashes. `cur` is the file being read. A file already read to its end gets its root sent again: the
+    /// source may have been what gave other bytes the first time. `false` ends the thread.
+    fn read_again(&self, mut cur: Option<&mut OpenFile>) -> bool {
+        loop {
+            if self.stopped() {
+                return false;
+            }
+            let (id, off, len, kept) = {
+                let mut a = self.sh.again.lock().unwrap();
+                let Some((id, off, len)) = a.queue.pop_front() else {
+                    return true;
+                };
+                let kept = match &cur {
+                    Some(c) if c.id == id => None,
+                    // Not kept: the file is finished, or still to be read as a whole.
+                    _ => match a.hashers.remove(&id) {
+                        Some(h) => Some(h),
+                        None => continue,
+                    },
+                };
+                (id, off, len, kept)
+            };
+            let Some(e) = self.m.entry(id) else {
+                return false;
+            };
+            let was = kept.as_ref().and_then(|k| k.1);
+            let mut own = match kept {
+                None => None,
+                Some((hasher, _)) => Some(OpenFile {
+                    id,
+                    f: match self.src.open(&e.path) {
+                        Ok(f) => f,
+                        Err(err) => return self.fail(err),
+                    },
+                    hasher,
+                    ob: None, // opened only if a hash changed
+                }),
+            };
+            let past = own.is_some();
+            let o: &mut OpenFile = match (own.as_mut(), cur.as_deref_mut()) {
+                (Some(o), _) | (None, Some(o)) => o,
+                (None, None) => unreachable!("a kept hasher, or the current file's"),
+            };
+            let mut at = off;
+            while at < off + len {
+                let n = self.piece_max().min(off + len - at);
+                let Some(budget) = self.budget(n) else {
+                    return false;
+                };
+                let data = match self.read(o.f.as_mut(), id, at, n) {
+                    Ok(d) => d,
+                    Err(err) => return self.fail(err),
+                };
+                let hashes = verify::group_hashes(e.size, at, &data);
+                let (mut changed, mut differs) = (false, false);
+                for (k, h) in hashes.iter().enumerate() {
+                    let gi = at / GROUP + k as u64;
+                    let before = o.hasher.hash(gi);
+                    if before == Some(*h) {
+                        continue;
+                    }
+                    changed = true;
+                    differs |= before.is_some();
+                    o.hasher.set_hash(gi, *h);
+                    if o.ob.is_none() {
+                        o.ob = self.outboard(id, e.size);
+                    }
+                    if let (Some(ob), Some(cv)) = (o.ob.as_mut(), o.hasher.cv(gi)) {
+                        let _ = ob.put(gi, &cv);
+                    }
+                }
+                if changed {
+                    if let Some(ob) = o.ob.as_mut() {
+                        let _ = ob.sync();
+                    }
+                }
+                if differs {
+                    crate::diag::line(format_args!(
+                        "[ava1] sender: {} (file {id}) reads differently at bytes {at}..{} than the first time",
+                        e.path,
+                        at + n
+                    ));
+                }
+                self.send(id, at, data, hashes, budget, true);
+                at += n;
+            }
+            if past {
+                let mut o = own.expect("checked: a file read before");
+                let root = o.hasher.root();
+                let now = o.f.stamp();
+                if was.is_some() && now.is_some() && now != was {
+                    // Written to since the rest of it was read (SPEC.md §12.9).
+                    let _ = self.tx.send(Read::Changed { file_id: id });
+                }
+                let mut a = self.sh.again.lock().unwrap();
+                a.hashers.insert(id, (o.hasher, now.or(was)));
+                drop(a);
+                if let Some(root) = root {
+                    let _ = self.tx.send(Read::Root { file_id: id, root });
+                }
+            }
+        }
+    }
 }
 
 /// Stops and wakes a job's readers when the job's future goes away, however it goes (see
@@ -1327,6 +1560,8 @@ fn chunk_frame(
     file_id: u32,
     offset: u64,
     data: Vec<u8>,
+    cvs: Vec<[u8; 32]>,
+    again: bool,
     budget: OwnedSemaphorePermit,
 ) -> OutFrame {
     let payload = data.len() as u64;
@@ -1335,6 +1570,7 @@ fn chunk_frame(
         file_id,
         offset,
         data,
+        cvs: (!cvs.is_empty()).then(|| cvs.concat()),
     }
     .to_bytes()
     .expect("chunk encodes");
@@ -1343,7 +1579,7 @@ fn chunk_frame(
         body: Arc::new(body),
         class: Class::Stream,
         payload,
-        resend: false,
+        resend: again,
         _budget: vec![budget],
         taken: None,
     }
@@ -1858,6 +2094,7 @@ pub async fn run_upload(
         bundle: AtomicU32::new(governor::START_BUNDLE),
         bytes_budget: Arc::new(Semaphore::new(READ_AHEAD_KIB as usize)),
         stall: Mutex::new(None),
+        again: Mutex::default(),
     });
     // `AVA1_LANES` / `_CHUNK` pin the governor (benchmarking only).
     let mut gov = Governor::with_options(GovernorOptions::from_env());
@@ -2060,9 +2297,16 @@ pub async fn run_upload(
                     pending_bytes += data.len() + 48;
                     pending.push((BundleRecord { file_id, root, data }, budget));
                 }
-                Some(Read::Chunk { file_id, offset, data, budget }) => {
-                    let f = chunk_frame(job_id, file_id, offset, data, budget);
-                    sh.sched.lock().unwrap().chunks.push_back(f);
+                Some(Read::Chunk { file_id, offset, data, cvs, again, budget }) => {
+                    let f = chunk_frame(job_id, file_id, offset, data, cvs, again, budget);
+                    let mut s = sh.sched.lock().unwrap();
+                    if again {
+                        // Before all that is queued: an ordered receiver holds everything after it.
+                        s.requeue.push_front(f);
+                    } else {
+                        s.chunks.push_back(f);
+                    }
+                    drop(s);
                     sh.wake();
                 }
                 Some(Read::Root { file_id, root }) => {
@@ -2268,6 +2512,8 @@ pub async fn run_upload(
                             for id in d.files.iter().flat_map(|r| r.first..r.first + r.count) {
                                 if durable_files.insert(id) {
                                     let size = manifest.entry(id).map_or(0, |e| e.size);
+                                    pg.damage.lock().unwrap().file_done(id);
+                                    sh.again.lock().unwrap().hashers.remove(&id);
                                     pg.files_durable.fetch_add(1, Ordering::Relaxed);
                                     if size < opts.cutoff {
                                         pg.bytes_durable.fetch_add(size, Ordering::Relaxed);
@@ -2280,6 +2526,7 @@ pub async fn run_upload(
                                 pg.bytes_durable.fetch_add(r.len, Ordering::Relaxed);
                                 s.large_durable_tick = s.large_durable_tick.saturating_add(r.len);
                                 large_left = large_left.saturating_sub(r.len);
+                                pg.damage.lock().unwrap().blocks_arrived(r.file_id, r.offset, r.len);
                             }
                         }
                         Err(e) => break Err(SendError::Protocol(e.to_string())),
@@ -2294,6 +2541,57 @@ pub async fn run_upload(
                                     r.file_id
                                 )));
                             };
+                            if r.offset.is_some() || r.len.is_some() {
+                                // Only a range that arrived damaged (SPEC.md §13.6).
+                                let range = r.offset.zip(r.len).filter(|(off, len)| {
+                                    opts.seq.is_none()
+                                        && source.can_reread()
+                                        && entry.kind == gen::ENTRY_FILE
+                                        && entry.size >= opts.cutoff
+                                        && (1..=crate::damage::RANGE_MAX).contains(len)
+                                        && off % GROUP == 0
+                                        && off.checked_add(*len).is_some_and(|end| {
+                                            end == entry.size || (end < entry.size && end % GROUP == 0)
+                                        })
+                                });
+                                let Some((off, len)) = range else {
+                                    break Err(SendError::Protocol(format!(
+                                        "FileRetry for a range file {} does not have",
+                                        r.file_id
+                                    )));
+                                };
+                                let blocks = len.div_ceil(GROUP);
+                                let all = pg.damaged_blocks.fetch_add(blocks, Ordering::Relaxed) + blocks;
+                                let tries = pg.damage.lock().unwrap().blocks_damaged(r.file_id, off, len);
+                                if tries >= crate::damage::BLOCK_TRIES || crate::damage::logged(all) {
+                                    crate::diag::line(format_args!(
+                                        "[ava1] sender: job {}: {} (file {}) arrived damaged at bytes {off}..{}; {} \
+                                         (time {tries} in a row, {all} blocks in this job)",
+                                        crate::hex::encode(&job_id[..4]), entry.path, r.file_id, off + len,
+                                        if tries < crate::damage::BLOCK_TRIES { "it is read and sent again" } else { "the job ends" }
+                                    ));
+                                }
+                                if tries >= crate::damage::BLOCK_TRIES {
+                                    pg.damage.lock().unwrap().file_done(r.file_id);
+                                    let _ = link.control.send(&gen::JobCancel { job_id, reason: gen::ERR_VERIFY }).await;
+                                    break Err(SendError::Refused {
+                                        status: gen::ERR_VERIFY,
+                                        message: crate::damage::block_gives_up(&entry.path, off),
+                                    });
+                                }
+                                let idle = {
+                                    let _files = large_q.lock().unwrap();
+                                    let mut a = sh.again.lock().unwrap();
+                                    if !a.queue.contains(&(r.file_id, off, len)) {
+                                        a.queue.push_back((r.file_id, off, len));
+                                    }
+                                    live_readers.large.load(Ordering::SeqCst) == 0
+                                };
+                                if idle {
+                                    readers.extend(spawn_readers(manifest.clone(), source.clone(), small_q.clone(), large_q.clone(), sh.clone(), &opts, rtx.clone(), stop.clone(), &live_readers, 0, true));
+                                }
+                                continue;
+                            }
                             // Asked again while its turn has not come: once is enough (SPEC.md §11.9).
                             if small_q.lock().unwrap().contains(&r.file_id)
                                 || large_q.lock().unwrap().iter().any(|(id, _)| *id == r.file_id)
@@ -2303,12 +2601,37 @@ pub async fn run_upload(
                             pg.unchanged(&entry.path);
                             let n = retries.entry(r.file_id).or_default();
                             *n += 1;
-                            if *n > 3 {
+                            let all = pg.files_restarted.fetch_add(1, Ordering::Relaxed) + 1;
+                            // A whole hash that did not match is counted over the job's attempts.
+                            let failed = if r.reason == gen::RETRY_VERIFY {
+                                pg.damage.lock().unwrap().file_failed(r.file_id)
+                            } else {
+                                0
+                            };
+                            let over = *n > crate::damage::FILE_TRIES || failed >= crate::damage::FILE_TRIES;
+                            if over || crate::damage::logged(all) {
+                                crate::diag::line(format_args!(
+                                    "[ava1] sender: job {}: {} (file {}, {} bytes) is asked for again from its start: {} (time {n}, {all} files in this job)",
+                                    crate::hex::encode(&job_id[..4]), entry.path, r.file_id, entry.size,
+                                    match r.reason {
+                                        gen::RETRY_VERIFY => "what arrived does not match its hash",
+                                        gen::RETRY_IO => "the receiver lost what it had of it",
+                                        _ => "its length is not the listed one",
+                                    }
+                                ));
+                            }
+                            if over {
+                                pg.damage.lock().unwrap().file_done(r.file_id);
                                 let _ = link.control.send(&gen::JobCancel { job_id, reason: gen::ERR_VERIFY }).await;
-                                break Err(SendError::Protocol(format!(
-                                    "{} failed verification 3 times",
-                                    entry.path
-                                )));
+                                break Err(SendError::Refused {
+                                    status: gen::ERR_VERIFY,
+                                    message: crate::damage::file_gives_up(&entry.path),
+                                });
+                            }
+                            {
+                                let mut a = sh.again.lock().unwrap();
+                                a.queue.retain(|(id, _, _)| *id != r.file_id);
+                                a.hashers.remove(&r.file_id);
                             }
                             if let Some(d) = &opts.persist {
                                 let _ = std::fs::remove_file(d.join(format!("{}.ob", r.file_id)));
@@ -2367,6 +2690,8 @@ pub async fn run_upload(
                             files: d.files,
                             bytes: d.bytes,
                             resent: pg.resent_bytes.load(Ordering::Relaxed),
+                            damaged_blocks: pg.damaged_blocks.load(Ordering::Relaxed),
+                            files_restarted: pg.files_restarted.load(Ordering::Relaxed),
                             max_lanes,
                             bottleneck: last_bn,
                             sequential,
@@ -3414,6 +3739,7 @@ mod tests {
             bundle: AtomicU32::new(governor::START_BUNDLE),
             bytes_budget: Arc::new(Semaphore::new(budget_kib)),
             stall: Mutex::new(None),
+            again: Mutex::default(),
         })
     }
 
@@ -3426,6 +3752,7 @@ mod tests {
                     file_id: 0,
                     offset: 0,
                     data: vec![0x22; payload as usize],
+                    cvs: None,
                 }
                 .to_bytes()
                 .unwrap(),
@@ -3948,6 +4275,7 @@ mod tests {
             bundle: AtomicU32::new(governor::START_BUNDLE),
             bytes_budget: Arc::new(Semaphore::new(READ_AHEAD_KIB as usize)),
             stall: Mutex::new(None),
+            again: Mutex::default(),
         });
         // One frame charged to lane 1 and in flight, its take-marker shared with the test.
         let taken = Arc::new(AtomicBool::new(false));
@@ -4133,6 +4461,7 @@ mod tests {
             bundle: AtomicU32::new(governor::START_BUNDLE),
             bytes_budget: Arc::new(Semaphore::new(READ_AHEAD_KIB as usize)),
             stall: Mutex::new(None),
+            again: Mutex::default(),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let h = tokio::spawn(lane_task(
@@ -4395,6 +4724,8 @@ mod tests {
         malformed_status: bool,
         /// A `FileRetry` for an id not in the manifest, right after the map (M7).
         retry_unknown: bool,
+        /// A `FileRetry` for file 0 right after the map: reason, offset, length.
+        retry: Option<(u16, Option<u64>, Option<u64>)>,
         /// A malformed `Status` right after the ack, in the open window (M6's open arm).
         malformed_status_open: bool,
         /// A well-formed `Status` right after the ack (absorbed without breaking the open).
@@ -4428,6 +4759,7 @@ mod tests {
                 credit_after_ack: None,
                 malformed_status: false,
                 retry_unknown: false,
+                retry: None,
                 malformed_status_open: false,
                 wellformed_status_open: false,
                 pause_control: None,
@@ -4581,11 +4913,24 @@ mod tests {
                                 flood.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(1));
                                 flood_started = true;
                             }
+                            if let Some((reason, offset, len)) = rcv.retry {
+                                // A file asked for before its turn has come is not asked for again.
+                                tokio::time::sleep(Duration::from_millis(300)).await;
+                                let _ = peer_w.send_msg(0, &FileRetry {
+                                    job_id: job,
+                                    file_id: 0,
+                                    reason,
+                                    offset,
+                                    len,
+                                }).await;
+                            }
                             if rcv.retry_unknown {
                                 let _ = peer_w.send_msg(0, &FileRetry {
                                     job_id: job,
                                     file_id: 99,
                                     reason: 1,
+                                    offset: None,
+                                    len: None,
                                 }).await;
                             }
                         }
@@ -6065,6 +6410,73 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// A range the file does not have (SPEC.md §13.6) ends the job, and so does a file or a block that failed
+    /// once too often counting the job's earlier attempts, whose `Progress` this one shares.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_retry_that_cannot_be_served_or_comes_too_often_ends_the_job() {
+        let size = 3 * GROUP;
+        let v = gen::RETRY_VERIFY;
+        let mut last_block = crate::damage::Damage::default();
+        for _ in 1..crate::damage::BLOCK_TRIES {
+            last_block.blocks_damaged(0, GROUP, GROUP);
+        }
+        let mut last_file = crate::damage::Damage::default();
+        for _ in 1..crate::damage::FILE_TRIES {
+            last_file.file_failed(0);
+        }
+        let none = crate::damage::Damage::default();
+        for (k, (retry, before, verify)) in [
+            ((v, Some(GROUP), None), &none, false),
+            ((v, None, Some(GROUP)), &none, false),
+            ((v, Some(7), Some(GROUP)), &none, false),
+            ((v, Some(GROUP), Some(9)), &none, false),
+            ((v, Some(size), Some(GROUP)), &none, false),
+            ((v, Some(GROUP), Some(u64::MAX)), &none, false),
+            ((v, Some(GROUP), Some(GROUP)), &last_block, true),
+            ((v, None, None), &last_file, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (mut link, _lane_seen, _keep) = fake_link(
+                FakeReceiver {
+                    credit: 64 << 20,
+                    credit_on_apply: true,
+                    retry: Some(retry),
+                    ..Default::default()
+                },
+                None,
+            );
+            let m = Arc::new(Manifest {
+                entries: vec![Entry {
+                    kind: gen::ENTRY_FILE,
+                    mode: 0o644,
+                    size,
+                    mtime: 1,
+                    path: "big".into(),
+                    root: None,
+                }],
+            });
+            let o = SendOptions::upload("dest");
+            *o.progress.damage.lock().unwrap() = before.clone();
+            let src = Arc::new(MemSource(vec![0x5a; size as usize]));
+            let err = tokio::time::timeout(Duration::from_secs(20), send_job(&mut link, m, src, o))
+                .await
+                .expect("the job ended within the bound")
+                .expect_err("the retry ends the job");
+            if verify {
+                let ok =
+                    matches!(&err, SendError::Refused { status, .. } if *status == gen::ERR_VERIFY);
+                assert!(ok, "{k}: {err:?}");
+            } else {
+                assert!(
+                    matches!(&err, SendError::Protocol(w) if w.contains("range")),
+                    "{k}: {err:?}"
+                );
+            }
+        }
+    }
+
     /// S4: a hostile receiver's map or Durable names files the manifest does not have. Pre-fix
     /// they were stored as they came (a run of 4 G ids, unbounded across pages); now the job
     /// ends as a protocol error before anything is stored.

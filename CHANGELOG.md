@@ -3,6 +3,29 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## 1.0.28
+
+One damaged block no longer costs the whole file (Rust and C). The wire format gains three optional fields, which older
+peers skip; the journal is unchanged.
+
+- When bytes changed between the sender's read and the receiver's check (faulty memory, a network card), only the hash of
+  the whole file showed it, at its end. The file was then sent again from its first byte, without a word, up to three
+  times per connection and without end over reconnects. A 198 GB upload was seen to go through twice and start a third
+  time.
+- A sender now says with each piece of a large file what it hashed every 1 MiB block to. The receiver checks the blocks
+  before it writes them, keeps the good ones and asks for the damaged ones alone. The sender reads those from the source
+  again. Both sides need 1.0.28 for this; with an older peer the whole file is checked at its end, as before.
+- A block that arrives damaged 8 times in a row, or a file that fails its whole check 3 times, ends the job with
+  `ERR_VERIFY` and says which file. The counts go on over reconnects. Before, a download could start over for ever.
+- Every damaged block and every file that starts over is logged on both sides, and counted for the application: Rust
+  `Progress::damaged_blocks` and `files_restarted` (also in `SendReport`), C `damaged_blocks` and `files_restarted` of
+  `ava1_job_t`.
+
+For Rust applications: a `Source` that can give its bytes only once (a relay) should answer `false` to the new
+`Source::can_reread`; sequential sources need nothing. `Chunk`, `FileRetry` and `SendReport` have new fields, and a file or
+block that fails too often ends a send with `SendError::Refused` and `ERR_VERIFY`, where it was `SendError::Protocol`. A C
+application must be compiled again as a whole: the job structure has grown.
+
 ## 1.0.27
 
 A warning when a file is written to while it is being transferred (C and Rust). The transfer still ends as before. The

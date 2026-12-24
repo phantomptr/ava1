@@ -67,6 +67,12 @@ pub trait Source: Send + Sync {
     fn list(&self, rel: &str) -> io::Result<Vec<(String, SourceMeta)>>;
     /// Metadata of the entry at `rel` ("" is the root).
     fn stat(&self, rel: &str) -> io::Result<SourceMeta>;
+    /// Whether a range of a file can be read a second time later in the job. A receiver then asks for a
+    /// block that arrived damaged on its own (SPEC.md §13.6). `false` for a source that passes its bytes on
+    /// once (a relay reading another connection): the whole file is checked at its end, as before.
+    fn can_reread(&self) -> bool {
+        true
+    }
     /// Called once when the upload that reads this source is ending, before its readers
     /// are joined. A source whose reads can park on something other than a disk (a
     /// relay waiting for another connection's bytes) uses it to wake them, so an ended

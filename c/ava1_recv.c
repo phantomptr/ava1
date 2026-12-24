@@ -838,6 +838,16 @@ static void drop_path(const char *p, int dir, ava1_dirent_t *d, uint32_t *nd, in
     else *nomem = 1;
 }
 
+/* What was counted of the old manifest's files, under their new ids; a file that is gone takes its counts along. */
+static void tally_move(ava1_tally_t *t, const uint32_t *o2n, uint32_t n) {
+    uint32_t i = 0;
+    while (i < t->n) {
+        uint32_t f = t->e[i].file;
+        if (f < n && o2n[f] != UINT32_MAX) t->e[i++].file = o2n[f];
+        else t->e[i] = t->e[--t->n];
+    }
+}
+
 static int remap(ava1_job_t *j, ava1_mstore_t *in, ava1_bits_t *changed) {
     const uint32_t NONE = UINT32_MAX;
     uint32_t cap = 1, i, *slot, *o2n, nd = 0, k, kept = 0;
@@ -973,6 +983,10 @@ static int remap(ava1_job_t *j, ava1_mstore_t *in, ava1_bits_t *changed) {
         }
     }
     j->last_ranges_n = kept;
+    pthread_mutex_lock(&j->mu);
+    tally_move(&j->bad_blocks, o2n, j->m.n);
+    tally_move(&j->bad_files, o2n, j->m.n);
+    pthread_mutex_unlock(&j->mu);
     free(slot);
     free(o2n);
     free(d);

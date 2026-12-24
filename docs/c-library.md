@@ -66,6 +66,16 @@ these.
 rolled at 1 MiB) that is useful in bug reports. A `source-changed` line names a file that was written to
 while the node was sending or copying it, so that the copy may mix old and new content (SPEC.md §12.9).
 
+## Data that arrives damaged
+
+A sender says with each piece of a large file what it hashed every 1 MiB block to (SPEC §13.6). When a block
+arrives as something else (faulty memory, a network card), only that block is sent again. A job ends with
+`AVA1_ERR_VERIFY` when one block arrives damaged 8 times in a row, or one file fails its whole check 3 times.
+
+Each case is a line on stderr and in the event log: `damaged-block`, `root-mismatch` (a file starts over),
+`part-file-gone`, `source-differs`, and `damaged-gave-up` when the job ends for it. To show it in your application, read `damaged_blocks` and `files_restarted` of the
+`ava1_job_t` (atomic, counted by senders and receivers); the line at a job's end names them too when there were any.
+
 ## A host with little memory
 
 The defaults suit a console with room to spare. In `ava1_data_cfg_t`, 0 keeps the default:

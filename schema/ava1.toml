@@ -670,6 +670,11 @@ fields = [
   { name = "offset", ty = "u64", doc = "Where `data` starts in the file: a multiple of 1 MiB." },
   { name = "data", ty = "bytes", doc = "Whole 1 MiB groups, except at the end of the file." },
 ]
+ext = [{ tag = 1, name = "cvs", ty = "bytes", doc = """
+What the sender hashed each group of `data` to when it read it: 32 bytes per group, in order, the group's
+chaining value, or the file's root when the file has one group. A receiver that checks them refuses a
+chunk whose bytes were damaged since and asks for that range alone (`FileRetry` with `offset` and `len`).
+Sent by senders that can read a range again (SPEC.md §13.6).""" }]
 
 [[message]]
 name = "Bundle"
@@ -722,11 +727,15 @@ fields = [
 [[message]]
 name = "FileRetry"
 type = 0x2C
-doc = "The receiver dropped this file; send all of it again (SPEC.md §11.9, §13.3)."
+doc = "The receiver dropped this file; send all of it again, or with `offset` and `len` only that range (SPEC.md §11.9, §13.3, §13.6)."
 fields = [
   { name = "job_id", ty = "b16", doc = "The job." },
   { name = "file_id", ty = "u32", doc = "The file." },
   { name = "reason", ty = "u16", doc = "A `RETRY_*` code." },
+]
+ext = [
+  { tag = 1, name = "offset", ty = "u64", doc = "With `len`: the range of a large file to read from the source and send again, a multiple of 1 MiB. Asked only of a sender whose `Chunk` carried `cvs` (SPEC.md §13.6)." },
+  { tag = 2, name = "len", ty = "u64", doc = "With `offset`: whole 1 MiB groups, except at the end of the file." },
 ]
 
 [[message]]

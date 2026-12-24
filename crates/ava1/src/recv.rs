@@ -1473,6 +1473,11 @@ struct Large {
     /// A relay's root of a one-group file, hashed from the chunk as it passed through (nothing
     /// is kept to read back).
     single: Option<[u8; 32]>,
+    /// Part of the file arrived damaged and was asked for again (SPEC.md §13.6). The sender sends the
+    /// root again after it: `root` may be the one from before.
+    asked: bool,
+    /// The root that did not match while a newer one may still come, and since when.
+    old_root: Option<([u8; 32], Instant)>,
 }
 
 /// The outboard for a file of `groups` groups. Running out of descriptors is an error to
@@ -1504,6 +1509,8 @@ fn new_large(dir: &std::path::Path, m: &Manifest, id: u32) -> Result<Large, Send
         taken: RangeSet::new(),
         root: None,
         single: None,
+        asked: false,
+        old_root: None,
     })
 }
 
@@ -1554,7 +1561,7 @@ fn admit_ordered(
     m: &Manifest,
     cursor: (u32, u64),
     behind: &BTreeMap<u32, u64>,
-    held: &BTreeMap<(u32, u64), (bool, Vec<u8>)>,
+    held: &BTreeMap<(u32, u64), Held>,
     held_bytes: u64,
     credit: u64,
     file_id: u32,
@@ -1595,6 +1602,7 @@ fn admit_ordered(
 /// A chunk (SPEC.md §12.2, the C receiver's ava1_apply_chunk): inside the file, group
 /// aligned, whole groups unless it ends the file. A wire-supplied id the manifest does
 /// not carry is a protocol error — never a panic.
+#[allow(clippy::too_many_arguments)]
 async fn apply_chunk(
     sink: &Arc<dyn Sink>,
     m: &Arc<Manifest>,
@@ -1603,20 +1611,10 @@ async fn apply_chunk(
     id: u32,
     off: u64,
     data: Vec<u8>,
+    hashes: Option<Hashes>,
 ) -> Result<(), SendError> {
-    let Some(e) = m.entry(id) else {
-        return Err(SendError::Protocol(format!(
-            "a chunk names file {id}, which this manifest has none of"
-        )));
-    };
-    if e.kind != gen::ENTRY_FILE {
-        return Err(SendError::Protocol(format!(
-            "a chunk names {id}, which is not a file"
-        )));
-    }
-    let size = e.size;
     let len = data.len() as u64;
-    check_chunk_range(size, off, len)?;
+    let size = chunk_file(m, id, off, len)?;
     if let std::collections::hash_map::Entry::Vacant(v) = large.entry(id) {
         v.insert(new_large(dir, m, id)?);
     }
@@ -1635,28 +1633,198 @@ async fn apply_chunk(
         .map_err(proto)??;
     // The CVs are hashed before the outboard's lock is taken (BLAKE3 is the slow part);
     // the batch task's sync holds the lock only for the shadow rename, never for a hash.
-    let mut cvs = Vec::with_capacity(data.len().div_ceil(GROUP as usize));
-    for (k, g) in data.chunks(GROUP as usize).enumerate() {
-        let gi = off / GROUP + k as u64;
-        cvs.push((gi, verify::group_cv(g, gi)));
-    }
+    let hashes = hashes.unwrap_or_else(|| verify::group_hashes(size, off, &data));
     if let Some(ob) = l.hasher_cvs.as_ref() {
         let mut ob = ob.lock().unwrap();
-        for (gi, cv) in cvs {
-            ob.put(gi, &cv)?;
+        for (k, cv) in hashes.iter().enumerate() {
+            ob.put(off / GROUP + k as u64, cv)?;
         }
     }
     if sink.transient_relay() && verify::groups(size) < 2 && off == 0 && len == size {
-        l.single = Some(*blake3::hash(&data).as_bytes());
+        l.single = hashes.first().copied();
     }
     l.written.insert(off, off + len);
     l.taken.insert(off, off + len);
     Ok(())
 }
 
+/// The size of the file a chunk is of, once the chunk is known to be a whole-group range inside it.
+fn chunk_file(m: &Manifest, id: u32, off: u64, len: u64) -> Result<u64, SendError> {
+    let Some(e) = m.entry(id) else {
+        return Err(SendError::Protocol(format!(
+            "a chunk names file {id}, which this manifest has none of"
+        )));
+    };
+    if e.kind != gen::ENTRY_FILE {
+        return Err(SendError::Protocol(format!(
+            "a chunk names {id}, which is not a file"
+        )));
+    }
+    check_chunk_range(e.size, off, len)?;
+    Ok(e.size)
+}
+
+/// What each group of some bytes hashes to.
+type Hashes = Vec<[u8; 32]>;
+
+/// A run of a chunk's groups that all arrived whole, or all damaged.
+struct Run {
+    off: u64,
+    len: u64,
+    /// The bytes and what each group hashes to (unknown when the chunk carried no hashes); `None`: damaged.
+    whole: Option<(Vec<u8>, Option<Hashes>)>,
+}
+
+/// Compares a chunk with the hashes it carries (SPEC.md §13.6). A chunk without them, from an older sender or
+/// one that cannot read a range again, is one whole run: its file is checked at the commit.
+fn check_chunk(m: &Manifest, c: Chunk) -> Result<Vec<Run>, SendError> {
+    let (off, len) = (c.offset, c.data.len() as u64);
+    let size = chunk_file(m, c.file_id, off, len)?;
+    let Some(sent) = c.cvs else {
+        let whole = Some((c.data, None));
+        return Ok(vec![Run { off, len, whole }]);
+    };
+    let here = verify::group_hashes(size, off, &c.data);
+    if sent.len() != here.len() * 32 {
+        return Err(SendError::Protocol(format!(
+            "a chunk of {} groups carries {} bytes of hashes",
+            here.len(),
+            sent.len()
+        )));
+    }
+    let good: Vec<bool> = here
+        .iter()
+        .zip(sent.chunks(32))
+        .map(|(h, s)| h == s)
+        .collect();
+    if good.iter().all(|g| *g) {
+        let whole = Some((c.data, Some(here)));
+        return Ok(vec![Run { off, len, whole }]);
+    }
+    let mut runs = Vec::new();
+    let mut from = 0;
+    while from < good.len() {
+        let n = good[from..]
+            .iter()
+            .take_while(|g| **g == good[from])
+            .count();
+        let (a, b) = (
+            from * GROUP as usize,
+            ((from + n) * GROUP as usize).min(c.data.len()),
+        );
+        runs.push(Run {
+            off: off + a as u64,
+            len: (b - a) as u64,
+            whole: good[from].then(|| (c.data[a..b].to_vec(), Some(here[from..from + n].to_vec()))),
+        });
+        from += n;
+    }
+    Ok(runs)
+}
+
+/// Asks the sender for bytes that arrived damaged, and only for them (SPEC.md §13.6).
+async fn ask_again(
+    control: &ConnTx,
+    job_id: [u8; 16],
+    m: &Manifest,
+    pg: &Progress,
+    id: u32,
+    off: u64,
+    len: u64,
+) -> Result<(), SendError> {
+    let blocks = len.div_ceil(GROUP);
+    let all = pg.damaged_blocks.fetch_add(blocks, Ordering::Relaxed) + blocks;
+    let tries = pg.damage.lock().unwrap().blocks_damaged(id, off, len);
+    let path = m.entry(id).map_or("", |e| e.path.as_str());
+    let over = tries >= crate::damage::BLOCK_TRIES;
+    if over || crate::damage::logged(all) {
+        crate::diag::line(format_args!(
+            "[ava1] receiver: job {}: {path} (file {id}) arrived damaged at bytes {off}..{} (time {tries} \
+             in a row, {all} blocks in this job)",
+            crate::hex::encode(&job_id[..4]),
+            off + len
+        ));
+    }
+    if over {
+        pg.damage.lock().unwrap().file_done(id);
+        return Err(SendError::Refused {
+            status: gen::ERR_VERIFY,
+            message: crate::damage::block_gives_up(path, off),
+        });
+    }
+    control
+        .send(&gen::FileRetry {
+            job_id,
+            file_id: id,
+            reason: gen::RETRY_VERIFY,
+            offset: Some(off),
+            len: Some(len),
+        })
+        .await
+        .map_err(|e| SendError::Disconnected(e.to_string()))
+}
+
+/// Asks the sender for a whole file again. A file that never matches its hash ends the job here: the
+/// counts are the caller's ([`Progress::damage`]), so a sender that starts anew does not start them over.
+async fn ask_whole(
+    control: &ConnTx,
+    job_id: [u8; 16],
+    m: &Manifest,
+    pg: &Progress,
+    id: u32,
+    reason: u16,
+) -> Result<(), SendError> {
+    let all = pg.files_restarted.fetch_add(1, Ordering::Relaxed) + 1;
+    let (path, size) = m.entry(id).map_or(("", 0), |e| (e.path.as_str(), e.size));
+    pg.unchanged(path);
+    let failed = if reason == gen::RETRY_VERIFY {
+        pg.damage.lock().unwrap().file_failed(id)
+    } else {
+        0
+    };
+    let over = failed >= crate::damage::FILE_TRIES;
+    if over || crate::damage::logged(all) {
+        crate::diag::line(format_args!(
+            "[ava1] receiver: job {}: {path} (file {id}, {size} bytes) starts over: {} ({all} files in this job)",
+            crate::hex::encode(&job_id[..4]),
+            if reason == gen::RETRY_VERIFY {
+                format!("what arrived does not match its hash (time {failed})")
+            } else {
+                "its length is not the listed one".to_string()
+            }
+        ));
+    }
+    if over {
+        pg.damage.lock().unwrap().file_done(id);
+        return Err(SendError::Refused {
+            status: gen::ERR_VERIFY,
+            message: crate::damage::file_gives_up(path),
+        });
+    }
+    control
+        .send(&gen::FileRetry {
+            job_id,
+            file_id: id,
+            reason,
+            offset: None,
+            len: None,
+        })
+        .await
+        .map_err(|e| SendError::Disconnected(e.to_string()))
+}
+
+/// One entry of the ordered reorder buffer: a chunk (with its groups' hashes, when they were checked on
+/// arrival) or, `whole`, a bundle record.
+struct Held {
+    whole: bool,
+    data: Vec<u8>,
+    hashes: Option<Hashes>,
+}
+
 /// Feeds one entry of the ordered reorder buffer to the sink: a chunk, or a bundle record
 /// (`whole`) whose root was checked when it arrived, so the whole-file write is sound without
 /// the chunk machinery.
+#[allow(clippy::too_many_arguments)]
 async fn feed_ordered(
     sink: &Arc<dyn Sink>,
     m: &Arc<Manifest>,
@@ -1664,7 +1832,12 @@ async fn feed_ordered(
     large: &mut HashMap<u32, Large>,
     pending_small: &mut Vec<u32>,
     small_held: &mut HashSet<u32>,
-    (fid, off, whole, data): (u32, u64, bool, Vec<u8>),
+    (fid, off): (u32, u64),
+    Held {
+        whole,
+        data,
+        hashes,
+    }: Held,
 ) -> Result<(), SendError> {
     if whole {
         let s2 = sink.clone();
@@ -1675,7 +1848,7 @@ async fn feed_ordered(
         small_held.insert(fid);
         Ok(())
     } else {
-        apply_chunk(sink, m, dir, large, fid, off, data).await
+        apply_chunk(sink, m, dir, large, fid, off, data, hashes).await
     }
 }
 
@@ -1687,6 +1860,8 @@ async fn feed_ordered(
 async fn reset_large(
     control: &ConnTx,
     job_id: [u8; 16],
+    m: &Manifest,
+    pg: &Progress,
     large: &mut HashMap<u32, Large>,
     ordered: bool,
     cursor: &mut (u32, u64),
@@ -1701,14 +1876,7 @@ async fn reset_large(
             behind.insert(id, 0);
         }
     }
-    control
-        .send(&gen::FileRetry {
-            job_id,
-            file_id: id,
-            reason: gen::RETRY_VERIFY,
-        })
-        .await
-        .map_err(|e| SendError::Disconnected(e.to_string()))
+    ask_whole(control, job_id, m, pg, id, gen::RETRY_VERIFY).await
 }
 
 /// What a relay holds as the root of a finished file, to compare with the root the source
@@ -2157,6 +2325,8 @@ async fn run_loop(
                 durable: good,
                 root: st.roots.get(&id).copied(),
                 single: None,
+                asked: false,
+                old_root: None,
             },
         );
     }
@@ -2299,7 +2469,7 @@ async fn run_loop(
     // them: `admit_ordered` refuses keys outside the manifest and the cursor, and caps the buffer
     // at `REORDER_WINDOWS` windows of the granted credit. `whole` says the entry is a
     // root-checked bundle record rather than a chunk.
-    let mut reorder: BTreeMap<(u32, u64), (bool, Vec<u8>)> = BTreeMap::new();
+    let mut reorder: BTreeMap<(u32, u64), Held> = BTreeMap::new();
     let mut cursor: (u32, u64) = (0, 0);
     // Files the cursor had passed when a root mismatch reset them: the resend is fed from offset 0
     // again, each file in its own order (the next offset it wants), while the cursor stays where
@@ -2330,12 +2500,6 @@ async fn run_loop(
     let mut lane_tried = Instant::now();
     let mut no_lane_since: Option<Instant> = None;
     let mut told_status = Instant::now();
-    // A file asked for again from its start.
-    let unchanged = |id: u32| {
-        if let Some(e) = m.entry(id) {
-            pg.unchanged(&e.path);
-        }
-    };
     loop {
         if o.cancel.load(Ordering::Relaxed) {
             let _ = link
@@ -2365,17 +2529,12 @@ async fn run_loop(
                 }
                 for (id, why) in w.retry {
                     small_held.remove(&id); // not written: the resend must be taken
-                    unchanged(id);
-                    link.control
-                        .send(&gen::FileRetry { job_id, file_id: id, reason: why })
-                        .await
-                        .map_err(|e| SendError::Disconnected(e.to_string()))?;
+                    ask_whole(&link.control, job_id, &m, &pg, id, why).await?;
                 }
                 None
             }
             Some(id) = reset_rx.recv() => {
-                unchanged(id);
-                reset_large(&link.control, job_id, &mut large, o.ordered, &mut cursor, &mut behind, id)
+                reset_large(&link.control, job_id, &m, &pg, &mut large, o.ordered, &mut cursor, &mut behind, id)
                     .await?;
                 None
             }
@@ -2386,8 +2545,7 @@ async fn run_loop(
                 // A batch hands its resets over before it returns: start them over before the
                 // fold, which counts on it.
                 while let Ok(id) = reset_rx.try_recv() {
-                    unchanged(id);
-                    reset_large(&link.control, job_id, &mut large, o.ordered, &mut cursor, &mut behind, id)
+                    reset_large(&link.control, job_id, &m, &pg, &mut large, o.ordered, &mut cursor, &mut behind, id)
                         .await?;
                 }
                 match b {
@@ -2468,26 +2626,57 @@ async fn run_loop(
                             credit_back += len;
                             continue;
                         }
-                        if o.ordered {
-                            if admit_ordered(
-                                &m,
-                                cursor,
-                                &behind,
-                                &reorder,
-                                reorder_bytes,
-                                granted,
-                                c.file_id,
-                                c.offset,
-                                c.data.len() as u64,
-                                false,
-                            )? == Admit::Keep
-                            {
-                                reorder_bytes += held_cost(c.data.len() as u64);
-                                reorder.insert((c.file_id, c.offset), (false, c.data));
+                        let id = c.file_id;
+                        for Run { off, len, whole } in check_chunk(&m, c)? {
+                            // Of no use any more (a late duplicate): dropped, damaged or not.
+                            let wanted = if o.ordered {
+                                admit_ordered(
+                                    &m,
+                                    cursor,
+                                    &behind,
+                                    &reorder,
+                                    reorder_bytes,
+                                    granted,
+                                    id,
+                                    off,
+                                    len,
+                                    false,
+                                )? == Admit::Keep
+                            } else {
+                                whole.is_some()
+                                    || large
+                                        .get(&id)
+                                        .is_none_or(|l| !l.taken.covers(off, off + len))
+                            };
+                            if !wanted {
+                                continue;
                             }
-                        } else {
-                            apply_chunk(&sink, &m, &dir, &mut large, c.file_id, c.offset, c.data)
-                                .await?;
+                            let Some((data, hashes)) = whole else {
+                                if let std::collections::hash_map::Entry::Vacant(v) =
+                                    large.entry(id)
+                                {
+                                    v.insert(new_large(&dir, &m, id)?);
+                                }
+                                large.get_mut(&id).expect("inserted above").asked = true;
+                                ask_again(&link.control, job_id, &m, &pg, id, off, len).await?;
+                                continue;
+                            };
+                            pg.damage.lock().unwrap().blocks_arrived(id, off, len);
+                            if o.ordered {
+                                reorder_bytes += held_cost(len);
+                                let whole = false;
+                                reorder.insert(
+                                    (id, off),
+                                    Held {
+                                        whole,
+                                        data,
+                                        hashes,
+                                    },
+                                );
+                            } else {
+                                apply_chunk(&sink, &m, &dir, &mut large, id, off, data, hashes)
+                                    .await?;
+                            }
                         }
                     }
                     Bundle::TYPE => {
@@ -2514,26 +2703,15 @@ async fn run_loop(
                             // transfer — FileRetry, never a silent skip that would stall the
                             // job with the file never marked done.
                             if r.data.len() as u64 != e.size {
-                                link.control
-                                    .send(&gen::FileRetry {
-                                        job_id,
-                                        file_id: r.file_id,
-                                        reason: gen::RETRY_CHANGED,
-                                    })
-                                    .await
-                                    .map_err(|e| SendError::Disconnected(e.to_string()))?;
+                                let why = gen::RETRY_CHANGED;
+                                ask_whole(&link.control, job_id, &m, &pg, r.file_id, why).await?;
                                 continue;
                             }
                             if o.ordered {
                                 if *blake3::hash(&r.data).as_bytes() != r.root {
-                                    link.control
-                                        .send(&gen::FileRetry {
-                                            job_id,
-                                            file_id: r.file_id,
-                                            reason: gen::RETRY_VERIFY,
-                                        })
-                                        .await
-                                        .map_err(|e| SendError::Disconnected(e.to_string()))?;
+                                    let why = gen::RETRY_VERIFY;
+                                    ask_whole(&link.control, job_id, &m, &pg, r.file_id, why)
+                                        .await?;
                                     continue;
                                 }
                                 if admit_ordered(
@@ -2550,7 +2728,12 @@ async fn run_loop(
                                 )? == Admit::Keep
                                 {
                                     reorder_bytes += held_cost(r.data.len() as u64);
-                                    reorder.insert((r.file_id, 0), (true, r.data));
+                                    let held = Held {
+                                        whole: true,
+                                        data: r.data,
+                                        hashes: None,
+                                    };
+                                    reorder.insert((r.file_id, 0), held);
                                 }
                             } else {
                                 small_held.insert(r.file_id);
@@ -2587,11 +2770,11 @@ async fn run_loop(
                     let resent: Vec<u32> = behind.keys().copied().collect();
                     for fid in resent {
                         while let Some(next) = behind.get(&fid).copied() {
-                            let Some((whole, data)) = reorder.remove(&(fid, next)) else {
+                            let Some(held) = reorder.remove(&(fid, next)) else {
                                 break;
                             };
-                            reorder_bytes -= held_cost(data.len() as u64);
-                            let n = data.len() as u64;
+                            let n = held.data.len() as u64;
+                            reorder_bytes -= held_cost(n);
                             feed_ordered(
                                 &sink,
                                 &m,
@@ -2599,7 +2782,8 @@ async fn run_loop(
                                 &mut large,
                                 &mut pending_small,
                                 &mut small_held,
-                                (fid, next, whole, data),
+                                (fid, next),
+                                held,
                             )
                             .await?;
                             let size = m.entry(fid).expect("a reset file of the manifest").size;
@@ -2647,11 +2831,11 @@ async fn run_loop(
                             };
                             continue;
                         }
-                        let Some((whole, data)) = reorder.remove(&cursor) else {
+                        let Some(held) = reorder.remove(&cursor) else {
                             break;
                         };
-                        reorder_bytes -= held_cost(data.len() as u64);
-                        let (fid, off, n) = (cursor.0, cursor.1, data.len() as u64);
+                        let (fid, off, n) = (cursor.0, cursor.1, held.data.len() as u64);
+                        reorder_bytes -= held_cost(n);
                         feed_ordered(
                             &sink,
                             &m,
@@ -2659,7 +2843,8 @@ async fn run_loop(
                             &mut large,
                             &mut pending_small,
                             &mut small_held,
-                            (fid, off, whole, data),
+                            (fid, off),
+                            held,
                         )
                         .await?;
                         cursor = if off + n
@@ -2681,8 +2866,8 @@ async fn run_loop(
                         .filter(|k| behind.get(&k.0).is_none_or(|&next| k.1 < next))
                         .collect();
                     for k in stale {
-                        if let Some((_, d)) = reorder.remove(&k) {
-                            reorder_bytes -= held_cost(d.len() as u64);
+                        if let Some(h) = reorder.remove(&k) {
+                            reorder_bytes -= held_cost(h.data.len() as u64);
                         }
                     }
                 }
@@ -2712,6 +2897,8 @@ async fn run_loop(
                                 r.file_id
                             )));
                         }
+                    } else if done.contains(&r.file_id) {
+                        // Sent once more after a range that was read again; the first one was enough.
                     } else {
                         if let std::collections::hash_map::Entry::Vacant(v) = large.entry(r.file_id)
                         {
@@ -2899,6 +3086,14 @@ async fn run_loop(
                     && !pending_small.is_empty(),
             ) {
                 last_batch = Instant::now();
+                for l in large.values_mut().filter(|l| l.root.is_none()) {
+                    if let Some((root, since)) = l.old_root {
+                        if since.elapsed() >= crate::damage::root_wait() {
+                            // No newer root came: this batch starts the file over.
+                            (l.root, l.asked) = (Some(root), false);
+                        }
+                    }
+                }
                 inflight_small = pending_small.len();
                 batch_worked =
                     !pending_small.is_empty() || large.values().any(|l| l.written.covered() > 0);
@@ -3123,6 +3318,8 @@ struct BatchLarge {
     root: Option<[u8; 32]>,
     ob: Option<Arc<Mutex<Outboard>>>,
     single: Option<[u8; 32]>,
+    /// The root may be older than a range that was read again: a mismatch waits for the next one.
+    may_be_old: bool,
 }
 
 /// What the batch hands back to the loop, which folds it into the live state.
@@ -3137,6 +3334,8 @@ struct BatchDone {
     /// `BatchJob::resets`). The loop has already started them over by the fold, so the fold
     /// leaves them alone: what `large` holds for them now is the resend.
     reset: Vec<u32>,
+    /// Large files whose root did not match and may be an old one (`BatchLarge::may_be_old`).
+    old_roots: Vec<(u32, [u8; 32])>,
     /// The large-file ranges this batch made durable: the fold subtracts each from
     /// `written` — the loop keeps writing while the batch runs, so a whole-file clear (the
     /// old behaviour) would drop the ranges written after the snapshot — and inserts it
@@ -3199,6 +3398,9 @@ fn snapshot_batch(
             root: l.root,
             ob: l.hasher_cvs.clone(),
             single: l.single,
+            may_be_old: l.asked
+                && l.old_root
+                    .is_none_or(|(_, t)| t.elapsed() < crate::damage::root_wait()),
         });
     }
     Ok(BatchJob {
@@ -3254,6 +3456,7 @@ async fn batch_task(job: BatchJob) -> Result<BatchDone, SendError> {
             small,
             committed: Vec::new(),
             reset: Vec::new(),
+            old_roots: Vec::new(),
             ranges,
         });
     }
@@ -3351,6 +3554,7 @@ async fn batch_task(job: BatchJob) -> Result<BatchDone, SendError> {
     let mut committed = Vec::new();
     let mut verified: Vec<u32> = Vec::new();
     let mut reset = Vec::new();
+    let mut old_roots = Vec::new();
     for l in &large {
         let Some(root) = l.root else {
             continue;
@@ -3389,6 +3593,10 @@ async fn batch_task(job: BatchJob) -> Result<BatchDone, SendError> {
                 .map_err(proto)?
         };
         if actual != Some(root) {
+            if l.may_be_old {
+                old_roots.push((l.id, root));
+                continue;
+            }
             let rec = Record::Reset(l.id);
             let (j, rec, r) = tokio::task::spawn_blocking(move || {
                 let r = jnl.append(&rec);
@@ -3485,6 +3693,7 @@ async fn batch_task(job: BatchJob) -> Result<BatchDone, SendError> {
         small,
         committed,
         reset,
+        old_roots,
         ranges,
     })
 }
@@ -3611,6 +3820,19 @@ fn fold_batch(
         done.insert(*id);
         large.remove(id);
     }
+    {
+        let mut d = pg.damage.lock().unwrap();
+        for id in b.small.iter().chain(&b.committed) {
+            d.file_done(*id);
+        }
+    }
+    for (id, root) in &b.old_roots {
+        if let Some(l) = large.get_mut(id).filter(|l| l.root == Some(*root)) {
+            l.root = None;
+            let since = l.old_root.map_or_else(Instant::now, |(_, t)| t);
+            l.old_root = Some((*root, since));
+        }
+    }
     // The reset files were started over by the loop (`reset_large`) before this fold; what
     // `large` holds for them is the resend, which this batch's ranges (the bad bytes) must not
     // touch.
@@ -3733,8 +3955,12 @@ mod tests {
         let m = Manifest {
             entries: vec![a, b],
         };
-        let held: BTreeMap<(u32, u64), (bool, Vec<u8>)> =
-            BTreeMap::from([((0, GROUP), (false, vec![]))]);
+        let empty = Held {
+            whole: false,
+            data: Vec::new(),
+            hashes: None,
+        };
+        let held: BTreeMap<(u32, u64), Held> = BTreeMap::from([((0, GROUP), empty)]);
         let cap_of = |credit: u64| credit * REORDER_WINDOWS;
         let none = BTreeMap::new();
         let g = |cursor, held_bytes, credit, id, off, len, whole| {
@@ -5592,6 +5818,139 @@ mod tests {
         verify::root_from_cvs(&cvs)
     }
 
+    /// A file whose root never matches is asked for again twice; the third time ends the job, also when it comes
+    /// in a later attempt that shares the first one's `Progress`. The next try after that starts the count anew.
+    #[tokio::test]
+    async fn a_file_that_never_matches_ends_the_job_over_its_attempts() {
+        let tag = "never-matches";
+        let size = 2 * GROUP;
+        let data = vec![1u8; size as usize];
+        let progress: Arc<Progress> = Arc::default();
+        let root = opts(tag, 1, None).jobs_dir.with_extension("dest");
+        let mut seq = 0;
+        for (attempt, asks, ends) in [(0u8, 2, false), (1, 0, true), (2, 2, true)] {
+            let job = [0x60 + attempt; 16];
+            let Wired {
+                mut link,
+                router,
+                mut peer,
+                _keep,
+            } = wired(job, None);
+            let mut o = opts(tag, 64 << 20, None);
+            o.progress = progress.clone();
+            let _ = std::fs::remove_dir_all(&root);
+            let m = Arc::new(small_manifest(&[size]));
+            let sink: Arc<dyn Sink> = Arc::new(LocalSink::new(root.clone(), false));
+            let task = tokio::spawn(async move { run(&mut link, m, None, sink, o).await });
+            for n in 0..asks + u8::from(ends) {
+                let c = Chunk {
+                    job_id: job,
+                    file_id: 0,
+                    offset: 0,
+                    data: data.clone(),
+                    cvs: None,
+                };
+                router.route_lane(1, frame_of(&c, seq)).await;
+                seq += 1;
+                let r = FileRoot {
+                    job_id: job,
+                    file_id: 0,
+                    root: [n; 32],
+                };
+                router.route_control(frame_of(&r, 0)).await;
+                if n < asks {
+                    let f = until(&mut peer, gen::FileRetry::TYPE).await;
+                    let f = f.decode::<gen::FileRetry>().unwrap();
+                    assert_eq!((f.file_id, f.offset, f.len), (0, None, None));
+                }
+            }
+            if !ends {
+                task.abort(); // the session drops
+                let _ = task.await;
+                continue;
+            }
+            let done = until(&mut peer, JobDone::TYPE).await;
+            assert_eq!(done.decode::<JobDone>().unwrap().status, gen::ERR_VERIFY);
+            let e = task.await.unwrap().unwrap_err();
+            let ok = matches!(&e, SendError::Refused { status, .. } if *status == gen::ERR_VERIFY);
+            assert!(ok, "{e:?}");
+        }
+        assert_eq!(progress.files_restarted.load(Ordering::Relaxed), 6);
+        let _ = std::fs::remove_dir_all(root.with_extension(""));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Once a range was asked for again the root at hand may be from before it: a mismatch waits for the next
+    /// one, and starts the file over when none comes.
+    #[tokio::test]
+    async fn a_root_from_before_a_damaged_block_waits_for_the_next() {
+        crate::damage::test::ROOT_WAIT_MS.store(1200, Ordering::SeqCst);
+        let job = [0x62; 16];
+        let Wired {
+            mut link,
+            router,
+            mut peer,
+            _keep,
+        } = wired(job, None);
+        let o = opts("old-root", 64 << 20, None);
+        let jobs_dir = o.jobs_dir.clone();
+        let root = jobs_dir.with_extension("dest");
+        let _ = std::fs::remove_dir_all(&root);
+        let size = 3 * GROUP;
+        let m = Arc::new(small_manifest(&[size]));
+        let sink: Arc<dyn Sink> = Arc::new(LocalSink::new(root.clone(), false));
+        let task = tokio::spawn(async move { run(&mut link, m, None, sink, o).await });
+        let data: Vec<u8> = (0..size).map(|i| (i / 999) as u8).collect();
+        let chunk = |off: u64, len: u64, damaged: Option<u64>| {
+            let mut d = data[off as usize..(off + len) as usize].to_vec();
+            let cvs = verify::group_hashes(size, off, &d).concat();
+            if let Some(at) = damaged {
+                d[(at - off) as usize] ^= 1;
+            }
+            let c = Chunk {
+                job_id: job,
+                file_id: 0,
+                offset: off,
+                data: d,
+                cvs: Some(cvs),
+            };
+            frame_of(&c, (off / GROUP) as u32)
+        };
+        let file_root = |root| {
+            frame_of(
+                &FileRoot {
+                    job_id: job,
+                    file_id: 0,
+                    root,
+                },
+                0,
+            )
+        };
+        for newer in [false, true] {
+            router.route_lane(1, chunk(0, size, Some(GROUP + 5))).await;
+            let f = until(&mut peer, gen::FileRetry::TYPE).await;
+            let f = f.decode::<gen::FileRetry>().unwrap();
+            assert_eq!((f.offset, f.len), (Some(GROUP), Some(GROUP)));
+            router.route_control(file_root([7; 32])).await;
+            router.route_lane(1, chunk(GROUP, GROUP, None)).await;
+            if newer {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                router.route_control(file_root(root_of(&data))).await;
+            } else {
+                let t = Instant::now();
+                let f = until(&mut peer, gen::FileRetry::TYPE).await;
+                let f = f.decode::<gen::FileRetry>().unwrap();
+                assert_eq!((f.offset, f.len), (None, None));
+                assert!(t.elapsed() > Duration::from_millis(900), "it did not wait");
+            }
+        }
+        let r = tokio::time::timeout(Duration::from_secs(5), task).await;
+        r.expect("the job never finished").unwrap().unwrap();
+        assert_eq!(std::fs::read(root.join("f0")).unwrap(), data);
+        let _ = std::fs::remove_dir_all(&jobs_dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Two two-group files in one batch: file 0's root mismatches (Reset + FileRetry) while file
     /// 1's commit is held at the gate. The sender resends file 0 either while that batch still
     /// runs (`during`) or after it ended; both must finish the job.
@@ -5621,6 +5980,7 @@ mod tests {
             file_id: id,
             offset: 0,
             data: d.clone(),
+            cvs: None,
         };
         let file_root = |id: u32, root: [u8; 32]| FileRoot {
             job_id: job,
@@ -5722,6 +6082,7 @@ mod tests {
             file_id: id as u32,
             offset: 0,
             data: data[id].clone(),
+            cvs: None,
         };
         for (id, d) in data.iter().enumerate() {
             router
@@ -5797,6 +6158,7 @@ mod tests {
             file_id: id,
             offset: off as u64,
             data: d.to_vec(),
+            cvs: None,
         };
         let file_root = |id: u32, root: [u8; 32]| FileRoot {
             job_id: job,

@@ -44,7 +44,16 @@ int ava1_apply_chunk_pooled(ava1_job_t *j, uint8_t *owned, size_t owned_len, siz
                             uint64_t off, const uint8_t *data, size_t len);
 int ava1_apply_bundle_pooled(ava1_job_t *j, uint8_t *owned, size_t owned_len, size_t owned_cap,
                              const ava1_bundle_t *b);
+/* A chunk with what its sender hashed each group to (SPEC.md §13.6), `cvs` pointing into `owned`; NULL: it did
+ * not say, and the file is checked at its commit. Groups that hash to something else here are not written: that
+ * range is asked for again. AVA1_E_PROTO also when cvs_len is not 32 bytes per group. */
+int ava1_apply_chunk_checked(ava1_job_t *j, uint8_t *owned, size_t owned_len, size_t owned_cap, uint32_t file_id,
+                             uint64_t off, const uint8_t *data, size_t len, const uint8_t *cvs, size_t cvs_len);
 int ava1_apply_root(ava1_job_t *j, uint32_t file_id, const uint8_t root[32]);
+/* One line to stderr and to the event log: "<what> job=.. file=N size=S <detail>: <path>". */
+void ava1_apply_log_file(ava1_job_t *j, uint32_t id, const char *what, const char *detail);
+/* AVA1_ROOT_WAIT_MS; tests shorten it. */
+extern uint32_t ava1_apply_root_wait_ms;
 /* Runs fn(j, arg, 0..n-1) on the workers and waits for all of them. */
 int ava1_apply_parallel(ava1_job_t *j, void (*fn)(ava1_job_t *, void *, uint32_t), void *arg, uint32_t n);
 void ava1_apply_path(const ava1_job_t *j, uint32_t id, int part, char *out, size_t cap);

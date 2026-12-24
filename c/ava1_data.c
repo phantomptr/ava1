@@ -765,7 +765,8 @@ static void feed_lane(ava1_job_t *j, ava1_inframe_t *f) {
     if (f->type == AVA1_TYPE_CHUNK) {
         ava1_chunk_t c;
         (void)ava1_chunk_decode(f->body, f->len, &c);
-        rc = ava1_apply_chunk_pooled(j, f->body, f->len, f->cap, c.file_id, c.offset, c.data, c.data_len);
+        rc = ava1_apply_chunk_checked(j, f->body, f->len, f->cap, c.file_id, c.offset, c.data, c.data_len,
+                                      c.has_cvs ? c.cvs : NULL, c.cvs_len);
     } else {
         ava1_bundle_t b;
         (void)ava1_bundle_decode(f->body, f->len, &b);
@@ -1745,6 +1746,11 @@ static int route(const uint8_t sid[16], const uint8_t peer[32], uint8_t type, co
         pthread_mutex_lock(&j->cmu);
         other = j->attached && memcmp(j->sid, sid, 16) != 0;
         pthread_mutex_unlock(&j->cmu);
+        if (!other) {
+            ava1_job_cancel_t c; /* its sender gave up on a block or file that never arrived right (SPEC.md §13.6) */
+            if (ava1_job_cancel_decode(body, len, &c) == 0 && c.reason == AVA1_ERR_VERIFY)
+                ava1_log_job_event("damaged-gave-up", j, AVA1_ERR_VERIFY);
+        }
         if (!other) j->stopping = 1; /* now, not on the thread: a JobOpen right behind this must not take the job up */
         if (!other && ava1_data_spawn(cancel_main, j) == 0) return 0; /* the thread has our reference */
         break;

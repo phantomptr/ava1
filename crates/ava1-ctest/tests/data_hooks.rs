@@ -71,6 +71,7 @@ async fn a_chunk_reaches_the_c_data_hooks_and_is_acknowledged() {
             file_id: 0,
             offset: 0,
             data: vec![0xa5; mib << 20],
+            cvs: None,
         }
         .to_bytes()
         .unwrap();
@@ -139,6 +140,7 @@ async fn a_frame_over_the_admitted_size_closes_only_its_lane() {
         file_id: 0,
         offset: 0,
         data: vec![0; 13 << 20],
+        cvs: None,
     }
     .to_bytes()
     .unwrap();

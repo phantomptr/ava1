@@ -32,6 +32,7 @@ fn chunk_encode() {
         file_id: 7,
         offset: 0,
         data,
+        cvs: None,
     };
     let plain = best_of(|| {
         std::hint::black_box(c.to_bytes().unwrap());

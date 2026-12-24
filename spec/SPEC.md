@@ -787,7 +787,7 @@ peers for the job (§11.3), not who opened it.
 | 0x29 | `Credit` | receiver → sender | control |
 | 0x2A | `Durable` | receiver → sender | control |
 | 0x2B | `FileRoot` | sender → receiver | control |
-| 0x2C | `FileRetry{file_id, reason}` | receiver → sender | control |
+| 0x2C | `FileRetry{file_id, reason}`, ext `offset`, `len` | receiver → sender | control |
 | 0x2D | `Status` | receiver → sender (IGNORABLE) | control |
 | 0x2E | `JobDone{status, files, bytes}` | receiver → sender | control |
 | 0x2F | `JobCancel` | either | control |
@@ -797,7 +797,8 @@ peers for the job (§11.3), not who opened it.
 `FileRetry.reason` is `RETRY_VERIFY` (1, the root did not match), `RETRY_IO` (2, the receiver lost
 the part file or outboard) or `RETRY_CHANGED` (3, the record's length disagrees with the manifest).
 A sender queues a file at most once until it has re-read it: a repeated `FileRetry` for a file
-still waiting is ignored, and a `file_id` past the manifest closes the session.
+still waiting is ignored, and a `file_id` past the manifest closes the session. With the extension
+fields `offset` and `len` it asks for that range of a large file alone (§13.6).
 
 ## 12. Data frames and credit
 
@@ -829,7 +830,8 @@ sent.
 
 12.4 Credit: `JobOpenAck.credit` (uploads) or `JobOpen.ext credit` (downloads) is the
 number of lane-frame body bytes the sender may have outstanding — the window counts the whole
-body, so a `Chunk` costs its data plus 34 bytes of framing; `Credit{bytes}` returns space as the
+body, so a `Chunk` costs its data plus 34 bytes of framing (and, with `cvs` (§13.6), 10 bytes and 32 per
+group more); `Credit{bytes}` returns space as the
 receiver frees buffers. A version 1 receiver grants 64 MiB, and never less than 8 MiB; a sender may
 use less window than it is granted (the C sender uses at most 64 MiB: what it has in flight stays in
 memory until its `Received`), never more. A node whose
@@ -948,7 +950,9 @@ resume, once all group CVs are known from the sender's outboard).
 
 13.3 Receivers compute each group's CV from the bytes they write and store it in an
 outboard (32 bytes per group, in the job directory). At commit the root merged from the
-outboard must equal the sender's root; otherwise the file is reset and `FileRetry` sent.
+outboard must equal the sender's root; otherwise the file is reset and `FileRetry` sent. A chunk that
+carries what its sender hashed is compared before that, block by block (§13.6). A file whose root does
+not match 3 times ends the job with `ERR_VERIFY`; the count goes on over the job's reconnects.
 
 13.4 Resume verification: before answering a resumed job's map, the receiver re-hashes the groups
 of each partial file that its last durable batch covers and compares them with the outboard; a
@@ -1011,6 +1015,41 @@ back yet, so a sender can show the read-back after the last byte, which on a lar
 progress. It is absent from a job without the flag and from a receiver that does not send it; a sender must not
 rely on it. Small files are out of its scope (their roots are checked from the
 log record or the file when they are recovered, §15.7).
+
+13.6 Damaged blocks. Bytes can change after the sender hashed them and before the receiver does: in a
+faulty memory module, a network card, a driver. The session's encryption does not notice what changed
+before it. Found by the root alone, at the commit, one wrong bit costs the whole file, however large.
+So a sender that can read a range of its source again says in each `Chunk` what it hashed each group to
+when it read it (ext `cvs`: 32 bytes per group in order; the group's chaining value, or, for a file of one
+group, its root). A sender that cannot (a relay, a sequential source, §17) leaves `cvs` out, and its files
+are checked at the commit as in §13.3.
+
+A receiver compares `cvs` with what it hashes the bytes to before it writes any of them. A `cvs` of
+another length than 32 bytes per group ends the job with `ERR_PROTOCOL`. Groups that differ are not
+written and not recorded: the receiver sends `FileRetry{RETRY_VERIFY}` with `offset` and `len`, the run of
+damaged groups, and keeps the chunk's other groups. Their credit returns as for any frame. Groups that
+are here already (a duplicate) are dropped without a request. It sends this only to a sender whose chunk
+carried `cvs`: an older one would send the whole file again.
+
+A receiver that is sent more than it asked for (the whole file again) takes what it lacks and drops the
+rest as duplicates.
+
+The sender answers by reading the range from its source, never from memory, and sends it as one or more
+`Chunk`s with new `cvs`, before what it has queued (an ordered receiver holds everything after it). It
+sends the file's `FileRoot` again once every group is hashed, since the first read of the range may have
+been the wrong one, or the file was written to since; in that case `SourceChanged` (§12.9) goes first.
+Unlike a request for the whole file, one for a range does not take back an earlier `SourceChanged`. A range that is not whole groups inside a large file of the manifest, or is longer than
+16 MiB (what a chunk can carry), or only one of the two fields, is a protocol error.
+
+After such a request the root at hand may be an old one: when every byte is durable and the root does not
+match, the receiver waits up to 30 s for the next `FileRoot` before it resets the file as in §13.3.
+
+A block that arrives damaged 8 times in a row ends the job with `ERR_VERIFY`; damage spread over a file
+does not, whatever its amount. The receiver counts for as long as it keeps the job (the C node) or its
+caller the job's progress (the Rust receiver), so sessions that drop do not start the count over; a
+sender counts the same way. The job's message says that the data was damaged on the way; a later try of the
+job starts its counts anew. Both sides log each block (the first 20 of a job, then one in a hundred) and
+each file that starts over.
 
 ## 14. Journal and resume
 
@@ -1288,7 +1327,7 @@ groups the receiver lacks are sent, durable groups are hashed only when no persi
 CV exists, and a file whose every CV is known needs no decoding at all. There are no decoder
 checkpoints: a resume costs a decode of at most the restart folder's prefix.
 
-17.3 `FileRetry` (§13) queues the file for a further pass over only the retried files
+17.3 A sequential sender puts no `cvs` in its chunks (§13.6), so it is asked for whole files only. `FileRetry` (§13) queues the file for a further pass over only the retried files
 (`Keep::All`, their outboards dropped). A job makes at most 3 decoding passes (the first plus two retry passes; a pass that
 has nothing to decode is not counted); a further retry request fails it. An entry that a pass never delivers, delivers twice, or delivers with a different size
 than the manifest fails the job (the archive changed between listing and sending).

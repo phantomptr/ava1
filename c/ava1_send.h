@@ -15,7 +15,12 @@
  * manifest order and produces *encoded* Chunk/Bundle messages through `put`, and the
  * large files' roots through `root`. `put` and `root` are called only from the reader
  * thread. `put` takes ownership of `msg` (frees it) on every return. */
+/* What tells one version of an open file from the next. */
 typedef struct {
+    int64_t size, sec, nsec;
+} ava1_stamp_t;
+
+typedef struct ava1_reader {
     ava1_job_t *j;
     const char *src_root;          /* directory, or the file itself when single */
     int single;
@@ -32,6 +37,18 @@ typedef struct {
     void (*changed)(void *ctx, uint32_t id);
     void *ctx;
     _Atomic int *stop;
+    /* Chunks carry what each group hashed to when it was read (SPEC.md §13.6): only for a receiver over the wire,
+     * which may then ask for a range again. The two calls are its sender's: `again`, between two pieces and two
+     * files, reads what was asked for (nonzero stops the reader); `keep` may take the hashes of a file read to its
+     * end (`n` of them, malloc'd; it returns nonzero when it did), before its root goes out; `was` is the version it
+     * was then (NULL: not known). */
+    int cvs;
+    int (*again)(struct ava1_reader *r);
+    int (*keep)(void *ctx, uint32_t id, uint8_t (*cvs)[32], uint64_t n, const ava1_stamp_t *was);
+    /* The large file being read: its hashes so far (NULL: none is being read) and its descriptor. */
+    uint32_t cur;
+    int cur_fd;
+    uint8_t (*cur_cvs)[32];
 } ava1_reader_t;
 
 /* Logs that file `id` was written to while it was read; `nth` counts the job's from 0. */
@@ -62,6 +79,9 @@ extern uint32_t ava1_send_test_walk_gap_ms; /* an open's walk waits this long ea
 extern uint64_t ava1_send_test_chunk_bytes;
 extern uint32_t ava1_send_test_read_gap_ms; /* the reader waits this long after each read of a source file */
 extern uint32_t ava1_send_test_small_reads; /* counts the reads of small source files */
+/* Sees the bytes of every chunk of a download after they were hashed and before they are sent, and may change
+ * them, as a fault in this device's memory would. */
+extern void (*ava1_send_test_damage)(uint32_t id, uint64_t off, uint8_t *data, size_t len);
 /* Whether the per-download stage-timer line is on (flag file or AVA1_TIMING). */
 int ava1_send_timing_enabled(void);
 /* Tests only: one sender job's window and queues, driven step by step (no threads). */

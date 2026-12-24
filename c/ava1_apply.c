@@ -386,6 +386,34 @@ static void emit_retry(ava1_job_t *j, uint32_t id, uint16_t reason) {
     if (ava1_file_retry_encode(&r, &w) == 0) ava1_job_emit(j, AVA1_TYPE_FILE_RETRY, 0, b, w.len);
 }
 
+/* Asks for bytes [off, off + len) of a large file alone (SPEC.md §13.6). */
+static void emit_range_retry(ava1_job_t *j, uint32_t id, uint64_t off, uint64_t len) {
+    ava1_file_retry_t r;
+    uint8_t b[96];
+    ava1_w_t w;
+    memset(&r, 0, sizeof r);
+    memcpy(r.job_id, j->id, 16);
+    r.file_id = id;
+    r.reason = AVA1_RETRY_VERIFY;
+    r.has_offset = r.has_len = 1;
+    r.offset = off;
+    r.len = len;
+    ava1_w_init(&w, b, sizeof b);
+    if (ava1_file_retry_encode(&r, &w) == 0) ava1_job_emit(j, AVA1_TYPE_FILE_RETRY, 0, b, w.len);
+}
+
+/* The path comes last: it may be cut. */
+void ava1_apply_log_file(ava1_job_t *j, uint32_t id, const char *what, const char *detail) {
+    char line[AVA1_EVENTS_LINE_MAX];
+    const char *path = ava1_mstore_path(&j->m, id);
+    int n = snprintf(line, sizeof line, "%s job=%02x%02x%02x%02x file=%u size=%llu %s: ", what, j->id[0], j->id[1], j->id[2],
+                     j->id[3], id, (unsigned long long)j->m.e[id].size, detail);
+    if (n > 0 && (size_t)n < sizeof line)
+        snprintf(line + n, sizeof line - (size_t)n, "%.*s", (int)(sizeof line - (size_t)n - 1), path[0] ? path : j->root);
+    fprintf(stderr, "[ava1] %s\n", line);
+    ava1_log_event(line);
+}
+
 static void emit_done(ava1_job_t *j) {
     ava1_job_done_t d;
     char text[sizeof j->message];
@@ -555,6 +583,12 @@ size_t ava1_apply_summary(const ava1_job_t *j, char *out, size_t cap) {
             if (m > 0) n += m;
         }
     }
+    if ((size_t)n < cap && (__atomic_load_n(&j->damaged_blocks, __ATOMIC_RELAXED) || __atomic_load_n(&j->files_restarted, __ATOMIC_RELAXED))) {
+        int m = snprintf(out + n, cap - (size_t)n, "; %llu damaged blocks asked for again, %llu files started over",
+                         (unsigned long long)__atomic_load_n(&j->damaged_blocks, __ATOMIC_RELAXED),
+                         (unsigned long long)__atomic_load_n(&j->files_restarted, __ATOMIC_RELAXED));
+        if (m > 0) n += m;
+    }
     return (size_t)n < cap ? (size_t)n : (cap ? cap - 1 : 0);
 }
 
@@ -657,6 +691,16 @@ static void worker_fail_file(ava1_job_t *j, uint16_t status, const char *what, i
     pthread_mutex_unlock(&j->mu);
 }
 
+/* The file never arrives as it was sent: the job ends (SPEC.md §13.6). A later try starts its counts anew. */
+static void give_up(ava1_job_t *j, uint32_t id, const char *what) {
+    pthread_mutex_lock(&j->mu);
+    ava1_tally_drop(&j->bad_blocks, id, 0, UINT64_MAX);
+    ava1_tally_drop(&j->bad_files, id, 0, UINT64_MAX);
+    pthread_mutex_unlock(&j->mu);
+    worker_fail_file(j, AVA1_ERR_VERIFY, what, 0, id);
+    ava1_log_job_event("damaged-gave-up", j, AVA1_ERR_VERIFY);
+}
+
 /* ---- credit ------------------------------------------------------------------------ */
 
 int ava1_apply_reserve(ava1_job_t *j, size_t n) {
@@ -723,13 +767,19 @@ int ava1_apply_bundle(ava1_job_t *j, uint8_t *owned, size_t owned_len, const ava
 
 int ava1_apply_chunk_pooled(ava1_job_t *j, uint8_t *owned, size_t owned_len, size_t owned_cap, uint32_t file_id,
                             uint64_t off, const uint8_t *data, size_t len) {
+    return ava1_apply_chunk_checked(j, owned, owned_len, owned_cap, file_id, off, data, len, NULL, 0);
+}
+
+int ava1_apply_chunk_checked(ava1_job_t *j, uint8_t *owned, size_t owned_len, size_t owned_cap, uint32_t file_id,
+                             uint64_t off, const uint8_t *data, size_t len, const uint8_t *cvs, size_t cvs_len) {
     ava1_work_t *w;
     uint64_t size;
     /* Inside the file (written so a hostile offset cannot wrap), group-aligned, and a whole
      * number of groups unless it ends the file: write_chunk hashes whole groups out of `data`. */
     if (file_id >= j->m.n || j->m.e[file_id].kind != AVA1_ENTRY_FILE || off % AVA1_GROUP_LEN != 0 ||
         off > (size = j->m.e[file_id].size) || len > size - off ||
-        (len % AVA1_GROUP_LEN != 0 && off + len != size)) {
+        (len % AVA1_GROUP_LEN != 0 && off + len != size) ||
+        (cvs && cvs_len != (len + AVA1_GROUP_LEN - 1) / AVA1_GROUP_LEN * 32u)) {
         release_owned(owned, owned_cap);
         give_back(j, owned_len);
         return AVA1_E_PROTO;
@@ -748,6 +798,7 @@ int ava1_apply_chunk_pooled(ava1_job_t *j, uint8_t *owned, size_t owned_len, siz
     w->offset = off;
     w->data = data;
     w->len = len;
+    w->cvs = cvs;
     return enqueue(j, w, 0);
 }
 
@@ -802,7 +853,7 @@ int ava1_apply_root(ava1_job_t *j, uint32_t file_id, const uint8_t root[32]) {
     }
     if (file_id >= j->m.n || j->m.e[file_id].kind != AVA1_ENTRY_FILE) {
         rc = AVA1_E_PROTO;
-    } else {
+    } else if (!ava1_bits_get(&j->done, file_id)) { /* done: sent once more after a range that was read again */
         if (!ava1_lfile_get(j, file_id)) rc = AVA1_E_IO;
         else if (!j->lf[file_id]->has_root || memcmp(j->lf[file_id]->root, root, 32) != 0) {
             memcpy(j->lf[file_id]->root, root, 32);
@@ -1291,7 +1342,8 @@ static int chunk_sync(ava1_job_t *j, int fd, const uint8_t *d, size_t len, uint6
     return rc;
 }
 
-static int write_chunk(ava1_job_t *j, uint32_t id, uint64_t off, const uint8_t *d, size_t len) {
+/* `cvs`: what each group of `d` hashes to, computed here from these bytes; NULL: not yet. */
+static int write_groups(ava1_job_t *j, uint32_t id, uint64_t off, const uint8_t *d, size_t len, const uint8_t *cvs) {
     ava1_lfile_t *lf;
     int err, fd, ob;
     uint64_t size = j->m.e[id].size, g;
@@ -1322,7 +1374,9 @@ static int write_chunk(ava1_job_t *j, uint32_t id, uint64_t off, const uint8_t *
         if (ms) ava1_platform_sleep_ms(ms); /* tests: a drive slow enough to keep every worker busy */
     }
     err = pwrite_all(fd, d, len, off);
-    if (err == 0 && ob >= 0) {
+    if (err == 0 && ob >= 0 && cvs) {
+        err = pwrite_all(ob, cvs, (len + AVA1_GROUP_LEN - 1) / AVA1_GROUP_LEN * 32u, off / AVA1_GROUP_LEN * 32u);
+    } else if (err == 0 && ob >= 0) {
         for (g = off / AVA1_GROUP_LEN; g * AVA1_GROUP_LEN < off + len; g++) {
             uint64_t gs = g * AVA1_GROUP_LEN, glen = size - gs < AVA1_GROUP_LEN ? size - gs : AVA1_GROUP_LEN;
             uint8_t cv[32];
@@ -1353,11 +1407,80 @@ static int write_chunk(ava1_job_t *j, uint32_t id, uint64_t off, const uint8_t *
         return err;
     }
     if (!lf->committed) (void)ava1_rset_add(&lf->written, off, off + len); /* else: a late duplicate */
+    if (j->bad_blocks.n) ava1_tally_drop(&j->bad_blocks, id, off / AVA1_GROUP_LEN, (off + len + AVA1_GROUP_LEN - 1) / AVA1_GROUP_LEN);
     j->unsynced_bytes += len;
     j->bytes_received += len;
     j->applied_since_tune++;
     pthread_mutex_unlock(&j->mu);
     return 0;
+}
+
+/* Bytes [off, off + len) arrived other than their sender read them: they are not written, and the sender is asked
+ * for them alone (SPEC.md §13.6). Of no use any more (a late duplicate of what is here), they just go. */
+static int groups_damaged(ava1_job_t *j, uint32_t id, uint64_t off, size_t len) {
+    uint64_t size = j->m.e[id].size, g, g1 = (off + len + AVA1_GROUP_LEN - 1) / AVA1_GROUP_LEN, all;
+    uint32_t tries = 0;
+    ava1_lfile_t *lf;
+    int wanted = 0;
+    char detail[128];
+    pthread_mutex_lock(&j->mu);
+    lf = j->lf[id];
+    if (j->stopping || j->finished || j->final_status || ava1_bits_get(&j->done, id) || (lf && (lf->committed || lf->committing))) {
+        pthread_mutex_unlock(&j->mu);
+        return 0;
+    }
+    for (g = off / AVA1_GROUP_LEN; !wanted && g < g1; g++) {
+        uint64_t a = g * AVA1_GROUP_LEN, b = size - a < AVA1_GROUP_LEN ? size : a + AVA1_GROUP_LEN;
+        wanted = !lf || !(ava1_rset_covers(&lf->durable, a, b) || ava1_rset_covers(&lf->written, a, b));
+    }
+    if (!wanted) {
+        pthread_mutex_unlock(&j->mu);
+        return 0;
+    }
+    if (!(lf = ava1_lfile_get(j, id))) {
+        pthread_mutex_unlock(&j->mu);
+        return -ENOMEM;
+    }
+    lf->asked = 1;
+    for (g = off / AVA1_GROUP_LEN; g < g1; g++) {
+        uint32_t n = ava1_tally_add(&j->bad_blocks, id, g);
+        if (n > tries) tries = n;
+    }
+    pthread_mutex_unlock(&j->mu);
+    all = __atomic_add_fetch(&j->damaged_blocks, g1 - off / AVA1_GROUP_LEN, __ATOMIC_RELAXED);
+    if (tries >= AVA1_BLOCK_TRIES || ava1_damage_logged(all)) {
+        snprintf(detail, sizeof detail, "bytes=%llu..%llu try=%u of %u, %llu blocks in this job", (unsigned long long)off,
+                 (unsigned long long)(off + len), tries, AVA1_BLOCK_TRIES, (unsigned long long)all);
+        ava1_apply_log_file(j, id, "damaged-block", detail);
+    }
+    if (tries >= AVA1_BLOCK_TRIES) give_up(j, id, "a block was damaged on the way (memory or network):");
+    else emit_range_retry(j, id, off, len);
+    return 0;
+}
+
+/* A chunk of a large file: written, the groups that are not what their sender read (`sent`: what it hashed each
+ * to; NULL: it did not say) left out. They are compared before anything is written, so a damaged duplicate never
+ * lands over good bytes. */
+static int write_chunk(ava1_job_t *j, uint32_t id, uint64_t off, const uint8_t *d, size_t len, const uint8_t *sent) {
+    size_t n = (len + AVA1_GROUP_LEN - 1) / AVA1_GROUP_LEN, k, from;
+    uint8_t few[16][32], (*here)[32] = few;
+    int rc = 0;
+    if (!sent) return write_groups(j, id, off, d, len, NULL);
+    if (n > 16 && !(here = malloc(n * 32u))) return -ENOMEM;
+    for (k = 0; k < n; k++) {
+        size_t at = k * AVA1_GROUP_LEN, l = len - at < AVA1_GROUP_LEN ? len - at : AVA1_GROUP_LEN;
+        if (groups_of(j->m.e[id].size) >= 2) ava1_b3_group_cv(d + at, l, off / AVA1_GROUP_LEN + k, here[k]);
+        else ava1_b3_hash(d + at, l, here[k]);
+    }
+    for (from = 0; from < n && rc == 0; from = k) {
+        int good = memcmp(here[from], sent + from * 32u, 32) == 0;
+        size_t at = from * AVA1_GROUP_LEN, l;
+        for (k = from + 1; k < n && (memcmp(here[k], sent + k * 32u, 32) == 0) == good; k++) {}
+        l = (k * AVA1_GROUP_LEN < len ? k * AVA1_GROUP_LEN : len) - at;
+        rc = good ? write_groups(j, id, off + at, d + at, l, here[from]) : groups_damaged(j, id, off + at, l);
+    }
+    if (here != few) free(here);
+    return rc;
 }
 
 /* ---- durable-by-log: the pack log (SPEC.md §15.7) ----------------------------------- */
@@ -1708,6 +1831,25 @@ static int small_taken_locked(const ava1_job_t *j, uint32_t id) {
 
 static int apply_claimed(ava1_job_t *j, const ava1_bundle_record_t *r, const ava1_ment_t *e, const uint8_t root[32]);
 
+/* A small file that is not what its sender hashed: asked for again, AVA1_FILE_TRIES times at most. */
+static int small_mismatch(ava1_job_t *j, uint32_t id) {
+    char detail[64];
+    uint32_t tries;
+    uint64_t all;
+    pthread_mutex_lock(&j->mu);
+    tries = small_taken_locked(j, id) ? 0 : ava1_tally_add(&j->bad_files, id, 0);
+    pthread_mutex_unlock(&j->mu);
+    if (!tries) return 0; /* a late duplicate of a file that is here */
+    all = __atomic_add_fetch(&j->files_restarted, 1, __ATOMIC_RELAXED);
+    if (j->kind != AVA1_JOB_COPY && (tries >= AVA1_FILE_TRIES || ava1_damage_logged(all))) {
+        snprintf(detail, sizeof detail, "try=%u of %u", tries, AVA1_FILE_TRIES);
+        ava1_apply_log_file(j, id, "root-mismatch", detail);
+    }
+    if (tries >= AVA1_FILE_TRIES) give_up(j, id, "damaged on the way every time (memory or network):");
+    else emit_retry(j, id, AVA1_RETRY_VERIFY);
+    return 0;
+}
+
 static int apply_record(ava1_job_t *j, const ava1_bundle_record_t *r) {
     const ava1_ment_t *e;
     uint8_t root[32];
@@ -1716,13 +1858,13 @@ static int apply_record(ava1_job_t *j, const ava1_bundle_record_t *r) {
     if (r->file_id >= j->m.n || j->m.e[r->file_id].kind != AVA1_ENTRY_FILE) return BAD_RECORD;
     e = &j->m.e[r->file_id];
     if (r->data_len != e->size) {
+        __atomic_add_fetch(&j->files_restarted, 1, __ATOMIC_RELAXED);
         emit_retry(j, r->file_id, AVA1_RETRY_CHANGED);
         return 0;
     }
     ava1_b3_hash(r->data, r->data_len, root);
     if (memcmp(root, r->root, 32) != 0) {
-        emit_retry(j, r->file_id, AVA1_RETRY_VERIFY);
-        return 0;
+        return small_mismatch(j, r->file_id);
     }
     pthread_mutex_lock(&j->mu);
     if (small_taken_locked(j, r->file_id)) {
@@ -1797,7 +1939,7 @@ static void run_work(ava1_job_t *j, ava1_work_t *w) {
         return;
     }
     if (w->kind == AVA1_W_CHUNK) {
-        rc = write_chunk(j, w->file_id, w->offset, w->data, w->len);
+        rc = write_chunk(j, w->file_id, w->offset, w->data, w->len, w->cvs);
     } else if (w->kind == AVA1_W_BUNDLE) {
         ava1_r_t it;
         ava1_bundle_record_t r;
@@ -3301,6 +3443,9 @@ void ava1_apply_reset(ava1_job_t *j, uint32_t id, uint16_t reason) {
     lf->rb_found_g = 0;
     lf->rb_gen++; /* a live read-back of the old bytes in flight counts for nothing */
     lf->has_root = lf->root_journaled = 0;
+    lf->asked = 0;
+    lf->root_wait_ms = 0;
+    ava1_tally_drop(&j->bad_blocks, id, 0, UINT64_MAX);
     lf->committing = 0; /* a commit that found its bytes wrong starts the file over */
     /* Our own descriptor, taken under the lock: from here lf is evictable, and a worker in lf_slots
      * may close its descriptors and reuse the number for another file's part file. */
@@ -3313,7 +3458,66 @@ void ava1_apply_reset(ava1_job_t *j, uint32_t id, uint16_t reason) {
         }
         close(ob);
     }
-    if (reason) emit_retry(j, id, reason);
+    if (reason) {
+        __atomic_add_fetch(&j->files_restarted, 1, __ATOMIC_RELAXED);
+        emit_retry(j, id, reason);
+    }
+}
+
+/* Every byte of the file is here and its hash is not its sender's: it starts over, or, once that has happened
+ * AVA1_FILE_TRIES times, the job ends (the file still starts over when it is taken up again). `committing` is set:
+ * nothing else touches the file. */
+static void root_mismatch(ava1_job_t *j, uint32_t id) {
+    char detail[64];
+    uint32_t tries;
+    pthread_mutex_lock(&j->mu);
+    tries = ava1_tally_add(&j->bad_files, id, 0);
+    pthread_mutex_unlock(&j->mu);
+    if (j->kind != AVA1_JOB_COPY) {
+        snprintf(detail, sizeof detail, "try=%u of %u", tries, AVA1_FILE_TRIES);
+        ava1_apply_log_file(j, id, "root-mismatch", detail);
+    }
+    if (tries < AVA1_FILE_TRIES) {
+        ava1_apply_reset(j, id, AVA1_RETRY_VERIFY);
+        return;
+    }
+    ava1_apply_reset(j, id, 0);
+    give_up(j, id, "damaged on the way every time (memory or network):");
+}
+
+uint32_t ava1_apply_root_wait_ms = AVA1_ROOT_WAIT_MS;
+
+/* Job thread: the files whose next root (see ava1_lfile_t.root_wait_ms) did not come in time. */
+static void expire_root_waits(ava1_job_t *j, uint64_t now) {
+    uint32_t *snap, n, k;
+    uint64_t next = 0;
+    pthread_mutex_lock(&j->mu);
+    if (!j->root_wait_ms || now < j->root_wait_ms) {
+        pthread_mutex_unlock(&j->mu);
+        return;
+    }
+    snap = lfl_snapshot(j, &n);
+    pthread_mutex_unlock(&j->mu);
+    if (n == UINT32_MAX) return; /* out of memory: the next tick asks again */
+    for (k = 0; k < n; k++) {
+        ava1_lfile_t *lf;
+        int due;
+        pthread_mutex_lock(&j->mu);
+        lf = j->lf[snap[k]];
+        due = lf && lf->root_wait_ms && !lf->has_root && !lf->committed && !lf->committing && !lf->opening && !lf->writers;
+        if (due && now < lf->root_wait_ms) {
+            if (!next || lf->root_wait_ms < next) next = lf->root_wait_ms;
+            due = 0;
+        }
+        if (due) lf->committing = 1;
+        pthread_mutex_unlock(&j->mu);
+        if (due) root_mismatch(j, snap[k]);
+    }
+    free(snap);
+    pthread_mutex_lock(&j->mu);
+    if (j->root_wait_ms <= now) j->root_wait_ms = next; /* else a wait began meanwhile: it is the later one */
+    else if (next && next < j->root_wait_ms) j->root_wait_ms = next;
+    pthread_mutex_unlock(&j->mu);
 }
 
 static int read_root(ava1_job_t *j, uint32_t id, uint8_t root[32]) {
@@ -4346,6 +4550,7 @@ static void commit_large(ava1_job_t *j, uint32_t id) {
     if (lf->fd < 0 && !lfile_open(j, id, &err, 0)) {
         pthread_mutex_unlock(&j->mu);
         if (err == ENOENT) { /* its bytes are gone: start the file over */
+            ava1_apply_log_file(j, id, "part-file-gone", "it starts over");
             ava1_apply_reset(j, id, AVA1_RETRY_IO);
             return;
         }
@@ -4359,7 +4564,21 @@ static void commit_large(ava1_job_t *j, uint32_t id) {
         return;
     }
     if (memcmp(root, want, 32) != 0) {
-        ava1_apply_reset(j, id, AVA1_RETRY_VERIFY);
+        uint64_t now = ava1_mono_ms();
+        pthread_mutex_lock(&j->mu);
+        if (lf->asked && (!lf->root_wait_ms || now < lf->root_wait_ms)) {
+            /* A range of it was read again since: the sender sends the root of what it read then. */
+            if (!lf->root_wait_ms) {
+                lf->root_wait_ms = (now + __atomic_load_n(&ava1_apply_root_wait_ms, __ATOMIC_RELAXED)) | 1u;
+                if (!j->root_wait_ms || lf->root_wait_ms < j->root_wait_ms) j->root_wait_ms = lf->root_wait_ms;
+            }
+            if (memcmp(lf->root, want, 32) == 0) lf->has_root = lf->root_journaled = 0;
+            lf->committing = 0;
+            pthread_mutex_unlock(&j->mu);
+            return;
+        }
+        pthread_mutex_unlock(&j->mu);
+        root_mismatch(j, id);
         return;
     }
     ava1_apply_path(j, id, 1, part, sizeof part);
@@ -4942,6 +5161,7 @@ static void *job_main(void *arg) {
             /* while files settle behind JobDone the sender still reads Status (its `unswept`) */
             if (!j->finished || j->unswept_n) ava1_apply_status(j);
         }
+        if (j->prepared && !j->finished && !j->stopping) expire_root_waits(j, now);
         if (now - j->tune_ms >= 2000 && j->prepared && !j->finished) tune_workers(j, now);
         if (j->kind == AVA1_JOB_COPY && j->prepared && !j->finished &&
             now - j->prog_ms >= (j->prog_lines < PROGRESS_FAST_LINES ? PROGRESS_MS : PROGRESS_LATE_MS))

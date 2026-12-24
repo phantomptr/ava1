@@ -447,6 +447,7 @@ async fn an_over_credit_chunk_closes_only_its_lane() {
         file_id: 0,
         offset: 0,
         data: vec![0x5a; 4 << 20],
+        cvs: None,
     }
     .to_bytes()
     .unwrap();
@@ -471,6 +472,7 @@ async fn an_over_credit_chunk_closes_only_its_lane() {
         file_id: 0,
         offset: 0,
         data: vec![0x5a; 1 << 20],
+        cvs: None,
     }
     .to_bytes()
     .unwrap();

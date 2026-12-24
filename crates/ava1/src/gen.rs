@@ -1137,6 +1137,11 @@ pub struct Chunk {
     pub offset: u64,
     /// Whole 1 MiB groups, except at the end of the file.
     pub data: Vec<u8>,
+    /// What the sender hashed each group of `data` to when it read it: 32 bytes per group, in order, the group's
+    /// chaining value, or the file's root when the file has one group. A receiver that checks them refuses a
+    /// chunk whose bytes were damaged since and asks for that range alone (`FileRetry` with `offset` and `len`).
+    /// Sent by senders that can read a range again (SPEC.md §13.6).
+    pub cvs: Option<Vec<u8>>,
 }
 
 impl Message for Chunk {
@@ -1147,7 +1152,10 @@ impl Message for Chunk {
         w.u32(self.file_id);
         w.u64(self.offset);
         w.bytes(&self.data)?;
-        w.u16(0);
+        let mut ext_n: u16 = 0;
+        if self.cvs.is_some() { ext_n += 1; }
+        w.u16(ext_n);
+        if let Some(v) = &self.cvs { w.ext(1, |w| { w.bytes(v) })?; }
         Ok(())
     }
 
@@ -1163,7 +1171,15 @@ impl Message for Chunk {
             let tag = r.u16()?;
             let len = r.u32()? as usize;
             let v = r.take(len)?;
-            let _ = (tag, v);
+            match tag {
+                1 => {
+                    if m.cvs.is_some() { return Err(DecodeError::DupExt(1)); }
+                    let mut vr = Reader::new(v);
+                    m.cvs = Some(vr.bytes()?);
+                    vr.finish()?;
+                }
+                _ => {}
+            }
         }
         r.finish()?;
         Ok(m)
@@ -1386,7 +1402,7 @@ impl FrameMessage for FileRoot {
     const TYPE: u8 = 0x2b;
 }
 
-/// The receiver dropped this file; send all of it again (SPEC.md §11.9, §13.3).
+/// The receiver dropped this file; send all of it again, or with `offset` and `len` only that range (SPEC.md §11.9, §13.3, §13.6).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FileRetry {
     /// The job.
@@ -1395,6 +1411,10 @@ pub struct FileRetry {
     pub file_id: u32,
     /// A `RETRY_*` code.
     pub reason: u16,
+    /// With `len`: the range of a large file to read from the source and send again, a multiple of 1 MiB. Asked only of a sender whose `Chunk` carried `cvs` (SPEC.md §13.6).
+    pub offset: Option<u64>,
+    /// With `offset`: whole 1 MiB groups, except at the end of the file.
+    pub len: Option<u64>,
 }
 
 impl Message for FileRetry {
@@ -1404,7 +1424,12 @@ impl Message for FileRetry {
         w.fixed(&self.job_id);
         w.u32(self.file_id);
         w.u16(self.reason);
-        w.u16(0);
+        let mut ext_n: u16 = 0;
+        if self.offset.is_some() { ext_n += 1; }
+        if self.len.is_some() { ext_n += 1; }
+        w.u16(ext_n);
+        if let Some(v) = &self.offset { w.ext(1, |w| { w.u64(*v); Ok(()) })?; }
+        if let Some(v) = &self.len { w.ext(2, |w| { w.u64(*v); Ok(()) })?; }
         Ok(())
     }
 
@@ -1419,7 +1444,21 @@ impl Message for FileRetry {
             let tag = r.u16()?;
             let len = r.u32()? as usize;
             let v = r.take(len)?;
-            let _ = (tag, v);
+            match tag {
+                1 => {
+                    if m.offset.is_some() { return Err(DecodeError::DupExt(1)); }
+                    let mut vr = Reader::new(v);
+                    m.offset = Some(vr.u64()?);
+                    vr.finish()?;
+                }
+                2 => {
+                    if m.len.is_some() { return Err(DecodeError::DupExt(2)); }
+                    let mut vr = Reader::new(v);
+                    m.len = Some(vr.u64()?);
+                    vr.finish()?;
+                }
+                _ => {}
+            }
         }
         r.finish()?;
         Ok(m)
@@ -3318,13 +3357,13 @@ pub fn sample(name: &str, rng: &mut SplitMix) -> Option<Vec<u8>> {
         "ManifestEnd" => ManifestEnd { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, files: rng.next_u64() as u32, bytes: rng.next_u64(), manifest_hash: { let mut a = [0u8; 32]; rng.fill(&mut a); a }, }.to_bytes().ok(),
         "JobMap" => JobMap { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, status: rng.next_u64() as u16, last: rng.next_u64() as u8, done: vec![FileRun::default(); rng.below(3) as usize], partial: vec![FileRange::default(); rng.below(3) as usize], message: if rng.below(2) == 1 { Some(rng.ascii(20)) } else { None }, held: if rng.below(2) == 1 { Some(rng.next_u64()) } else { None }, }.to_bytes().ok(),
         "Resume" => Resume { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, manifest_hash: { let mut a = [0u8; 32]; rng.fill(&mut a); a }, }.to_bytes().ok(),
-        "Chunk" => Chunk { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, file_id: rng.next_u64() as u32, offset: rng.next_u64(), data: { let n = rng.below(41) as usize; let mut v = vec![0u8; n]; rng.fill(&mut v); v }, }.to_bytes().ok(),
+        "Chunk" => Chunk { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, file_id: rng.next_u64() as u32, offset: rng.next_u64(), data: { let n = rng.below(41) as usize; let mut v = vec![0u8; n]; rng.fill(&mut v); v }, cvs: if rng.below(2) == 1 { Some({ let n = rng.below(41) as usize; let mut v = vec![0u8; n]; rng.fill(&mut v); v }) } else { None }, }.to_bytes().ok(),
         "Bundle" => Bundle { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, records: vec![BundleRecord::default(); rng.below(3) as usize], }.to_bytes().ok(),
         "Received" => Received { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, lane: rng.next_u64() as u16, seq: rng.next_u64() as u32, }.to_bytes().ok(),
         "Credit" => Credit { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, bytes: rng.next_u64(), }.to_bytes().ok(),
         "Durable" => Durable { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, files: vec![FileRun::default(); rng.below(3) as usize], ranges: vec![FileRange::default(); rng.below(3) as usize], }.to_bytes().ok(),
         "FileRoot" => FileRoot { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, file_id: rng.next_u64() as u32, root: { let mut a = [0u8; 32]; rng.fill(&mut a); a }, }.to_bytes().ok(),
-        "FileRetry" => FileRetry { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, file_id: rng.next_u64() as u32, reason: rng.next_u64() as u16, }.to_bytes().ok(),
+        "FileRetry" => FileRetry { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, file_id: rng.next_u64() as u32, reason: rng.next_u64() as u16, offset: if rng.below(2) == 1 { Some(rng.next_u64()) } else { None }, len: if rng.below(2) == 1 { Some(rng.next_u64()) } else { None }, }.to_bytes().ok(),
         "Status" => Status { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, files_done: rng.next_u64() as u32, files_total: rng.next_u64() as u32, bytes_received: rng.next_u64(), bytes_durable: rng.next_u64(), bytes_total: rng.next_u64(), bottleneck: rng.next_u64() as u8, workers: rng.next_u64() as u8, lanes: rng.next_u64() as u8, sequential: rng.next_u64() as u8, current: if rng.below(2) == 1 { Some(rng.ascii(20)) } else { None }, state: if rng.below(2) == 1 { Some(rng.next_u64() as u8) } else { None }, result: if rng.below(2) == 1 { Some({ let n = rng.below(41) as usize; let mut v = vec![0u8; n]; rng.fill(&mut v); v }) } else { None }, code: if rng.below(2) == 1 { Some(rng.next_u64() as u16) } else { None }, unswept: if rng.below(2) == 1 { Some(rng.next_u64() as u32) } else { None }, readback_left: if rng.below(2) == 1 { Some(rng.next_u64()) } else { None }, }.to_bytes().ok(),
         "JobDone" => JobDone { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, status: rng.next_u64() as u16, files: rng.next_u64() as u32, bytes: rng.next_u64(), message: if rng.below(2) == 1 { Some(rng.ascii(20)) } else { None }, settling: if rng.below(2) == 1 { Some(rng.next_u64() as u8) } else { None }, }.to_bytes().ok(),
         "JobCancel" => JobCancel { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, reason: rng.next_u64() as u16, }.to_bytes().ok(),
