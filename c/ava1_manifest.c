@@ -284,10 +284,11 @@ static int frec_push(frec_t **v, uint32_t *n, uint32_t *cap, const char *p, cons
 
 /* One implementation for both modes. The walk follows the path order Rust's
  * walk produces; the entries are sorted by `path_cmp` afterwards either way. */
-int ava1_mstore_walk_deny(ava1_mstore_t *m, const char *root, unsigned flags, int (*deny)(const char *abs)) {
+int ava1_mstore_walk_until(ava1_mstore_t *m, const char *root, unsigned flags, int (*deny)(const char *abs),
+                           int (*stop)(void *ctx), void *ctx) {
     strv_t dirs = { 0 };
     frec_t *found = NULL;
-    uint32_t found_n = 0, found_cap = 0;
+    uint32_t found_n = 0, found_cap = 0, seen = 0;
     char *abs = malloc(2 * (AVA1_MAX_PATH + 2) + 512);
     int rc = 0;
     uint32_t i;
@@ -306,6 +307,10 @@ int ava1_mstore_walk_deny(ava1_mstore_t *m, const char *root, unsigned flags, in
             char child[AVA1_MAX_PATH + 2];
             struct stat st, lst;
             if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            if (stop && (seen++ & 63) == 0 && stop(ctx)) {
+                rc = AVA1_E_IO;
+                break;
+            }
             if (snprintf(child, sizeof child, "%s%s%s", rel, *rel ? "/" : "", de->d_name) >= (int)sizeof child) {
                 rc = AVA1_E_BADPATH;
                 break;
@@ -361,6 +366,10 @@ int ava1_mstore_walk_deny(ava1_mstore_t *m, const char *root, unsigned flags, in
     free(found);
     free(abs);
     return rc;
+}
+
+int ava1_mstore_walk_deny(ava1_mstore_t *m, const char *root, unsigned flags, int (*deny)(const char *abs)) {
+    return ava1_mstore_walk_until(m, root, flags, deny, NULL, NULL);
 }
 
 int ava1_mstore_walk_ex(ava1_mstore_t *m, const char *root, unsigned flags) {
