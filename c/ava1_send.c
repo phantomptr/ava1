@@ -33,6 +33,7 @@ static uint64_t now_us(void) {
 uint32_t ava1_send_test_fail_sends;
 uint32_t ava1_send_test_fail_writer_starts;
 uint32_t ava1_send_test_retry_gap_ms;
+uint32_t ava1_send_test_walk_gap_ms;
 uint64_t ava1_send_test_chunk_bytes;
 
 /* ---- the reader --------------------------------------------------------------------- */
@@ -1049,6 +1050,14 @@ static void role_free(ava1_job_t *j) {
  * session ended while it waited for the drive must not end the job the device's next session opened. */
 static pthread_mutex_t g_take_mu = PTHREAD_MUTEX_INITIALIZER;
 
+/* Nobody is left to answer once the session has ended, and the job id stays taken until this open is done:
+ * the device's next session would be refused for as long as the rest of the walk takes. */
+static int walk_stop(void *sid) {
+    uint32_t gap = __atomic_load_n(&ava1_send_test_walk_gap_ms, __ATOMIC_SEQ_CST);
+    if (gap) ava1_platform_sleep_ms(gap);
+    return sid && !ava1_server_alive(sid);
+}
+
 ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], const uint8_t *sid,
                            ava1_job_open_ack_t *ack, char *msg, size_t cap) {
     const ava1_data_cfg_t *cfg = ava1_data_cfg();
@@ -1115,18 +1124,20 @@ ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], con
     }
     j = ava1_job_create(o->job_id, peer);
     pthread_mutex_unlock(&g_take_mu);
-    s = j ? calloc(1, sizeof *s) : NULL;
-    if (s) pthread_mutex_init(&s->pump_mu, NULL);
-    if (!j || !s) {
-        if (j) {
-            ava1_job_free_one(o->job_id);
-            ava1_job_put(j);
-        }
-        if (s) pthread_mutex_destroy(&s->pump_mu);
-        free(s);
+    if (!j) {
         ack->status = AVA1_ERR_BUSY;
+        snprintf(msg, cap, "too many jobs, or this job is still closing; try again");
         return NULL;
     }
+    s = calloc(1, sizeof *s);
+    if (!s) {
+        ava1_job_free_one(o->job_id);
+        ava1_job_put(j);
+        ack->status = AVA1_ERR_BUSY;
+        snprintf(msg, cap, "not enough memory for the job");
+        return NULL;
+    }
+    pthread_mutex_init(&s->pump_mu, NULL);
     j->kind = AVA1_JOB_DOWNLOAD;
     j->flags = o->flags;
     snprintf(j->src, sizeof j->src, "%s", root);
@@ -1134,7 +1145,8 @@ ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], con
     j->role_free = role_free;
     s->single = !S_ISDIR(st.st_mode);
     s->t_open = now_us();
-    rc = s->single ? ava1_mstore_single(&j->m, root) : ava1_mstore_walk_deny(&j->m, root, AVA1_WALK_FOLLOW, cfg->refuse_link);
+    rc = s->single ? ava1_mstore_single(&j->m, root)
+                   : ava1_mstore_walk_until(&j->m, root, AVA1_WALK_FOLLOW, cfg->refuse_link, walk_stop, (void *)(uintptr_t)sid);
     s->walk_us = now_us() - s->t_open;
     s->credit = window_add(0, o->has_credit ? o->credit : (16u << 20));
     if (rc != 0 || ava1_bits_init(&s->skip, j->m.n) != 0 ||
@@ -1151,6 +1163,7 @@ ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], con
     j->on_tick = on_tick;
     if (ava1_apply_start(j) != 0) {
         ack->status = AVA1_ERR_INTERNAL;
+        snprintf(msg, cap, "cannot start the job's threads");
         ava1_job_free_one(o->job_id);
         ava1_job_put(j);
         return NULL;

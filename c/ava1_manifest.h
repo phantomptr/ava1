@@ -53,6 +53,10 @@ int ava1_mstore_walk_ex(ava1_mstore_t *m, const char *root, unsigned flags); /* 
 /* The walk with a deny hook: a SYMLINK entry for which `deny(abs)` is 1 (it leads into the trust
  * store or to an ancestor of it) is skipped, never followed or listed. NULL = ava1_mstore_walk_ex. */
 int ava1_mstore_walk_deny(ava1_mstore_t *m, const char *root, unsigned flags, int (*deny)(const char *abs));
+/* The same walk, given up (AVA1_E_IO) once `stop(ctx)` is 1: asked at the first entry and every 64th
+ * after it, with no lock held. NULL = ava1_mstore_walk_deny. */
+int ava1_mstore_walk_until(ava1_mstore_t *m, const char *root, unsigned flags, int (*deny)(const char *abs),
+                           int (*stop)(void *ctx), void *ctx);
 /* Opens a file for reading without following a final symlink. A symlink (a file link inside a followed
  * walk) is resolved once, refused when `deny(canonical)` is 1, and then opened by its canonical path, again
  * with O_NOFOLLOW, so a link swapped in after the walk cannot lead into the store. Returns an fd or -errno. */
