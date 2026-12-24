@@ -208,13 +208,28 @@ async fn a_stranger_while_pairing_is_closed_is_refused() {
     assert!(l.contains("not paired and pairing is closed"), "{l}");
 }
 
+/// Which of our sends notices first depends on timing: a stalled send, or the queue to the peer filling up.
+/// Both say the peer stopped reading; neither blames the peer for closing. Now and then the kernel drops the
+/// flood's packets too (the peer's 4 KiB buffer is full) and retransmits them ever later, so nothing arrives for
+/// 500 ms either: a true idle-timeout, which says nothing about our sends. Only then another try.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peer_that_stops_reading_is_a_send_stall() {
     let d = dir("end-stall");
     let (me, _peers) = paired_client(&d.join("peers"));
     let srv = CServer::start(SECRET, &d.join("peers"), 0, 100, 500, 500);
+    for _ in 0..5 {
+        let l = end_of_a_peer_that_stops_reading(&srv, &me).await;
+        if l.contains("reason=send-stall") || l.contains("reason=queue-full") {
+            return;
+        }
+        assert!(l.contains("reason=idle-timeout"), "{l}");
+    }
+    panic!("five sessions ended as idle, none by a stalled send");
+}
+
+async fn end_of_a_peer_that_stops_reading(srv: &CServer, me: &Identity) -> String {
     srv.clear_ends();
-    let (_r, mut w) = raw_session(&srv.addr(), &me).await; // _r is never read
+    let (_r, mut w) = raw_session(&srv.addr(), me).await; // _r is never read
     let flood = tokio::spawn(async move {
         let q = gen::RpcRequest {
             method: gen::METHOD_NODE_INFO,
@@ -225,7 +240,7 @@ async fn a_peer_that_stops_reading_is_a_send_stall() {
             id = id.wrapping_add(1);
         }
     });
-    let l = tokio::time::timeout(Duration::from_secs(10), async {
+    let l = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Some(l) = srv.ends().into_iter().find(|l| l.contains("lane=0 ")) {
                 return l;
@@ -236,12 +251,7 @@ async fn a_peer_that_stops_reading_is_a_send_stall() {
     .await
     .expect("the session ended");
     flood.abort();
-    // Which of our sends noticed first depends on timing: a stalled send, or the queue to the
-    // peer filling up. Both say the peer stopped reading; neither blames the peer for closing.
-    assert!(
-        l.contains("reason=send-stall") || l.contains("reason=queue-full"),
-        "{l}"
-    );
+    l
 }
 
 #[tokio::test(flavor = "multi_thread")]
