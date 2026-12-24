@@ -3,6 +3,15 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## 1.0.25
+
+Reopening a download right after its app was killed (C). The wire format and the journal are unchanged.
+
+- When an app went away while the sender was still reading the folder to send, the sender read it to the end for nobody,
+  and refused to open the same download again until then. It now stops soon after the app is gone. An app that reopens at
+  once can still be refused for a moment and should try again.
+- That refusal, and two rarer ones (out of memory, threads that cannot start), now say why.
+
 ## 1.0.24
 
 Folder updates that got stuck, and downloads that could block the node (C). The wire format and the journal are

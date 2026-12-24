@@ -51,7 +51,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "ava1"
-version = "1.0.24"
+version = "1.0.25"
 dependencies = [
  "ava1-chaos",
  "blake2",
@@ -70,14 +70,14 @@ dependencies = [
 
 [[package]]
 name = "ava1-chaos"
-version = "1.0.24"
+version = "1.0.25"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "ava1-ctest"
-version = "1.0.24"
+version = "1.0.25"
 dependencies = [
  "ava1",
  "ava1-chaos",
@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "ava1-gen"
-version = "1.0.24"
+version = "1.0.25"
 dependencies = [
  "serde",
  "toml",
