@@ -221,8 +221,9 @@ static void end_where(const uint8_t sid[16], uint16_t lane) {
     t_end.lane = lane;
 }
 
-/* Why this side broke the connection, if it did (a send that stalled or failed, a full queue). */
-static int end_from_broke(ava1_conn_t *c) {
+/* Why this side broke the connection, if it did (a send that stalled or failed, a full queue). `what` was being
+ * sent (NULL: not known here). */
+static int end_from_broke(ava1_conn_t *c, const char *what) {
     int e = atomic_load(&c->broke_errno);
     switch (atomic_load(&c->broke_why)) {
     case AVA1_BROKE_SEND_STALL:
@@ -230,8 +231,8 @@ static int end_from_broke(ava1_conn_t *c) {
                  (unsigned)c->send_idle_ms);
         return 1;
     case AVA1_BROKE_SEND_ERROR:
-        if (e == ECONNRESET || e == EPIPE) end_note(AVA1_END_PEER_RESET, e, "sending: %s", strerror(e));
-        else end_note(AVA1_END_SEND_ERROR, e, "sending: %s", e ? strerror(e) : "failed");
+        end_note(e == ECONNRESET || e == EPIPE ? AVA1_END_PEER_RESET : AVA1_END_SEND_ERROR, e, "sending%s%s: %s",
+                 what ? " " : "", what ? what : "", e ? strerror(e) : "failed");
         return 1;
     case AVA1_BROKE_QUEUE_FULL:
         end_note(AVA1_END_QUEUE_FULL, 0, "the queue to the peer filled: it is not reading");
@@ -246,13 +247,13 @@ static int end_from_broke(ava1_conn_t *c) {
 
 /* A send of ours failed (`what` it was). */
 static void end_from_send(ava1_conn_t *c, const char *what) {
-    if (!end_from_broke(c)) end_note(AVA1_END_SEND_ERROR, c->tx_errno, "sending %s failed", what);
+    if (!end_from_broke(c, what)) end_note(AVA1_END_SEND_ERROR, c->tx_errno, "sending %s failed", what);
 }
 
 /* A read failed with rc (AVA1_E_*); `body`: it was reading a frame's body. */
 static void end_from_read(ava1_conn_t *c, int rc, int body) {
     int e = c->rx_errno;
-    if (end_from_broke(c)) return;
+    if (end_from_broke(c, NULL)) return;
     switch (rc) {
     case AVA1_E_CLOSED:
         end_note(AVA1_END_PEER_CLOSED, 0, "the peer closed the connection");
@@ -304,6 +305,7 @@ static void end_clean(const char *in, char *out, size_t cap) {
 
 size_t ava1_end_format(const ava1_end_t *e, char *out, size_t cap) {
     char name[64], det[96];
+    uint32_t ip = ntohl(e->ip);
     int n;
     if (!cap) return 0;
     end_clean(e->peer_name, name, sizeof name);
@@ -312,8 +314,8 @@ size_t ava1_end_format(const ava1_end_t *e, char *out, size_t cap) {
                  "sid=%02x%02x%02x%02x%02x%02x%02x%02x lane=%u reason=%s err=%d ip=%u.%u.%u.%u age_ms=%llu "
                  "idle_ms=%llu peer=\"%s\" detail=\"%s\"",
                  e->sid[0], e->sid[1], e->sid[2], e->sid[3], e->sid[4], e->sid[5], e->sid[6], e->sid[7],
-                 (unsigned)e->lane, ava1_end_reason_name(e->reason), e->err, e->ip & 0xffu, (e->ip >> 8) & 0xffu,
-                 (e->ip >> 16) & 0xffu, e->ip >> 24, (unsigned long long)e->age_ms, (unsigned long long)e->idle_ms,
+                 (unsigned)e->lane, ava1_end_reason_name(e->reason), e->err, ip >> 24, (ip >> 16) & 0xffu,
+                 (ip >> 8) & 0xffu, ip & 0xffu, (unsigned long long)e->age_ms, (unsigned long long)e->idle_ms,
                  name, det);
     if (n < 0) {
         out[0] = '\0';
@@ -916,9 +918,10 @@ static uint64_t notice_wait_locked(void) {
  * window closes until a paired device (or a restart) reopens it. The address's next knock shows
  * a new code at once. Caller holds mu. */
 static void guess_failed_locked(const sess_t *s, uint32_t ip) {
+    uint32_t h = ntohl(ip);
     unsigned i;
-    slog("ava1: pairing refused: wrong code from %s at %u.%u.%u.%u (%u of %u in all)", s->peer_name, ip & 0xffu,
-         (ip >> 8) & 0xffu, (ip >> 16) & 0xffu, (ip >> 24) & 0xffu, S.pl.total, S.pl.total_max);
+    slog("ava1: pairing refused: wrong code from %s at %u.%u.%u.%u (%u of %u in all)", s->peer_name, h >> 24,
+         (h >> 16) & 0xffu, (h >> 8) & 0xffu, h & 0xffu, S.pl.total, S.pl.total_max);
     for (i = 0; i < 8; i++)
         if (S.shown[i].used && S.shown[i].ip == ip) S.shown[i].used = 0;
     if (ava1_pl_spent(&S.pl)) {

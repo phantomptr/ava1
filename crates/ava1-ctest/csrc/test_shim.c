@@ -3,6 +3,7 @@
 #endif
 /* Starts the AVA1 server (c/) on the host with a node.info handler, and drives the data layer
  * directly (tests only). An embedder extends it through test_shim.h's hooks. */
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -91,7 +92,7 @@ size_t ava1_test_end_format(int reason, int err, const char *detail, char *out, 
     e.lane = 3;
     e.reason = (uint8_t)reason;
     e.err = err;
-    e.ip = 0x0100007fu; /* 127.0.0.1 in network order on a little-endian host */
+    e.ip = htonl(0x7f000001u); /* 127.0.0.1 */
     e.age_ms = 1500;
     e.idle_ms = 20;
     snprintf(e.peer_name, sizeof e.peer_name, "%s", "pc \"x\"\n");
