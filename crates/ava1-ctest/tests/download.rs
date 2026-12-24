@@ -564,6 +564,24 @@ async fn a_download_survives_writer_starts_that_fail() {
     fix_download(&[("writer_start_fail", 24)], "dl-wstartfail", 0x67).await;
 }
 
+/// The job ends while the reader, its first pass done, is between its look at the stop flag and its wait
+/// for a FileRetry. Pre-fix it missed that wakeup and slept for good, and so did whoever joined it: the
+/// next open of the job (with every other download open behind it) and the node's stop, as here.
+#[test]
+fn a_download_that_ends_while_its_reader_is_about_to_wait_is_freed() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(fix_download(&[("retry_gap_ms", 4000)], "dl-gap", 0x68)); // stops the node at its end
+        let _ = tx.send(());
+    });
+    if rx.recv_timeout(FIX_DEADLINE) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+        panic!("the node did not stop: the download's reader sleeps");
+    }
+    t.join().unwrap();
+}
+
 async fn next_control_of(link: &mut JobLink, ty: u8) -> ava1::conn::Frame {
     loop {
         match tokio::time::timeout(Duration::from_secs(10), link.rx.recv())
