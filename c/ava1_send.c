@@ -76,6 +76,58 @@ static int pread_all(int fd, uint8_t *p, size_t n, uint64_t off) {
     return 0;
 }
 
+/* What tells one version of an open file from the next. */
+typedef struct {
+    int64_t size, sec, nsec;
+} stamp_t;
+
+static int stamp_of(int fd, stamp_t *s) {
+    struct stat st;
+    memset(&st, 0, sizeof st); /* a platform may leave out what it does not know */
+    if (fstat(fd, &st) != 0) return -1;
+    s->size = (int64_t)st.st_size;
+#ifdef __APPLE__
+    s->sec = (int64_t)st.st_mtimespec.tv_sec;
+    s->nsec = (int64_t)st.st_mtimespec.tv_nsec;
+#else
+    s->sec = (int64_t)st.st_mtim.tv_sec;
+    s->nsec = (int64_t)st.st_mtim.tv_nsec;
+#endif
+    return 0;
+}
+
+/* Whether the file is still the one `was` was taken of; a file that cannot be asked counts as unchanged. */
+static int stamp_same(int fd, const stamp_t *was) {
+    stamp_t now;
+    return stamp_of(fd, &now) != 0 || (now.size == was->size && now.sec == was->sec && now.nsec == was->nsec);
+}
+
+uint32_t ava1_send_test_read_gap_ms;
+uint32_t ava1_send_test_small_reads;
+
+static void test_read_gap(void) {
+    uint32_t ms = __atomic_load_n(&ava1_send_test_read_gap_ms, __ATOMIC_SEQ_CST);
+    if (ms) ava1_platform_sleep_ms(ms);
+}
+
+/* Reads a small file whole. One that is written to meanwhile is read again, so that what is sent is one
+ * version of it; *changed is set when it never held still. */
+#define SMALL_TRIES 4
+static int read_small(int fd, uint8_t *buf, size_t size, int *changed) {
+    stamp_t was = { 0, 0, 0 };
+    int i, rc;
+    *changed = 0;
+    for (i = 0; i < SMALL_TRIES; i++) {
+        int known = stamp_of(fd, &was) == 0;
+        if ((rc = pread_all(fd, buf, size, 0)) != 0) return rc;
+        __atomic_add_fetch(&ava1_send_test_small_reads, 1, __ATOMIC_SEQ_CST);
+        test_read_gap();
+        if (!known || stamp_same(fd, &was)) return 0;
+    }
+    *changed = 1;
+    return 0;
+}
+
 /* Flushes the bundle being built: encodes Bundle{job, records} and hands it over. */
 static int flush_bundle(ava1_reader_t *r, ava1_w_t *recs) {
     ava1_bundle_t b;
@@ -264,16 +316,27 @@ static void ahead_end(ahead_t *a) {
     ahead_free(a);
 }
 
-/* Reads a large file: every group's CV, the pieces the receiver lacks sent, then the root. */
-static int read_large(ava1_reader_t *r, uint32_t id, int fd, uint8_t *buf) {
+/* Whether the start of the file that the receiver holds is of an older version: it was read when the file was
+ * as the manifest has it. Asked by path, as the manifest's walk did: what an open file says of its time may
+ * differ on some platforms. */
+static int start_is_older(const ava1_reader_t *r, uint32_t id, const char *path) {
+    const ava1_rset_t *dur = r->durable ? r->durable[id] : NULL;
+    struct stat st;
+    return dur && dur->n && stat(path, &st) == 0 && (uint64_t)st.st_mtime != r->j->m.e[id].mtime;
+}
+
+/* Reads a large file: every group's CV, the pieces the receiver lacks sent, then the root. `changed`: it is
+ * known to have changed already. */
+static int read_large(ava1_reader_t *r, uint32_t id, int fd, uint8_t *buf, int changed) {
     uint64_t size = r->j->m.e[id].size, n = (size + AVA1_GROUP_LEN - 1) / AVA1_GROUP_LEN, off;
     plan_t plan = { .dur = r->durable ? r->durable[id] : NULL, .size = size, .n = n, .g = 0, .chunk = r->chunk };
     uint8_t (*cvs)[32] = n >= 2 ? malloc((size_t)n * 32u) : NULL;
     uint8_t root[32];
     ahead_t *a;
+    stamp_t was = { 0, 0, 0 };
     uint64_t seen = 0;
     size_t len;
-    int rc = 0, send;
+    int rc = 0, send, known = stamp_of(fd, &was) == 0;
     if (n >= 2 && !cvs) return -ENOMEM;
     a = ahead_start(r, fd, &plan);
     while (rc == 0 && !*r->stop) {
@@ -300,13 +363,16 @@ static int read_large(ava1_reader_t *r, uint32_t id, int fd, uint8_t *buf) {
         else if (r->skipped) r->skipped(r->ctx, len);
         seen += len;
         if (a) ahead_give(a);
+        test_read_gap();
     }
     ahead_end(a);
+    if (known && !changed) changed = !stamp_same(fd, &was);
     if (rc == 0 && !*r->stop) {
         if (seen != size) rc = -EIO; /* never a root over CVs that were not computed */
         else {
             if (n >= 2) ava1_b3_root_from_cvs((const uint8_t (*)[32])cvs, n, root);
             else if (size == 0) ava1_b3_hash(buf, 0, root);
+            if (changed && r->changed) r->changed(r->ctx, id);
             r->root(r->ctx, id, root);
         }
     }
@@ -343,7 +409,9 @@ int ava1_read_files(ava1_reader_t *r, const uint32_t *ids, uint32_t count) {
         }
         if (e->size < r->cutoff) {
             ava1_bundle_record_t br;
-            if ((rc = pread_all(fd, buf, (size_t)e->size, 0)) == 0) {
+            int changed;
+            if ((rc = read_small(fd, buf, (size_t)e->size, &changed)) == 0) {
+                if (changed && r->changed) r->changed(r->ctx, id);
                 memset(&br, 0, sizeof br);
                 br.file_id = id;
                 ava1_b3_hash(buf, (size_t)e->size, br.root);
@@ -354,7 +422,7 @@ int ava1_read_files(ava1_reader_t *r, const uint32_t *ids, uint32_t count) {
             }
         } else {
             rc = flush_bundle(r, &recs); /* keep file order for ordered receivers */
-            if (rc == 0) rc = read_large(r, id, fd, buf);
+            if (rc == 0) rc = read_large(r, id, fd, buf, r->changed && start_is_older(r, id, path));
         }
         close(fd);
     }
@@ -408,6 +476,7 @@ typedef struct {
     uint64_t t_open, walk_us, t_first_send, t_last_send, reader_end, reader_wait_us;
     uint64_t send_us, idle_us, sent_frames, sent_bytes;
     uint64_t skipped, skip_told_us; /* reader thread only: bytes read past, when that was last sent */
+    uint32_t changed_n;             /* reader thread only: files that changed while they were read */
 } snd_t;
 
 static snd_t *S_(ava1_job_t *j) { return (snd_t *)j->role; }
@@ -507,6 +576,36 @@ static void skip_progress(void *ctx, uint64_t n) {
     if (ava1_skip_progress_encode(&m, &w) == 0) ava1_job_emit(j, AVA1_TYPE_SKIP_PROGRESS, 0, b, w.len);
 }
 
+#define CHANGED_LINES 20u /* a job's log names this many changed files */
+
+/* A file was written to while it was read: the receiver is told, and the log. */
+void ava1_send_note_changed(const ava1_job_t *j, uint32_t id, uint32_t nth) {
+    char line[AVA1_EVENTS_LINE_MAX];
+    int head;
+    if (nth >= CHANGED_LINES) return;
+    head = snprintf(line, sizeof line, "source-changed job=%02x%02x%02x%02x file=%u%s: ", j->id[0], j->id[1], j->id[2],
+                    j->id[3], id, nth + 1 == CHANGED_LINES ? " (further ones are not logged)" : "");
+    /* The path is the line's last field and may be cut short. */
+    if (head > 0 && (size_t)head < sizeof line)
+        snprintf(line + head, sizeof line - (size_t)head, "%.*s", (int)(sizeof line - (size_t)head - 1),
+                 ava1_mstore_path(&j->m, id));
+    fprintf(stderr, "[ava1] %s\n", line);
+    ava1_log_event(line);
+}
+
+static void source_changed(void *ctx, uint32_t id) {
+    ava1_job_t *j = ctx;
+    ava1_source_changed_t m;
+    uint8_t b[64];
+    ava1_w_t w;
+    memset(&m, 0, sizeof m);
+    memcpy(m.job_id, j->id, 16);
+    m.file_id = id;
+    ava1_w_init(&w, b, sizeof b);
+    if (ava1_source_changed_encode(&m, &w) == 0) ava1_job_emit(j, AVA1_TYPE_SOURCE_CHANGED, 0, b, w.len);
+    ava1_send_note_changed(j, id, S_(j)->changed_n++);
+}
+
 static void *reader_main(void *arg) {
     ava1_job_t *j = arg;
     snd_t *s = S_(j);
@@ -525,6 +624,7 @@ static void *reader_main(void *arg) {
     r.put = put_frame;
     r.root = put_root;
     r.skipped = skip_progress;
+    r.changed = source_changed;
     s->skip_told_us = now_us();
     r.ctx = j;
     r.stop = &s->stop;

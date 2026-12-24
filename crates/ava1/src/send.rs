@@ -6,7 +6,7 @@
 //! frame that holds the bytes is finally dropped — acknowledged, discarded, or lost with
 //! the job — so a fast source can never buffer more than the read-ahead budget in any
 //! queue, however slowly the receiver acknowledges.
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,7 +23,7 @@ use crate::governor::{self, Class, Governor, GovernorOptions, JobSummary, Mode, 
 use crate::manifest::Manifest;
 use crate::ranges::{MapSeen, Need, RangeSet};
 use crate::router::{BoxFut, ConnTx, Inbound, JobLink, LaneOpener, LaneTx};
-use crate::source::{read_full_at, Source};
+use crate::source::{read_full_at, ReadAt, Source};
 use crate::verify::{self, FileHasher, Outboard, GROUP};
 use crate::wire::{FrameMessage, Message, Writer};
 
@@ -225,8 +225,47 @@ pub struct Progress {
     pub unswept_peak: AtomicU32,
     /// Milliseconds spent waiting for the receiver to settle, over all attempts.
     pub settle_ms: AtomicU64,
+    /// Files, by their path in the manifest, that were written to while they were being read, so
+    /// the copy may mix old and new content. A warning: the transfer goes on and ends as usual.
+    /// Filled on both sides, over every attempt of the job; a file that is sent again from its
+    /// start leaves the set until it changes again. On an upload it depends on the source
+    /// ([`ReadAt::stamp`]), on a download on the sender being 1.0.27 or newer (SPEC.md §12.9).
+    pub changed_files: Mutex<BTreeSet<String>>,
     /// What the per-job telemetry record keeps beyond the counters above.
     pub telemetry: Mutex<Telemetry>,
+}
+
+/// A job's log names this many changed files; all of them are in [`Progress::changed_files`].
+const CHANGED_LINES: usize = 20;
+
+impl Progress {
+    /// Notes that `path` was written to while it was read.
+    pub(crate) fn changed(&self, job_id: &[u8; 16], path: &str) {
+        let mut set = self.changed_files.lock().unwrap();
+        if set.insert(path.into()) && set.len() <= CHANGED_LINES {
+            crate::diag::line(format_args!(
+                "ava1: job {}: {path} was written to while it was being sent",
+                crate::hex::encode(job_id)
+            ));
+        }
+    }
+
+    /// Forgets that `path` changed: it is sent again from its start.
+    pub(crate) fn unchanged(&self, path: &str) {
+        self.changed_files.lock().unwrap().remove(path);
+    }
+
+    /// At an attempt's start: keeps only the changed files the receiver has whole. The others are
+    /// read again, or noticed again (their start is an earlier attempt's).
+    pub(crate) fn keep_changed(&self, m: &Manifest, done: impl Fn(u32) -> bool) {
+        let mut set = self.changed_files.lock().unwrap();
+        if set.is_empty() {
+            return;
+        }
+        let entries = m.entries.iter().enumerate();
+        let kept = entries.filter(|(i, e)| done(*i as u32) && set.contains(&e.path));
+        *set = kept.map(|(_, e)| e.path.clone()).collect();
+    }
 }
 
 /// The parts of a job's history no counter holds: where its time went, the console's own
@@ -694,6 +733,10 @@ pub(crate) enum Read {
         file_id: u32,
         root: [u8; 32],
     },
+    /// The file was written to while it was read; before its `Record` or `Root`.
+    Changed {
+        file_id: u32,
+    },
     Failed(std::io::Error),
 }
 
@@ -971,6 +1014,23 @@ impl Drop for Live {
     }
 }
 
+/// How often a small file is read before it is sent although it does not hold still.
+const SMALL_TRIES: u32 = 4;
+
+/// Reads a small file whole. One that is written to meanwhile is read again, so that what is sent is
+/// one version of it; the flag says that it never held still.
+fn read_small(f: &mut dyn ReadAt, buf: &mut [u8]) -> std::io::Result<(usize, bool)> {
+    let mut n = 0;
+    for _ in 0..SMALL_TRIES {
+        let was = f.stamp();
+        n = read_full_at(f, 0, buf)?;
+        if n < buf.len() || was.is_none() || f.stamp().is_none_or(|now| Some(now) == was) {
+            return Ok((n, false));
+        }
+    }
+    Ok((n, true))
+}
+
 /// The blocking readers. Small files: `small_n` threads over a shared queue. Large files
 /// (when `with_large`): one thread, file by file, piece by piece, hashing every group it
 /// reads. Every thread checks the job's shutdown flag each iteration (I1) and returns its
@@ -1031,9 +1091,12 @@ fn spawn_readers(
             let mut data = vec![0u8; e.size as usize];
             let r = src
                 .open(&e.path)
-                .and_then(|mut f| read_full_at(f.as_mut(), 0, &mut data));
+                .and_then(|mut f| read_small(f.as_mut(), &mut data));
             match r {
-                Ok(n) if n as u64 == e.size => {
+                Ok((n, changed)) if n as u64 == e.size => {
+                    if changed {
+                        let _ = tx.send(Read::Changed { file_id: id });
+                    }
                     let root = *blake3::hash(&data).as_bytes();
                     let _ = tx.send(Read::Record {
                         file_id: id,
@@ -1100,6 +1163,11 @@ fn spawn_readers(
                 return;
             }
         };
+        let was = f.stamp();
+        // Part of it is an earlier attempt's, read when the file was as the manifest has it.
+        let mut changed = durable.covered() > 0
+            && e.mtime != 0
+            && was.is_some_and(|s| s.mtime != 0 && s.mtime != e.mtime);
         let chunk = sh.chunk.load(Ordering::Relaxed) as u64;
         // I2: a piece is never larger than the credit the receiver has already granted.
         // The window counts frame *body* bytes, so the piece data is capped at
@@ -1177,6 +1245,12 @@ fn spawn_readers(
                     budget,
                 });
             }
+        }
+        if let (false, Some(was)) = (changed, was) {
+            changed = f.stamp().is_some_and(|now| now != was);
+        }
+        if changed {
+            let _ = tx.send(Read::Changed { file_id: id });
         }
         if let Some(root) = hasher.root() {
             let _ = tx.send(Read::Root { file_id: id, root });
@@ -1701,6 +1775,7 @@ pub async fn run_upload(
     let (mut small, mut large) = (VecDeque::new(), VecDeque::new());
     let (mut small_left, mut large_left) = (0u64, 0u64);
     let mut durable_files: HashSet<u32> = need.done.iter().copied().collect();
+    pg.keep_changed(&manifest, |id| durable_files.contains(&id));
     for (i, e) in manifest.entries.iter().enumerate() {
         let id = i as u32;
         if e.kind != gen::ENTRY_FILE || durable_files.contains(&id) {
@@ -1915,7 +1990,8 @@ pub async fn run_upload(
     let mut last_tick = Instant::now();
     let (mut max_lanes, mut receiver_bn, mut sequential) = (0u8, gen::BN_NONE, false);
     let mut last_bn = gen::BN_NONE;
-    let mut root_next: VecDeque<(u32, [u8; 32])> = VecDeque::new();
+    // `None`: the file changed while it was read (`SourceChanged`); its root follows.
+    let mut root_next: VecDeque<(u32, Option<[u8; 32]>)> = VecDeque::new();
     // A reader failure: the first error wins; its JobCancel is sent on the dedicated
     // arm below (awaiting it inline deadlocks against the receiver's backpressure).
     let mut io_fail: Option<std::io::Error> = None;
@@ -1995,7 +2071,13 @@ pub async fn run_upload(
                     // and the receiver's backpressure deadlock against each other — both
                     // sides awaiting room on full control queues. The queue is bounded by
                     // the file count (the roots already waiting in `rtx`).
-                    root_next.push_back((file_id, root));
+                    root_next.push_back((file_id, Some(root)));
+                }
+                Some(Read::Changed { file_id }) => {
+                    if let Some(e) = manifest.entry(file_id) {
+                        pg.changed(&job_id, &e.path);
+                    }
+                    root_next.push_back((file_id, None));
                 }
                 Some(Read::Failed(e)) if io_fail.is_none() => {
                     // Queued like the roots: awaiting the JobCancel inline stops the
@@ -2029,7 +2111,10 @@ pub async fn run_upload(
                     .front()
                     .copied()
                     .expect("guarded by `if !root_next.is_empty()`");
-                link.control.send(&FileRoot { job_id, file_id, root }).await
+                match root {
+                    Some(root) => link.control.send(&FileRoot { job_id, file_id, root }).await,
+                    None => link.control.send(&gen::SourceChanged { job_id, file_id }).await,
+                }
             }, if !root_next.is_empty() => {
                 if let Err(e) = root_sent {
                     break Err(SendError::Disconnected(e.to_string()));
@@ -2215,6 +2300,7 @@ pub async fn run_upload(
                             {
                                 continue;
                             }
+                            pg.unchanged(&entry.path);
                             let n = retries.entry(r.file_id).or_default();
                             *n += 1;
                             if *n > 3 {
@@ -3562,6 +3648,156 @@ mod tests {
         }
         assert_eq!(live.small.load(Ordering::SeqCst), 0, "every reader left");
         assert_eq!(opens.load(Ordering::SeqCst), 2);
+    }
+
+    /// One file whose stamp moves on after each of its first `moves` reads, and whose bytes say which
+    /// version they are.
+    struct Restless {
+        size: u64,
+        moves: u32,
+        reads: Arc<AtomicU32>,
+        stamps: bool,
+    }
+    impl crate::source::ReadAt for Restless {
+        fn read_at(&mut self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.size.saturating_sub(off) as usize);
+            if n > 0 {
+                let v = self.reads.fetch_add(1, Ordering::SeqCst).min(self.moves);
+                buf[..n].fill(v as u8);
+            }
+            Ok(n)
+        }
+        fn stamp(&mut self) -> Option<crate::source::FileStamp> {
+            let v = self.reads.load(Ordering::SeqCst).min(self.moves);
+            self.stamps.then_some(crate::source::FileStamp {
+                size: self.size,
+                mtime: 1, // as in the manifest: the change is below a second
+                nanos: v,
+            })
+        }
+    }
+    struct RestlessSource(u64, u32, bool);
+    impl Source for RestlessSource {
+        fn open(&self, _rel: &str) -> io::Result<Box<dyn crate::source::ReadAt>> {
+            Ok(Box::new(Restless {
+                size: self.0,
+                moves: self.1,
+                reads: Arc::default(),
+                stamps: self.2,
+            }))
+        }
+        fn list(&self, _rel: &str) -> io::Result<Vec<(String, SourceMeta)>> {
+            Ok(Vec::new())
+        }
+        fn stat(&self, _rel: &str) -> io::Result<SourceMeta> {
+            Ok(SourceMeta::default())
+        }
+    }
+
+    /// What the readers hand over for one file of `size` bytes, as one letter each (`C`hanged, `R`ecord,
+    /// `c`hunk, r`o`ot), and a record's first byte.
+    async fn read_one(
+        m: Manifest,
+        src: RestlessSource,
+        have: RangeSet,
+        large: bool,
+    ) -> (String, Option<u8>) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (mut small, mut big) = (VecDeque::new(), VecDeque::new());
+        if large {
+            big.push_back((0u32, have));
+        } else {
+            small.push_back(0u32);
+        }
+        let handles = spawn_readers(
+            Arc::new(m),
+            Arc::new(src),
+            Arc::new(Mutex::new(small)),
+            Arc::new(Mutex::new(big)),
+            test_shared(G as u32, READ_AHEAD_KIB as usize),
+            &SendOptions::upload(""),
+            tx,
+            Arc::new(AtomicBool::new(false)),
+            &LiveReaders::default(),
+            1,
+            true,
+        );
+        let (mut got, mut first) = (String::new(), None);
+        while let Some(r) = rx.recv().await {
+            got.push(match r {
+                Read::Changed { file_id: 0 } => 'C',
+                Read::Record { data, .. } => {
+                    first = Some(data[0]);
+                    'R'
+                }
+                Read::Chunk { .. } => 'c',
+                Read::Root { .. } => 'o',
+                _ => '?',
+            });
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        (got, first)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_small_file_that_changes_while_it_is_read_is_read_again() {
+        let one = |moves, stamps| {
+            read_one(
+                mf(&[100]),
+                RestlessSource(100, moves, stamps),
+                RangeSet::new(),
+                false,
+            )
+        };
+        assert_eq!(one(0, true).await, ("R".into(), Some(0)));
+        // Written to twice: the third version is sent, whole, and there is nothing to warn of.
+        assert_eq!(one(2, true).await, ("R".into(), Some(2)));
+        // It never holds still: sent all the same, with the warning first.
+        assert_eq!(one(100, true).await, ("CR".into(), Some(3)));
+        // A source that cannot say.
+        assert_eq!(one(100, false).await, ("R".into(), Some(0)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_large_file_that_changes_while_it_is_read_is_named_before_its_root() {
+        let size = 3 * G;
+        let one = |moves, stamps, have: RangeSet, mtime| {
+            let mut m = mf(&[size]);
+            m.entries[0].mtime = mtime;
+            read_one(m, RestlessSource(size, moves, stamps), have, true)
+        };
+        let none = RangeSet::new;
+        let first_group = || {
+            let mut r = RangeSet::new();
+            r.insert(0, G);
+            r
+        };
+        assert_eq!(one(0, true, none(), 1).await.0, "ccco");
+        assert_eq!(one(1, true, none(), 1).await.0, "cccCo");
+        assert_eq!(one(1, false, none(), 1).await.0, "ccco");
+        // The receiver has the first group of an earlier attempt, read when the file was as the
+        // manifest says: a file written to since is a mix, although it holds still now.
+        assert_eq!(one(0, true, first_group(), 1).await.0, "cco");
+        assert_eq!(one(0, true, first_group(), 7).await.0, "ccCo");
+        // With nothing of an earlier attempt it is all one version, and a manifest without times
+        // says nothing.
+        assert_eq!(one(0, true, none(), 7).await.0, "ccco");
+        assert_eq!(one(0, true, first_group(), 0).await.0, "cco");
+    }
+
+    #[test]
+    fn the_changed_files_of_an_earlier_attempt_are_kept_only_when_they_are_done() {
+        let pg = Progress::default();
+        for p in ["f0", "f1", "gone"] {
+            pg.changed(&[1; 16], p);
+        }
+        let set = || -> Vec<String> { pg.changed_files.lock().unwrap().iter().cloned().collect() };
+        pg.keep_changed(&mf(&[1, 1, 1]), |id| id != 1);
+        assert_eq!(set(), ["f0"]);
+        pg.unchanged("f0");
+        assert!(set().is_empty());
     }
 
     #[tokio::test]

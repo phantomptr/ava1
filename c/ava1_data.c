@@ -1789,6 +1789,7 @@ static int well_formed(uint8_t type, const uint8_t *body, size_t len) {
         ava1_file_root_t f;
         ava1_job_cancel_t c;
         ava1_skip_progress_t s;
+        ava1_source_changed_t h;
     } u;
     switch (type) {
     case AVA1_TYPE_JOB_OPEN: return ava1_job_open_decode(body, len, &u.o) == 0;
@@ -1798,6 +1799,7 @@ static int well_formed(uint8_t type, const uint8_t *body, size_t len) {
     case AVA1_TYPE_FILE_ROOT: return ava1_file_root_decode(body, len, &u.f) == 0;
     case AVA1_TYPE_JOB_CANCEL: return ava1_job_cancel_decode(body, len, &u.c) == 0;
     case AVA1_TYPE_SKIP_PROGRESS: return ava1_skip_progress_decode(body, len, &u.s) == 0;
+    case AVA1_TYPE_SOURCE_CHANGED: return ava1_source_changed_decode(body, len, &u.h) == 0; /* the sender's own to tell */
     default: return 1;
     }
 }

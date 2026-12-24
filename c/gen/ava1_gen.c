@@ -3304,6 +3304,30 @@ int ava1_skip_progress_decode(const uint8_t *buf, size_t len, ava1_skip_progress
     return ava1_r_finish(&r);
 }
 
+int ava1_source_changed_encode(const ava1_source_changed_t *m, ava1_w_t *w) {
+    ava1_w_fixed(w, m->job_id, 16);
+    ava1_w_u32(w, m->file_id);
+    ava1_w_u16(w, 0);
+    return w->err;
+}
+
+int ava1_source_changed_decode(const uint8_t *buf, size_t len, ava1_source_changed_t *m) {
+    ava1_r_t r;
+    uint16_t ext_n, i;
+    memset(m, 0, sizeof(*m));
+    ava1_r_init(&r, buf, len);
+    ava1_r_fixed(&r, m->job_id, 16);
+    m->file_id = ava1_r_u32(&r);
+    ext_n = ava1_r_u16(&r);
+    for (i = 0; i < ext_n && !r.err; i++) {
+        uint32_t vlen;
+        (void)ava1_r_u16(&r);
+        vlen = ava1_r_u32(&r);
+        (void)ava1_r_take(&r, vlen);
+    }
+    return ava1_r_finish(&r);
+}
+
 const char *const ava1_message_names[] = {
     "NodeInfo",
     "HelloInfo",
@@ -3372,8 +3396,9 @@ const char *const ava1_message_names[] = {
     "JobDone",
     "JobCancel",
     "SkipProgress",
+    "SourceChanged",
 };
-const size_t ava1_message_count = 67;
+const size_t ava1_message_count = 68;
 
 int ava1_roundtrip(const char *name, const uint8_t *in, size_t in_len, uint8_t *out, size_t cap,
                    size_t *out_len) {
@@ -3715,6 +3740,11 @@ int ava1_roundtrip(const char *name, const uint8_t *in, size_t in_len, uint8_t *
         ava1_skip_progress_t m;
         rc = ava1_skip_progress_decode(in, in_len, &m);
         if (rc == 0) rc = ava1_skip_progress_encode(&m, &w);
+    }
+    else if (strcmp(name, "SourceChanged") == 0) {
+        ava1_source_changed_t m;
+        rc = ava1_source_changed_decode(in, in_len, &m);
+        if (rc == 0) rc = ava1_source_changed_encode(&m, &w);
     }
     else {
         return AVA1_E_PROTO;

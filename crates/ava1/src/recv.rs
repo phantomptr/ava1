@@ -2227,6 +2227,7 @@ async fn run_loop(
     pg.files_total.store(m.files() as u64, Ordering::Relaxed);
     pg.files_durable
         .store(st.done.len() as u64, Ordering::Relaxed);
+    pg.keep_changed(&m, |id| st.done.contains(&id));
     let mut durable_bytes = 0u64;
     for id in &st.done {
         let Some(e) = m.entry(*id) else {
@@ -2329,6 +2330,12 @@ async fn run_loop(
     let mut lane_tried = Instant::now();
     let mut no_lane_since: Option<Instant> = None;
     let mut told_status = Instant::now();
+    // A file asked for again from its start.
+    let unchanged = |id: u32| {
+        if let Some(e) = m.entry(id) {
+            pg.unchanged(&e.path);
+        }
+    };
     loop {
         if o.cancel.load(Ordering::Relaxed) {
             let _ = link
@@ -2358,6 +2365,7 @@ async fn run_loop(
                 }
                 for (id, why) in w.retry {
                     small_held.remove(&id); // not written: the resend must be taken
+                    unchanged(id);
                     link.control
                         .send(&gen::FileRetry { job_id, file_id: id, reason: why })
                         .await
@@ -2366,6 +2374,7 @@ async fn run_loop(
                 None
             }
             Some(id) = reset_rx.recv() => {
+                unchanged(id);
                 reset_large(&link.control, job_id, &mut large, o.ordered, &mut cursor, &mut behind, id)
                     .await?;
                 None
@@ -2377,6 +2386,7 @@ async fn run_loop(
                 // A batch hands its resets over before it returns: start them over before the
                 // fold, which counts on it.
                 while let Ok(id) = reset_rx.try_recv() {
+                    unchanged(id);
                     reset_large(&link.control, job_id, &mut large, o.ordered, &mut cursor, &mut behind, id)
                         .await?;
                 }
@@ -2721,6 +2731,17 @@ async fn run_loop(
                 gen::SkipProgress::TYPE => {
                     f.decode::<gen::SkipProgress>().map_err(proto)?;
                     last_progress = Instant::now();
+                }
+                // A warning for the application (SPEC.md §12.9); the file is taken as it comes.
+                gen::SourceChanged::TYPE => {
+                    let c: gen::SourceChanged = f.decode().map_err(proto)?;
+                    let Some(e) = m.entry(c.file_id) else {
+                        return Err(SendError::Protocol(format!(
+                            "a change names file {}, which this manifest has none of",
+                            c.file_id
+                        )));
+                    };
+                    pg.changed(&job_id, &e.path);
                 }
                 _ => {}
             },

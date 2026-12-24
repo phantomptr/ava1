@@ -27,9 +27,15 @@ typedef struct {
     int (*put)(void *ctx, uint8_t type, uint8_t *msg, size_t len);
     void (*root)(void *ctx, uint32_t id, const uint8_t root[32]);
     void (*skipped)(void *ctx, uint64_t n); /* n bytes read past that the receiver has (may be NULL) */
+    /* File `id` was written to while it was read: what was put may mix old and new content. Called before
+     * its root (a small file's: before its bundle). May be NULL. */
+    void (*changed)(void *ctx, uint32_t id);
     void *ctx;
     _Atomic int *stop;
 } ava1_reader_t;
+
+/* Logs that file `id` was written to while it was read; `nth` counts the job's from 0. */
+void ava1_send_note_changed(const ava1_job_t *j, uint32_t id, uint32_t nth);
 
 /* ids == NULL: every file (a first pass). Otherwise the named ids, re-read in full. */
 int ava1_read_files(ava1_reader_t *r, const uint32_t *ids, uint32_t n);
@@ -54,6 +60,8 @@ extern uint32_t ava1_send_test_fail_writer_starts;
 extern uint32_t ava1_send_test_retry_gap_ms;
 extern uint32_t ava1_send_test_walk_gap_ms; /* an open's walk waits this long each time it asks whether to go on */
 extern uint64_t ava1_send_test_chunk_bytes;
+extern uint32_t ava1_send_test_read_gap_ms; /* the reader waits this long after each read of a source file */
+extern uint32_t ava1_send_test_small_reads; /* counts the reads of small source files */
 /* Whether the per-download stage-timer line is on (flag file or AVA1_TIMING). */
 int ava1_send_timing_enabled(void);
 /* Tests only: one sender job's window and queues, driven step by step (no threads). */

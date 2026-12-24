@@ -2315,6 +2315,8 @@ int ava1_test_server_start_data(const uint8_t secret[32], const char *peers_path
     __atomic_store_n(&ava1_send_test_fail_writer_starts, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&ava1_send_test_retry_gap_ms, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&ava1_send_test_walk_gap_ms, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&ava1_send_test_read_gap_ms, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&ava1_send_test_small_reads, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_fault_id, UINT32_MAX - 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_rename_fail, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&ava1_copy_test_crash_before_delete, 0, __ATOMIC_SEQ_CST);
@@ -2647,6 +2649,7 @@ int ava1_test_data_knob(const char *name, uint32_t v) {
     else if (!strcmp(name, "ended_ms")) __atomic_store_n(&c->ended_ms, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "retry_gap_ms")) __atomic_store_n(&ava1_send_test_retry_gap_ms, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "walk_gap_ms")) __atomic_store_n(&ava1_send_test_walk_gap_ms, v, __ATOMIC_SEQ_CST);
+    else if (!strcmp(name, "read_gap_ms")) __atomic_store_n(&ava1_send_test_read_gap_ms, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "send_fail")) __atomic_store_n(&ava1_send_test_fail_sends, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "writer_start_fail"))
         __atomic_store_n(&ava1_send_test_fail_writer_starts, v, __ATOMIC_SEQ_CST);
@@ -2662,6 +2665,7 @@ int ava1_test_data_knob(const char *name, uint32_t v) {
     return 0;
 }
 
+uint32_t ava1_test_send_small_reads(void) { return __atomic_load_n(&ava1_send_test_small_reads, __ATOMIC_SEQ_CST); }
 int ava1_test_copy_walk_active(void) { return __atomic_load_n(&ava1_copy_test_walk_active, __ATOMIC_ACQUIRE); }
 int ava1_test_copy_delete_active(void) { return __atomic_load_n(&ava1_copy_test_delete_active, __ATOMIC_ACQUIRE); }
 
