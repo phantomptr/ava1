@@ -114,6 +114,7 @@ fn chunk(job: [u8; 16], id: u32, off: usize, d: &[u8]) -> Vec<u8> {
         file_id: id,
         offset: off as u64,
         data: d.to_vec(),
+        cvs: None,
     }
     .to_bytes()
     .unwrap()

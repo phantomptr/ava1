@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ava1_damage.h"
 #include "ava1_gen.h"
 #include "ava1_journal.h"
 #include "ava1_manifest.h"
@@ -74,6 +75,13 @@ typedef struct {        /* one large file being assembled */
     /* JF_READBACK: bytes the commit's read-back of this file has read and found right so far (atomic; 0
      * outside a commit), for the job's Status `readback_left`. */
     uint64_t rb_cread;
+    /* Damaged blocks (SPEC.md §13.6), under j->mu. asked: a range of it was asked for again, so its sender
+     * sends the root once more and `root` may be the one from before. root_wait_ms: such a root did not match;
+     * until then (ava1_mono_ms) the file waits for the next one, after it the file starts over. 0: no wait.
+     * root_gen, root_wait_gen: the attach (att_gen) the root came and the wait began under. A root of an earlier
+     * session that does not match is dropped, and a wait of one is void: the sender sends its root anew. */
+    int asked;
+    uint64_t root_wait_ms, root_gen, root_wait_gen;
 } ava1_lfile_t;
 
 /* Durable-by-log (SPEC.md §15.7). A small file's bytes go to `pack.<n>` in the job directory and
@@ -103,6 +111,7 @@ typedef struct ava1_work { /* a unit for the worker pool */
     uint64_t offset;
     const uint8_t *data;
     size_t len;
+    const uint8_t *cvs;    /* CHUNK: what its sender hashed each group to, 32 bytes each; NULL: it did not say */
     void (*fn)(ava1_job_t *j, void *arg, uint32_t i); /* CALL */
     void *arg;
     uint32_t i;
@@ -307,6 +316,16 @@ struct ava1_job {
     void *emit_ctx;
     _Atomic uint16_t final_status;
     int durable_ok;                  /* the final rename, parent sync and Done append succeeded */
+    /* What did not arrive as it was read (SPEC.md §13.6), for the application to show (atomics; receivers and
+     * senders count them): 1 MiB blocks asked for again, each time counted, and files asked for again from their
+     * first byte. The tallies, under mu, end a job whose blocks or files never arrive right. They live as long
+     * as the job, so a session that drops now and then does not start them over. root_wait_ms: the first
+     * lf->root_wait_ms to come, 0 for none. commit_again: a file's newer root came while the older one was being
+     * compared, so the job thread looks for files to commit without waiting for a batch. */
+    uint64_t damaged_blocks, files_restarted;
+    ava1_tally_t bad_blocks, bad_files;
+    uint64_t root_wait_ms;
+    int commit_again;
     char message[128];
     /* ---- the wire (ava1_data.c) ----
      * `cmu` is a leaf lock: held for a few field updates only, never across I/O and never

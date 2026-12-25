@@ -310,6 +310,8 @@ static void job_destroy(ava1_job_t *j) {
     }
     free(j->lfl);
     free(j->lfo);
+    ava1_tally_free(&j->bad_blocks);
+    ava1_tally_free(&j->bad_files);
     ava1_jnl_close(&j->jnl);
     ava1_bits_free(&j->done);
     ava1_bits_free(&j->recheck);

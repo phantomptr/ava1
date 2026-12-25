@@ -68,7 +68,7 @@
 //! |---|---|
 //! | Sessions and RPC | [`session`] (client), [`server`] (node), [`router`] |
 //! | Transfers | [`send`], [`recv`], [`host`], [`source`], [`seq`], [`manifest`], [`governor`] |
-//! | Durability | [`journal`], [`packlog`], [`ranges`], [`verify`] |
+//! | Durability | [`journal`], [`packlog`], [`ranges`], [`verify`], [`damage`] |
 //! | Identity and trust | [`keys`], [`peers`], [`handshake`], [`cpace`], [`trust`], [`launch`] |
 //! | Wire format | [`gen`] (generated messages), [`wire`], [`frame`], [`conn`], [`crc32c`] |
 //! | Support | [`diag`] (where diagnostic lines go), [`fslock`], [`hex`], [`Ava1Error`] |
@@ -97,6 +97,7 @@
 pub mod conn;
 pub mod cpace;
 pub mod crc32c;
+pub mod damage;
 pub mod diag;
 mod error;
 pub mod frame;

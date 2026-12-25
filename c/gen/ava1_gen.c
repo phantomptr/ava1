@@ -2889,11 +2889,18 @@ int ava1_resume_decode(const uint8_t *buf, size_t len, ava1_resume_t *m) {
 }
 
 int ava1_chunk_encode(const ava1_chunk_t *m, ava1_w_t *w) {
+    uint16_t ext_n = 0;
     ava1_w_fixed(w, m->job_id, 16);
     ava1_w_u32(w, m->file_id);
     ava1_w_u64(w, m->offset);
     ava1_w_bytes(w, m->data, m->data_len);
-    ava1_w_u16(w, 0);
+    if (m->has_cvs) ext_n++;
+    ava1_w_u16(w, ext_n);
+    if (m->has_cvs) {
+        size_t at = ava1_w_ext_begin(w, 1);
+        ava1_w_bytes(w, m->cvs, m->cvs_len);
+        ava1_w_ext_end(w, at);
+    }
     return w->err;
 }
 
@@ -2908,10 +2915,24 @@ int ava1_chunk_decode(const uint8_t *buf, size_t len, ava1_chunk_t *m) {
     m->data = ava1_r_bytes(&r, &m->data_len);
     ext_n = ava1_r_u16(&r);
     for (i = 0; i < ext_n && !r.err; i++) {
-        uint32_t vlen;
-        (void)ava1_r_u16(&r);
-        vlen = ava1_r_u32(&r);
-        (void)ava1_r_take(&r, vlen);
+        uint16_t tag = ava1_r_u16(&r);
+        uint32_t vlen = ava1_r_u32(&r);
+        const uint8_t *v = ava1_r_take(&r, vlen);
+        ava1_r_t vr;
+        int rc;
+        if (r.err) break;
+        ava1_r_init(&vr, v, vlen);
+        switch (tag) {
+        case 1:
+            if (m->has_cvs) return AVA1_E_DUP_EXT;
+            m->has_cvs = 1;
+            m->cvs = ava1_r_bytes(&vr, &m->cvs_len);
+            break;
+        default:
+            continue;
+        }
+        rc = ava1_r_finish(&vr);
+        if (rc != 0) return rc;
     }
     return ava1_r_finish(&r);
 }
@@ -3055,10 +3076,23 @@ int ava1_file_root_decode(const uint8_t *buf, size_t len, ava1_file_root_t *m) {
 }
 
 int ava1_file_retry_encode(const ava1_file_retry_t *m, ava1_w_t *w) {
+    uint16_t ext_n = 0;
     ava1_w_fixed(w, m->job_id, 16);
     ava1_w_u32(w, m->file_id);
     ava1_w_u16(w, m->reason);
-    ava1_w_u16(w, 0);
+    if (m->has_offset) ext_n++;
+    if (m->has_len) ext_n++;
+    ava1_w_u16(w, ext_n);
+    if (m->has_offset) {
+        size_t at = ava1_w_ext_begin(w, 1);
+        ava1_w_u64(w, m->offset);
+        ava1_w_ext_end(w, at);
+    }
+    if (m->has_len) {
+        size_t at = ava1_w_ext_begin(w, 2);
+        ava1_w_u64(w, m->len);
+        ava1_w_ext_end(w, at);
+    }
     return w->err;
 }
 
@@ -3072,10 +3106,29 @@ int ava1_file_retry_decode(const uint8_t *buf, size_t len, ava1_file_retry_t *m)
     m->reason = ava1_r_u16(&r);
     ext_n = ava1_r_u16(&r);
     for (i = 0; i < ext_n && !r.err; i++) {
-        uint32_t vlen;
-        (void)ava1_r_u16(&r);
-        vlen = ava1_r_u32(&r);
-        (void)ava1_r_take(&r, vlen);
+        uint16_t tag = ava1_r_u16(&r);
+        uint32_t vlen = ava1_r_u32(&r);
+        const uint8_t *v = ava1_r_take(&r, vlen);
+        ava1_r_t vr;
+        int rc;
+        if (r.err) break;
+        ava1_r_init(&vr, v, vlen);
+        switch (tag) {
+        case 1:
+            if (m->has_offset) return AVA1_E_DUP_EXT;
+            m->has_offset = 1;
+            m->offset = ava1_r_u64(&vr);
+            break;
+        case 2:
+            if (m->has_len) return AVA1_E_DUP_EXT;
+            m->has_len = 1;
+            m->len = ava1_r_u64(&vr);
+            break;
+        default:
+            continue;
+        }
+        rc = ava1_r_finish(&vr);
+        if (rc != 0) return rc;
     }
     return ava1_r_finish(&r);
 }

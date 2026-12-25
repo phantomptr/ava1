@@ -579,6 +579,8 @@ impl Feeder<'_> {
                 file_id: id,
                 offset: p.offset,
                 data,
+                cvs: Vec::new(), // a forward-only source cannot read a range again
+                again: false,
                 budget,
             });
         }

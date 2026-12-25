@@ -66,6 +66,7 @@ impl JobHost for Pusher {
                         file_id: id as u32,
                         offset: 0,
                         data: vec![1; 1 << 20],
+                        cvs: None,
                     }
                     .to_bytes()
                     .unwrap();
@@ -121,6 +122,7 @@ async fn an_eight_mib_chunk_crosses_a_lane_and_is_acknowledged() {
         file_id: 1,
         offset: 0,
         data: vec![0x5a; 8 << 20],
+        cvs: None,
     }
     .to_bytes()
     .unwrap();

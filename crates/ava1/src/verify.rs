@@ -25,6 +25,19 @@ pub fn group_cv(data: &[u8], index: u64) -> [u8; 32] {
     h.finalize_non_root()
 }
 
+/// What each group of `data` hashes to, `data` being a run of whole groups at byte `off` of a file of
+/// `size` bytes (the last one shorter at the end of the file): the group's chaining value, or the file's
+/// root when it has only one group (SPEC.md §13.6).
+pub fn group_hashes(size: u64, off: u64, data: &[u8]) -> Vec<[u8; 32]> {
+    if groups(size) < 2 {
+        return vec![*blake3::hash(data).as_bytes()];
+    }
+    data.chunks(GROUP as usize)
+        .enumerate()
+        .map(|(k, g)| group_cv(g, off / GROUP + k as u64))
+        .collect()
+}
+
 fn left_len(n: usize) -> usize {
     let mut p = 1;
     while p * 2 < n {
@@ -79,6 +92,25 @@ impl FileHasher {
             self.single = Some(*blake3::hash(data).as_bytes());
         } else {
             self.cvs[index as usize] = Some(group_cv(data, index));
+        }
+    }
+
+    /// Records what [`group_hashes`] computed for group `index`. Panics like
+    /// [`add_group`](Self::add_group).
+    pub(crate) fn set_hash(&mut self, index: u64, h: [u8; 32]) {
+        if self.cvs.is_empty() {
+            self.single = Some(h);
+        } else {
+            self.cvs[index as usize] = Some(h);
+        }
+    }
+
+    /// What [`group_hashes`] computed for group `index`, when known.
+    pub(crate) fn hash(&self, index: u64) -> Option<[u8; 32]> {
+        if self.cvs.is_empty() {
+            self.single
+        } else {
+            self.cv(index)
         }
     }
 

@@ -143,7 +143,8 @@ async fn a_download_keeps_to_its_memory_settings() {
     srv.knob("send_chunk", 2 * MIB + 7); // whole MiB
     let (all, largest) = sent_without_credit(&s, [0x72; 16], &src).await;
     assert!(all > chunk && all <= 5 << 20, "{all}");
-    assert!(largest > chunk && largest < chunk + 100, "{largest}");
+    // Its message (34 bytes) and what its two blocks hash to (SPEC.md §13.6).
+    assert_eq!(largest, chunk + 34 + 10 + 2 * 32);
 
     // Smaller than any frame: one frame's worth, so the download still goes through.
     srv.knob("send_window", 1);
