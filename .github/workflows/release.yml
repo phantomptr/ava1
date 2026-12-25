@@ -44,7 +44,8 @@ jobs:
             c schema spec vectors examples/c scripts Makefile README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
       - name: Release notes from CHANGELOG.md
-        run: awk -v v="## $VERSION" '$0==v{f=1;next} f&&/^## /{exit} f' CHANGELOG.md > notes.md
+        run: |
+          awk -v v="## $VERSION" '$0==v{f=1;next} f&&/^## /{exit} f' CHANGELOG.md > notes.md
           [ -s notes.md ] || { echo "::error::CHANGELOG.md has no section '## $VERSION'"; exit 1; }
       - name: Create the pre-release
         env:

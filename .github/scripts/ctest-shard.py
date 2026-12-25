@@ -1,44 +1,43 @@
 #!/usr/bin/env python3
 """Deal the ava1-ctest test files across CI shards by measured run time.
 
-Usage: ctest-shard.py SHARD COUNT  (SHARD is 1-based)
+Usage: ctest-shard.py SHARD COUNT [tsan]  (SHARD is 1-based; tsan: the times under ThreadSanitizer)
 
 Prints `--test <name>` argument pairs, one token per line, for cargo test.
 
-Used by the ctest and sanitize jobs in .github/workflows/ci.yml. Both used
-to deal the files round-robin by name, which left shard 3 with ~300 s of tests against ~170-240 s
-on the others, so the slowest shard set the PR gate's time. Here the files are dealt longest
-first, each to the shard with the least time so far (the classic LPT schedule), so the four
-shards come out within a few seconds of each other.
+Used by the ctest, sanitize and tsan jobs in .github/workflows/ci.yml. The files are dealt longest
+first, each to the shard with the least time so far (the classic LPT schedule), so the shards come
+out close to each other.
 
 Every shard computes the same assignment from the same sorted file list, so the shards together
 still run every file exactly once. A file missing from WEIGHTS (added after the table was
-measured) still runs, under DEFAULT_WEIGHT; refresh the table when the shards drift apart.
+measured) still runs, under a default weight, with a notice in the job's log: add it to the table,
+or a long one makes its shard the job everything waits for.
 """
 
 import pathlib
 import sys
 
-# Seconds per test binary (link + run) under `cargo test -- --test-threads=1`, the mean of the
-# plain and the ASan + UBSan runs on ubuntu-24.04, measured from CI runs 40079393365,
-# 40082659548 and 40084135077 (2026-10-24).
+# Seconds per test binary under `cargo test -- --test-threads=1` on ubuntu-24.04: (the mean of the
+# plain and the ASan + UBSan runs, under ThreadSanitizer). Measured from CI runs 51681924188,
+# 51685815190, 51699517517 and 51704179062 (2026-12-24).
 WEIGHTS = {
-    "admission": 0, "aead": 3, "apply": 18, "apply_perf": 23, "apply_timing": 1, "b3": 13,
-    "c2c": 25, "conformance": 1, "copy": 23, "data_hooks": 1, "diag": 3, "download": 59,
-    "download_trust": 0, "fan_map": 0, "fdlimit": 59, "firmware": 0, "fix_round": 18,
-    "fix_round2": 2, "frame_budget": 40, "frame_pool": 0, "governor": 69, "job_run": 16,
-    "job_run_trust": 0, "jobs_any_owner": 13, "journal": 0, "lane_sockbuf": 0,
-    "lf_slots_wedge": 91, "lifecycle": 1, "live_notes": 2, "log_small": 10,
-    "log_small_engine": 2, "log_small_fail": 31, "log_small_settle": 4, "log_small_upload": 1,
-    "manifest": 0, "many_jobs_one_session": 13, "mgmt": 4, "mgmt_fs": 9, "mgmt_t6": 6,
-    "mgmt_t7": 6, "nas_policy": 0, "nas_skip": 6, "noise": 1, "pairing": 4,
-    "payload_cutover": 0, "perf_upload": 0, "periodic_kill": 6, "ranges": 0, "recv": 16,
-    "resume_after_cancel": 50, "rp_pair": 0, "scaling": 26, "send": 4, "send_timing": 0,
-    "server": 39, "sevenz": 6, "shutdown": 9, "single_instance": 1, "soak": 10,
-    "space_resume": 49, "stall": 18, "torn_sweep": 53, "trust": 0, "tune": 0, "upload": 77,
-    "wire_upload": 16,
+    "admission": (1, 1), "aead": (2, 7), "apply": (16, 24), "apply_perf": (19, 39),
+    "apply_timing": (0, 2), "audit_1019": (14, 16), "audit_1022": (14, 15), "b3": (10, 17),
+    "conformance": (1, 5), "copy": (32, 95), "damage": (98, 337), "data_hooks": (1, 2),
+    "download": (64, 180), "fd_limit": (0, 0), "fdlimit": (42, 149), "fix_round": (19, 23),
+    "fix_round2": (2, 2), "frame_budget": (25, 95), "frame_pool": (0, 0), "governor": (53, 63),
+    "journal": (0, 0), "lane_sockbuf": (0, 0), "lf_slots_wedge": (56, 229), "log_small": (8, 8),
+    "log_small_engine": (2, 3), "log_small_fail": (30, 32), "log_small_settle": (4, 5),
+    "log_small_upload": (1, 2), "manifest": (0, 0), "noise": (1, 4), "parked": (60, 216),
+    "perf_upload": (0, 0), "prealloc_reopen": (3, 7), "ranges": (0, 0), "readback": (131, 490),
+    "recv": (16, 22), "recv_cases": (30, 31), "resume_perf": (0, 0), "rpc_fail": (1, 1),
+    "scaling": (20, 41), "send": (4, 7), "send_timing": (0, 0), "server": (44, 50),
+    "session_end": (8, 14), "small_memory": (16, 21), "source_changed": (12, 26),
+    "stall": (18, 18), "torn_sweep": (50, 52), "trust": (0, 0), "tune": (0, 0),
+    "upload": (73, 194), "wire_upload": (27, 48),
 }
-DEFAULT_WEIGHT = 15
+DEFAULT_WEIGHT = (15, 40)
 # Each file is also its own test binary to compile and link before anything runs, which the
 # measured times above leave out; charge it so the shard with the many tiny files is not overfilled.
 PER_FILE_COST = 2
@@ -47,10 +46,11 @@ TESTS_DIR = pathlib.Path(__file__).resolve().parents[2] / "crates" / "ava1-ctest
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 4) or sys.argv[3:] not in ([], ["tsan"]):
         print(__doc__.strip().splitlines()[2], file=sys.stderr)
         return 2
     shard, count = int(sys.argv[1]), int(sys.argv[2])
+    kind = len(sys.argv) - 3
     if not 1 <= shard <= count:
         print(f"shard {shard} is outside 1..{count}", file=sys.stderr)
         return 2
@@ -62,14 +62,14 @@ def main() -> int:
     unweighted = [n for n in names if n not in WEIGHTS]
     if unweighted:
         print(f"::notice::ctest-shard: no measured time for {', '.join(unweighted)}; "
-              f"assuming {DEFAULT_WEIGHT} s each", file=sys.stderr)
+              f"assuming {DEFAULT_WEIGHT[kind]} s each", file=sys.stderr)
 
     loads = [0] * count
     assigned = [[] for _ in range(count)]
     # Longest first; ties by name so every shard computes the same deal.
-    for name in sorted(names, key=lambda n: (-WEIGHTS.get(n, DEFAULT_WEIGHT), n)):
+    for name in sorted(names, key=lambda n: (-WEIGHTS.get(n, DEFAULT_WEIGHT)[kind], n)):
         i = min(range(count), key=lambda k: (loads[k], k))
-        loads[i] += WEIGHTS.get(name, DEFAULT_WEIGHT) + PER_FILE_COST
+        loads[i] += WEIGHTS.get(name, DEFAULT_WEIGHT)[kind] + PER_FILE_COST
         assigned[i].append(name)
 
     mine = sorted(assigned[shard - 1])
