@@ -1,16 +1,22 @@
 name: ci
 
-# Every push to main and every pull request. Tags are the release workflow's. No user-controlled
-# input is interpolated into a shell command anywhere in this file.
+# Every pull request, every push to main that no pull request has tested, and all of it once a week
+# (new toolchains and runner images). Tags are the release workflow's. No user-controlled input is
+# interpolated into a shell command anywhere in this file.
+#
+# No build caches: the key held Cargo.lock, which every release changes, so in practice no run ever found
+# one, and a job without one builds in about a minute.
 on:
   push:
     branches: [main]
     tags-ignore: ['**']
   pull_request:
+  schedule:
+    - cron: '17 10 * * 0'
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -21,8 +27,34 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  plan:
+    name: what is left to test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event_name == 'push'
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=yes
+          if [ "$GITHUB_EVENT_NAME" = push ] && bash .github/scripts/tested-by-pr.sh "$GITHUB_SHA"; then run=no; fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
   lint:
     name: fmt, clippy, generated code
+    needs: plan
+    if: needs.plan.outputs.run == 'yes'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -31,13 +63,6 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-lint-${{ hashFiles('Cargo.lock') }}
       - run: make fmt-check
       - run: make lint
       - name: Generated codecs match schema/ava1.toml
@@ -49,6 +74,8 @@ jobs:
 
   test:
     name: rust tests (${{ matrix.os }})
+    needs: plan
+    if: needs.plan.outputs.run == 'yes'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -60,13 +87,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-test-${{ hashFiles('Cargo.lock') }}
       - run: make test-rust
       - name: C frame AEAD (RFC 8439 + Monocypher differential; AVX2 on x86-64)
         run: make aead
@@ -75,6 +95,8 @@ jobs:
 
   windows:
     name: rust build and unit tests (windows)
+    needs: plan
+    if: needs.plan.outputs.run == 'yes'
     runs-on: windows-2022
     timeout-minutes: 30
     steps:
@@ -88,6 +110,8 @@ jobs:
 
   msrv:
     name: rust build (MSRV, rust-version in Cargo.toml)
+    needs: plan
+    if: needs.plan.outputs.run == 'yes'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -101,6 +125,8 @@ jobs:
 
   ctest:
     name: C interop ${{ matrix.shard }}/2
+    needs: plan
+    if: needs.plan.outputs.run == 'yes'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
@@ -112,13 +138,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-ctest-${{ hashFiles('Cargo.lock') }}
       # The C server and data layer are process-wide singletons: one test at a time.
       - name: cargo test -p ava1-ctest (serial)
         env:
@@ -129,6 +148,8 @@ jobs:
 
   sanitize:
     name: C interop, ASan + UBSan ${{ matrix.shard }}/2
+    needs: plan
+    if: needs.plan.outputs.run == 'yes'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -154,13 +175,15 @@ jobs:
           cargo test -p ava1-ctest "${args[@]}" -- --test-threads=1
 
   tsan:
-    name: C interop, TSan ${{ matrix.shard }}/2
+    name: C interop, TSan ${{ matrix.shard }}/4
+    needs: plan
+    if: needs.plan.outputs.run == 'yes'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: sudo apt-get update && sudo apt-get install -y clang
@@ -170,7 +193,7 @@ jobs:
           SHARD: ${{ matrix.shard }}
           CC: clang
         run: |
-          mapfile -t args < <(python3 .github/scripts/ctest-shard.py "$SHARD" 2)
+          mapfile -t args < <(python3 .github/scripts/ctest-shard.py "$SHARD" 4 tsan)
           # Only a race or a crash fails this job: instrumented this heavily, tests with time limits may miss them,
           # and the ctest and sanitize jobs judge those.
           make tsan TEST_ARGS="--no-fail-fast ${args[*]}" 2>&1 | tee tsan.log || true
@@ -183,6 +206,8 @@ jobs:
 
   c:
     name: C library (gcc, clang) and the examples end to end
+    needs: plan
+    if: needs.plan.outputs.run == 'yes'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -198,6 +223,8 @@ jobs:
 
   fuzz:
     name: fuzz C and Rust decoders
+    needs: plan
+    if: needs.plan.outputs.run == 'yes'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -213,6 +240,8 @@ jobs:
 
   package:
     name: cargo package
+    needs: plan
+    if: needs.plan.outputs.run == 'yes'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -226,13 +255,18 @@ jobs:
   gate:
     name: ci gate
     if: always()
-    needs: [lint, test, windows, msrv, ctest, sanitize, tsan, c, fuzz, package]
+    needs: [plan, lint, test, windows, msrv, ctest, sanitize, tsan, c, fuzz, package]
     runs-on: ubuntu-24.04
     steps:
+      # Jobs may be skipped only when the plan said that a pull request has already tested this tree.
       - name: Every job passed
         env:
+          PLAN: ${{ needs.plan.result }}
+          RUN: ${{ needs.plan.outputs.run }}
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
+          [ "$PLAN" = success ] || { echo "the plan job ended with: $PLAN"; exit 1; }
           for r in $RESULTS; do
-            [ "$r" = success ] || { echo "a required job ended with: $r"; exit 1; }
+            [ "$r" = success ] || { [ "$RUN" = no ] && [ "$r" = skipped ]; } ||
+              { echo "a required job ended with: $r"; exit 1; }
           done

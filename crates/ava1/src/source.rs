@@ -72,6 +72,8 @@ pub trait Source: Send + Sync {
     /// Whether a range of a file can be read a second time later in the job. A receiver then asks for a
     /// block that arrived damaged on its own (SPEC.md §13.6). `false` for a source that passes its bytes on
     /// once (a relay reading another connection): the whole file is checked at its end, as before.
+    /// With `true`, reads of an open file may go back, by any distance and any number of times: once for
+    /// each damaged block. A source that unpacks as it reads must not limit them.
     fn can_reread(&self) -> bool {
         true
     }

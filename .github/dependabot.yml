@@ -4,6 +4,10 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+      day: "sunday"
+      time: "09:00"
+    # Otherwise every merge to main rebuilds every open update.
+    rebase-strategy: "disabled"
     groups:
       cargo:
         patterns: ["*"]
@@ -11,6 +15,10 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+      day: "sunday"
+      time: "09:00"
+    # Otherwise every merge to main rebuilds every open update.
+    rebase-strategy: "disabled"
     groups:
       actions:
         patterns: ["*"]
