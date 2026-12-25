@@ -1042,7 +1042,9 @@ Unlike a request for the whole file, one for a range does not take back an earli
 16 MiB (what a chunk can carry), or only one of the two fields, is a protocol error.
 
 After such a request the root at hand may be an old one: when every byte is durable and the root does not
-match, the receiver waits up to 30 s for the next `FileRoot` before it resets the file as in §13.3.
+match, the receiver waits up to 30 s for the next `FileRoot` before it resets the file as in §13.3. Only a
+root of the session at hand starts a file over: one of an earlier session, or from the journal, may finish the
+file, and is dropped when it does not match, since the sender sends the root of every unfinished file anew.
 
 A block that arrives damaged 8 times in a row ends the job with `ERR_VERIFY`; damage spread over a file
 does not, whatever its amount. The receiver counts for as long as it keeps the job (the C node) or its

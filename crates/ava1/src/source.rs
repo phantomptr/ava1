@@ -24,7 +24,9 @@ pub trait ReadAt: Send {
 pub struct FileStamp {
     /// Length in bytes.
     pub size: u64,
-    /// Last write, in seconds since the Unix epoch, by the same clock as [`SourceMeta::mtime`].
+    /// Last write, in seconds since the Unix epoch, by the same clock as [`SourceMeta::mtime`]. On a
+    /// resumed file it is compared with the manifest's; 0 where the two cannot be compared (an entry of
+    /// an archive), and only the stamps before and after the reads are.
     pub mtime: u64,
     /// The part of the last write's time below a second, in nanoseconds; 0 when unknown.
     pub nanos: u32,

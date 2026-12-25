@@ -30,6 +30,7 @@ type CDamage = extern "C" fn(id: u32, off: u64, data: *mut u8, len: usize);
 extern "C" {
     static mut ava1_send_test_damage: Option<CDamage>;
     static mut ava1_apply_root_wait_ms: u32;
+    static mut ava1_apply_test_commit_ms: u32;
 }
 
 /// One test at a time: the faults and the event log are the process's.
@@ -74,6 +75,7 @@ impl Drop for Lab {
         unsafe {
             ava1_send_test_damage = None;
             ava1_apply_root_wait_ms = 30_000;
+            ava1_apply_test_commit_ms = 0;
         }
     }
 }
@@ -476,10 +478,17 @@ struct Hand {
     job: [u8; 16],
     data: Vec<u8>,
     seq: u32,
+    /// The file the calls below are about.
+    file: u32,
 }
 
-/// A job of one file `f` with `data`, opened by hand and ready for its chunks.
+/// A job of one file `f0` with `data`, opened by hand and ready for its chunks.
 async fn by_hand(srv: &CServer, ids: &Ids, dest: &Path, data: Vec<u8>) -> Hand {
+    by_hand_n(srv, ids, dest, data, 1).await
+}
+
+/// The same with `n` files, `f0` and on, of the same bytes.
+async fn by_hand_n(srv: &CServer, ids: &Ids, dest: &Path, data: Vec<u8>, n: u32) -> Hand {
     let s = connect(&srv.addr(), ids.0.clone(), ids.1.clone(), "rust", calm())
         .await
         .unwrap();
@@ -496,15 +505,16 @@ async fn by_hand(srv: &CServer, ids: &Ids, dest: &Path, data: Vec<u8>) -> Hand {
         .unwrap();
     let ack: JobOpenAck = control(&mut link, JobOpenAck::TYPE).await.decode().unwrap();
     assert_eq!(ack.status, 0);
+    let file = |i| Entry {
+        kind: gen::ENTRY_FILE,
+        mode: 0o644,
+        size: data.len() as u64,
+        mtime: 1,
+        path: format!("f{i}"),
+        root: None,
+    };
     let m = Manifest {
-        entries: vec![Entry {
-            kind: gen::ENTRY_FILE,
-            mode: 0o644,
-            size: data.len() as u64,
-            mtime: 1,
-            path: "f".into(),
-            root: None,
-        }],
+        entries: (0..n).map(file).collect(),
     };
     for p in m.pages(job) {
         link.control.send(&p).await.unwrap();
@@ -512,7 +522,7 @@ async fn by_hand(srv: &CServer, ids: &Ids, dest: &Path, data: Vec<u8>) -> Hand {
     link.control
         .send(&ManifestEnd {
             job_id: job,
-            files: 1,
+            files: n,
             bytes: m.bytes(),
             manifest_hash: m.hash(),
         })
@@ -528,6 +538,7 @@ async fn by_hand(srv: &CServer, ids: &Ids, dest: &Path, data: Vec<u8>) -> Hand {
         job,
         data,
         seq: 0,
+        file: 0,
     }
 }
 
@@ -546,7 +557,7 @@ impl Hand {
         self.seq += 1;
         let body = Chunk {
             job_id: self.job,
-            file_id: 0,
+            file_id: self.file,
             offset,
             data,
             cvs,
@@ -564,7 +575,7 @@ impl Hand {
             .control
             .send(&FileRoot {
                 job_id: self.job,
-                file_id: 0,
+                file_id: self.file,
                 root,
             })
             .await
@@ -617,7 +628,7 @@ async fn the_good_blocks_of_a_chunk_are_kept_and_a_damaged_duplicate_is_dropped(
     h.chunk(6, 7, true, None).await;
     let d = h.done().await;
     assert_eq!(d.status, 0, "{:?}", d.message);
-    assert!(std::fs::read(dest.join("f")).unwrap() == data);
+    assert!(std::fs::read(dest.join("f0")).unwrap() == data);
     assert_eq!(lab.events("damaged-block"), 2);
     h.s.close().await;
 }
@@ -682,8 +693,113 @@ async fn a_root_that_may_be_old_waits_for_the_next_one_but_not_for_ever() {
     h.root(root).await;
     let d = h.done().await;
     assert_eq!(d.status, 0, "{:?}", d.message);
-    assert!(std::fs::read(dest.join("f")).unwrap() == data);
+    assert!(std::fs::read(dest.join("f0")).unwrap() == data);
     assert_eq!(lab.events("root-mismatch"), 1);
+    h.s.close().await;
+}
+
+/// A root of an earlier session that does not match never starts the file over: the sender that comes back sends
+/// its own, however long it reads the file for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_outlives_the_root_of_a_dropped_session() {
+    /// When the session drops: (after the last block?, away for ms, back for ms before the root, node restarts?)
+    const CASES: [(bool, u64, u64, bool); 5] = [
+        (true, 2000, 0, false),
+        (true, 0, 2000, false),
+        (false, 0, 2000, false),
+        (true, 0, 2000, true),
+        (false, 0, 2000, true),
+    ];
+    for (k, (complete, away, back, restart)) in CASES.into_iter().enumerate() {
+        let lab = Lab::new(&format!("rootdrop{k}"));
+        unsafe { ava1_apply_root_wait_ms = 1000 };
+        let ids = paired_client(&lab.d.join("peers"));
+        let mut srv = Some(lab.server());
+        let dest = lab.d.join("dest");
+        let data = bytes(3 * G);
+        let mut h = by_hand(srv.as_ref().unwrap(), &ids, &dest, data.clone()).await;
+        h.chunk(0, 3, true, Some(1)).await;
+        h.retry().await;
+        h.root([9; 32]).await;
+        if complete {
+            h.chunk(1, 2, true, None).await;
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await; // the root is in the journal
+        h.s.close().await;
+        if restart {
+            drop(srv.take());
+            srv = Some(lab.server());
+        }
+        tokio::time::sleep(Duration::from_millis(away)).await;
+        let mut h = by_hand(srv.as_ref().unwrap(), &ids, &dest, data.clone()).await;
+        if !complete {
+            h.chunk(1, 2, true, None).await;
+        }
+        tokio::time::sleep(Duration::from_millis(back)).await;
+        h.root(*blake3::hash(&data).as_bytes()).await;
+        let d = h.done().await;
+        assert_eq!(d.status, 0, "{k}: {:?}", d.message);
+        assert_eq!(lab.events("root-mismatch"), 0, "{k}: the file started over");
+        assert!(std::fs::read(dest.join("f0")).unwrap() == data);
+        h.s.close().await;
+    }
+}
+
+/// The newer root comes while the file is being compared with the older one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_root_that_comes_during_the_comparison_is_used() {
+    let lab = Lab::new("rootrace");
+    let ids = paired_client(&lab.d.join("peers"));
+    let srv = lab.server();
+    let dest = lab.d.join("dest");
+    let data = bytes(3 * G);
+    let mut h = by_hand(&srv, &ids, &dest, data.clone()).await;
+    h.chunk(0, 3, true, Some(1)).await;
+    h.retry().await;
+    unsafe { ava1_apply_test_commit_ms = 1500 };
+    h.root([9; 32]).await;
+    h.chunk(1, 2, true, None).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    h.root(*blake3::hash(&data).as_bytes()).await;
+    let t = Instant::now();
+    let d = h.done().await;
+    assert_eq!(d.status, 0, "{:?}", d.message);
+    assert!(
+        t.elapsed() < Duration::from_secs(8),
+        "it sat there for {:?}",
+        t.elapsed()
+    );
+    assert_eq!(lab.events("root-mismatch"), 0);
+    h.s.close().await;
+}
+
+/// Two files wait for a newer root. The second one is being compared once more when the first one's wait ends:
+/// its own wait still does.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_file_that_waits_for_its_root_starts_over_in_its_time() {
+    let lab = Lab::new("rootwaits");
+    unsafe { ava1_apply_root_wait_ms = 3000 };
+    let ids = paired_client(&lab.d.join("peers"));
+    let srv = lab.server();
+    let dest = lab.d.join("dest");
+    let mut h = by_hand_n(&srv, &ids, &dest, bytes(3 * G), 2).await;
+    for file in [0, 1] {
+        h.file = file;
+        h.chunk(0, 3, true, Some(1)).await;
+        assert_eq!(h.retry().await.file_id, file);
+        h.root([9; 32]).await;
+        h.chunk(1, 2, true, None).await;
+        let pause = [1500, 1200][file as usize];
+        tokio::time::sleep(Duration::from_millis(pause)).await;
+    }
+    // The first one's wait ends in about 300 ms, while the second one is compared; that one's 1500 ms later.
+    unsafe { ava1_apply_test_commit_ms = 900 };
+    h.root([8; 32]).await;
+    for file in [0, 1] {
+        let r = tokio::time::timeout(Duration::from_secs(6), h.retry()).await;
+        let r = r.expect("a wait was forgotten");
+        assert_eq!((r.file_id, r.offset), (file, None));
+    }
     h.s.close().await;
 }
 
@@ -705,7 +821,7 @@ async fn a_sender_that_sends_the_whole_file_for_a_range_is_taken() {
     }
     h.root(root).await;
     assert_eq!(h.done().await.status, 0);
-    assert!(std::fs::read(dest.join("f")).unwrap() == data);
+    assert!(std::fs::read(dest.join("f0")).unwrap() == data);
     assert_eq!(lab.events("damaged-block"), 1);
     h.s.close().await;
 }

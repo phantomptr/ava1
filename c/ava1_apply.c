@@ -839,8 +839,19 @@ int ava1_apply_bundle_pooled(ava1_job_t *j, uint8_t *owned, size_t owned_len, si
     return enqueue(j, w, 0);
 }
 
+/* The attach the job is under now, or was last. *away: its sender is not there. */
+static uint64_t session_gen(ava1_job_t *j, int *away) {
+    uint64_t gen;
+    pthread_mutex_lock(&j->cmu);
+    gen = j->att_gen;
+    if (away) *away = !j->attached;
+    pthread_mutex_unlock(&j->cmu);
+    return gen;
+}
+
 int ava1_apply_root(ava1_job_t *j, uint32_t file_id, const uint8_t root[32]) {
     int rc = 0;
+    uint64_t gen = session_gen(j, NULL);
     pthread_mutex_lock(&j->mu);
     /* A FileRoot that follows a ManifestEnd names the new manifest's ids, and while the job thread
      * adopts it the old large-file states are moved and freed without j->mu (remap): wait until
@@ -861,6 +872,7 @@ int ava1_apply_root(ava1_job_t *j, uint32_t file_id, const uint8_t root[32]) {
             j->lf[file_id]->root_journaled = 0;
             j->roots_new++;
         }
+        if (rc == 0) j->lf[file_id]->root_gen = gen;
     }
     pthread_mutex_unlock(&j->mu);
     return rc;
@@ -3486,11 +3498,15 @@ static void root_mismatch(ava1_job_t *j, uint32_t id) {
 }
 
 uint32_t ava1_apply_root_wait_ms = AVA1_ROOT_WAIT_MS;
+uint32_t ava1_apply_test_commit_ms;
 
 /* Job thread: the files whose next root (see ava1_lfile_t.root_wait_ms) did not come in time. */
 static void expire_root_waits(ava1_job_t *j, uint64_t now) {
     uint32_t *snap, n, k;
     uint64_t next = 0;
+    int away;
+    uint64_t gen = session_gen(j, &away);
+    if (away) return; /* a sender that comes back sends the root anew */
     pthread_mutex_lock(&j->mu);
     if (!j->root_wait_ms || now < j->root_wait_ms) {
         pthread_mutex_unlock(&j->mu);
@@ -3504,9 +3520,12 @@ static void expire_root_waits(ava1_job_t *j, uint64_t now) {
         int due;
         pthread_mutex_lock(&j->mu);
         lf = j->lf[snap[k]];
-        due = lf && lf->root_wait_ms && !lf->has_root && !lf->committed && !lf->committing && !lf->opening && !lf->writers;
-        if (due && now < lf->root_wait_ms) {
-            if (!next || lf->root_wait_ms < next) next = lf->root_wait_ms;
+        if (lf && lf->root_wait_gen != gen) lf->root_wait_ms = 0; /* an earlier session's */
+        due = lf && lf->root_wait_ms && !lf->committed;
+        if (due && (now < lf->root_wait_ms || lf->has_root || lf->committing || lf->opening || lf->writers)) {
+            /* Not yet, or busy (its newer root may be the one being compared): looked at again. */
+            uint64_t at = now < lf->root_wait_ms ? lf->root_wait_ms : now + 100;
+            if (!next || at < next) next = at;
             due = 0;
         }
         if (due) lf->committing = 1;
@@ -4559,20 +4578,32 @@ static void commit_large(ava1_job_t *j, uint32_t id) {
     }
     memcpy(want, lf->root, 32); /* ava1_apply_root may replace it from another thread */
     pthread_mutex_unlock(&j->mu);
+    if ((err = (int)__atomic_load_n(&ava1_apply_test_commit_ms, __ATOMIC_RELAXED)) != 0) ava1_platform_sleep_ms((uint32_t)err);
     if (read_root(j, id, root) != 0) {
         commit_fail(j, AVA1_ERR_IO, "reading the outboard failed", EIO, 0);
         return;
     }
     if (memcmp(root, want, 32) != 0) {
-        uint64_t now = ava1_mono_ms();
+        uint64_t now = ava1_mono_ms(), gen = session_gen(j, NULL);
         pthread_mutex_lock(&j->mu);
+        if (lf->root_gen != gen && memcmp(lf->root, want, 32) == 0) {
+            /* An earlier session's (or the journal's): this one sends its own, when it has read the file, and only
+             * that one starts the file over. */
+            lf->has_root = lf->root_journaled = 0;
+            lf->committing = 0;
+            pthread_mutex_unlock(&j->mu);
+            return;
+        }
+        if (lf->root_wait_gen != gen) lf->root_wait_ms = 0;
         if (lf->asked && (!lf->root_wait_ms || now < lf->root_wait_ms)) {
             /* A range of it was read again since: the sender sends the root of what it read then. */
             if (!lf->root_wait_ms) {
+                lf->root_wait_gen = gen;
                 lf->root_wait_ms = (now + __atomic_load_n(&ava1_apply_root_wait_ms, __ATOMIC_RELAXED)) | 1u;
                 if (!j->root_wait_ms || lf->root_wait_ms < j->root_wait_ms) j->root_wait_ms = lf->root_wait_ms;
             }
             if (memcmp(lf->root, want, 32) == 0) lf->has_root = lf->root_journaled = 0;
+            else j->commit_again = 1; /* the newer one came meanwhile; its batch passed this file by */
             lf->committing = 0;
             pthread_mutex_unlock(&j->mu);
             return;
@@ -5103,7 +5134,7 @@ static void *job_main(void *arg) {
     ava1_job_t *j = arg;
     for (;;) {
         uint64_t now, flush;
-        int ev, batch, failed, fail_journal = 0;
+        int ev, batch, failed, again, fail_journal = 0;
         uint16_t fail_status = 0;
         char fail_msg[sizeof j->message];
         ava1_platform_sleep_ms(TICK_MS);
@@ -5132,6 +5163,8 @@ static void *job_main(void *arg) {
             fail_journal = j->fail_journal;
             memcpy(fail_msg, j->message, sizeof fail_msg);
         }
+        again = j->commit_again;
+        j->commit_again = 0;
         batch = j->prepared && !j->finished && !failed && !__atomic_load_n(&ava1_apply_hold_batches, __ATOMIC_SEQ_CST) &&
                 ((j->pend_n && (j->pend_n >= j->batch_max || ava1_pend_full())) || j->unsynced_bytes >= BATCH_BYTES ||
                  (j->lf_wait && (j->unsynced_bytes || j->roots_new)) || /* workers wait for a descriptor slot */
@@ -5153,6 +5186,8 @@ static void *job_main(void *arg) {
             j->last_batch_ms = now;
             if (!j->stopping) ava1_apply_commit_ready(j);
             if (!j->stopping) rb_live_kick(j); /* after the commits: a file about to commit is read back there */
+        } else if (again && !failed && !j->finished && !j->stopping) {
+            ava1_apply_commit_ready(j);
         }
         if (j->timing && j->st_batches && now - j->st_log_ms >= 10000) log_stats(j, now);
         if (all_done(j)) finish(j);

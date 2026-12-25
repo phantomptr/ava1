@@ -1476,6 +1476,9 @@ struct Large {
     /// Part of the file arrived damaged and was asked for again (SPEC.md §13.6). The sender sends the
     /// root again after it: `root` may be the one from before.
     asked: bool,
+    /// `root` is from the journal, sent in an earlier session. It may finish the file; one that does not
+    /// match is dropped, and the file waits for this session's.
+    root_saved: bool,
     /// The root that did not match while a newer one may still come, and since when.
     old_root: Option<([u8; 32], Instant)>,
 }
@@ -1510,6 +1513,7 @@ fn new_large(dir: &std::path::Path, m: &Manifest, id: u32) -> Result<Large, Send
         root: None,
         single: None,
         asked: false,
+        root_saved: false,
         old_root: None,
     })
 }
@@ -2326,6 +2330,7 @@ async fn run_loop(
                 root: st.roots.get(&id).copied(),
                 single: None,
                 asked: false,
+                root_saved: true,
                 old_root: None,
             },
         );
@@ -2904,7 +2909,8 @@ async fn run_loop(
                         {
                             v.insert(new_large(&dir, &m, r.file_id)?);
                         }
-                        large.get_mut(&r.file_id).expect("inserted above").root = Some(r.root);
+                        let l = large.get_mut(&r.file_id).expect("inserted above");
+                        (l.root, l.root_saved) = (Some(r.root), false);
                     }
                 }
                 JobCancel::TYPE | JobDone::TYPE => {
@@ -3320,6 +3326,8 @@ struct BatchLarge {
     single: Option<[u8; 32]>,
     /// The root may be older than a range that was read again: a mismatch waits for the next one.
     may_be_old: bool,
+    /// [`Large::root_saved`].
+    root_saved: bool,
 }
 
 /// What the batch hands back to the loop, which folds it into the live state.
@@ -3334,8 +3342,9 @@ struct BatchDone {
     /// `BatchJob::resets`). The loop has already started them over by the fold, so the fold
     /// leaves them alone: what `large` holds for them now is the resend.
     reset: Vec<u32>,
-    /// Large files whose root did not match and may be an old one (`BatchLarge::may_be_old`).
-    old_roots: Vec<(u32, [u8; 32])>,
+    /// Large files whose root did not match and may be an old one (`BatchLarge::may_be_old`), or is an
+    /// earlier session's (`true`).
+    old_roots: Vec<(u32, [u8; 32], bool)>,
     /// The large-file ranges this batch made durable: the fold subtracts each from
     /// `written` — the loop keeps writing while the batch runs, so a whole-file clear (the
     /// old behaviour) would drop the ranges written after the snapshot — and inserts it
@@ -3398,6 +3407,7 @@ fn snapshot_batch(
             root: l.root,
             ob: l.hasher_cvs.clone(),
             single: l.single,
+            root_saved: l.root_saved,
             may_be_old: l.asked
                 && l.old_root
                     .is_none_or(|(_, t)| t.elapsed() < crate::damage::root_wait()),
@@ -3593,8 +3603,8 @@ async fn batch_task(job: BatchJob) -> Result<BatchDone, SendError> {
                 .map_err(proto)?
         };
         if actual != Some(root) {
-            if l.may_be_old {
-                old_roots.push((l.id, root));
+            if l.root_saved || l.may_be_old {
+                old_roots.push((l.id, root, l.root_saved));
                 continue;
             }
             let rec = Record::Reset(l.id);
@@ -3826,8 +3836,14 @@ fn fold_batch(
             d.file_done(*id);
         }
     }
-    for (id, root) in &b.old_roots {
+    for (id, root, saved) in &b.old_roots {
         if let Some(l) = large.get_mut(id).filter(|l| l.root == Some(*root)) {
+            if *saved {
+                if l.root_saved {
+                    (l.root, l.root_saved) = (None, false);
+                } // else this session sent the same one meanwhile: the next batch compares it as its own
+                continue;
+            }
             l.root = None;
             let since = l.old_root.map_or_else(Instant::now, |(_, t)| t);
             l.old_root = Some((*root, since));
@@ -5946,6 +5962,83 @@ mod tests {
         }
         let r = tokio::time::timeout(Duration::from_secs(5), task).await;
         r.expect("the job never finished").unwrap().unwrap();
+        assert_eq!(std::fs::read(root.join("f0")).unwrap(), data);
+        let _ = std::fs::remove_dir_all(&jobs_dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A root of an earlier session that does not match never starts the file over: this session's does or does not.
+    #[tokio::test]
+    async fn a_saved_root_that_does_not_match_waits_for_this_sessions() {
+        let tag = "saved-root";
+        let job = [0x63; 16];
+        let root = opts(tag, 1, None).jobs_dir.with_extension("dest");
+        let size = 3 * GROUP;
+        let data: Vec<u8> = (0..size).map(|i| (i / 777) as u8).collect();
+        let chunk = |off: u64, len: u64, flip: bool| {
+            let mut d = data[off as usize..(off + len) as usize].to_vec();
+            let cvs = verify::group_hashes(size, off, &d).concat();
+            d[70] ^= u8::from(flip);
+            Chunk {
+                job_id: job,
+                file_id: 0,
+                offset: off,
+                data: d,
+                cvs: Some(cvs),
+            }
+        };
+        let file_root = |root| FileRoot {
+            job_id: job,
+            file_id: 0,
+            root,
+        };
+        let jobs_dir = opts(tag, 64 << 20, None).jobs_dir;
+        for second in [false, true] {
+            let Wired {
+                mut link,
+                router,
+                mut peer,
+                _keep,
+            } = wired(job, None);
+            let mut o = opts("saved-root-unused", 64 << 20, None); // `opts` empties the folder it names
+            o.jobs_dir = jobs_dir.clone();
+            let m = Arc::new(small_manifest(&[size]));
+            let sink: Arc<dyn Sink> = Arc::new(LocalSink::new(root.clone(), false));
+            let task = tokio::spawn(async move { run(&mut link, m, None, sink, o).await });
+            if !second {
+                router
+                    .route_lane(1, frame_of(&chunk(0, GROUP, true), 1))
+                    .await;
+                until(&mut peer, gen::FileRetry::TYPE).await;
+                router
+                    .route_lane(1, frame_of(&chunk(GROUP, 2 * GROUP, false), 2))
+                    .await;
+                router.route_control(frame_of(&file_root([9; 32]), 0)).await;
+                until(&mut peer, gen::Durable::TYPE).await;
+                tokio::time::sleep(Duration::from_millis(600)).await; // the root is in the journal
+                task.abort();
+                let _ = task.await;
+                continue;
+            }
+            router
+                .route_lane(1, frame_of(&chunk(0, GROUP, false), 1))
+                .await;
+            tokio::time::sleep(Duration::from_millis(900)).await; // all durable, the saved root refused
+            let r = file_root(root_of(&data));
+            router.route_control(frame_of(&r, 0)).await;
+            let done = async {
+                loop {
+                    let f = peer.recv().await.unwrap();
+                    assert_ne!(f.ty, gen::FileRetry::TYPE, "the file started over");
+                    if f.ty == JobDone::TYPE {
+                        break;
+                    }
+                }
+            };
+            let done = tokio::time::timeout(Duration::from_secs(10), done);
+            done.await.expect("the job never finished");
+            task.await.unwrap().unwrap();
+        }
         assert_eq!(std::fs::read(root.join("f0")).unwrap(), data);
         let _ = std::fs::remove_dir_all(&jobs_dir);
         let _ = std::fs::remove_dir_all(&root);

@@ -66,6 +66,14 @@ these.
 rolled at 1 MiB) that is useful in bug reports. A `source-changed` line names a file that was written to
 while the node was sending or copying it, so that the copy may mix old and new content (SPEC.md §12.9).
 
+## Files that are open, and their dates
+
+A download that was cut off is kept for `park_ms` (10 minutes unless set), ready to go on, and keeps its source file open
+that long. Where a file cannot be opened twice (a Switch's save data), set `park_ms` low, or the next backup cannot read it.
+
+To notice a source that is written to while it is read, the node compares what `fstat` says before and after. Where the
+system answers with the dates from when the file was opened (libnx does), only a new size is noticed.
+
 ## Data that arrives damaged
 
 A sender says with each piece of a large file what it hashed every 1 MiB block to (SPEC §13.6). When a block

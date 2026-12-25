@@ -137,6 +137,7 @@ static void add_roots(ava1_job_t *j, const uint8_t *p, uint32_t len) {
             continue;
         memcpy(lf->root, r.root, 32);
         lf->has_root = lf->root_journaled = 1;
+        lf->root_gen = UINT64_MAX; /* no session's: it may finish the file, never start it over */
     }
 }
 

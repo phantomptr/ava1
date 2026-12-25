@@ -54,6 +54,8 @@ int ava1_apply_root(ava1_job_t *j, uint32_t file_id, const uint8_t root[32]);
 void ava1_apply_log_file(ava1_job_t *j, uint32_t id, const char *what, const char *detail);
 /* AVA1_ROOT_WAIT_MS; tests shorten it. */
 extern uint32_t ava1_apply_root_wait_ms;
+/* Tests: a large file's commit waits this long before it computes the root (0, the default: not at all). */
+extern uint32_t ava1_apply_test_commit_ms;
 /* Runs fn(j, arg, 0..n-1) on the workers and waits for all of them. */
 int ava1_apply_parallel(ava1_job_t *j, void (*fn)(ava1_job_t *, void *, uint32_t), void *arg, uint32_t n);
 void ava1_apply_path(const ava1_job_t *j, uint32_t id, int part, char *out, size_t cap);

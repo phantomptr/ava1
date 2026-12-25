@@ -17,6 +17,8 @@ peers skip; the journal is unchanged.
   again. Both sides need 1.0.28 for this; with an older peer the whole file is checked at its end, as before.
 - A block that arrives damaged 8 times in a row, or a file that fails its whole check 3 times, ends the job with
   `ERR_VERIFY` and says which file. The counts go on over reconnects. Before, a download could start over for ever.
+- A complete file is no longer sent again because of a hash from before a dropped connection or a restart: only one from the
+  connection at hand can start it over.
 - Every damaged block and every file that starts over is logged on both sides, and counted for the application: Rust
   `Progress::damaged_blocks` and `files_restarted` (also in `SendReport`), C `damaged_blocks` and `files_restarted` of
   `ava1_job_t`.

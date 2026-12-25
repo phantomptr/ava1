@@ -3983,7 +3983,8 @@ mod tests {
         size: u64,
         moves: u32,
         reads: Arc<AtomicU32>,
-        stamps: bool,
+        /// The stamp's time; `None`: it cannot say.
+        stamps: Option<u64>,
     }
     impl crate::source::ReadAt for Restless {
         fn read_at(&mut self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
@@ -3996,14 +3997,14 @@ mod tests {
         }
         fn stamp(&mut self) -> Option<crate::source::FileStamp> {
             let v = self.reads.load(Ordering::SeqCst).min(self.moves);
-            self.stamps.then_some(crate::source::FileStamp {
+            self.stamps.map(|mtime| crate::source::FileStamp {
                 size: self.size,
-                mtime: 1, // as in the manifest: the change is below a second
+                mtime, // the change is below a second
                 nanos: v,
             })
         }
     }
-    struct RestlessSource(u64, u32, bool);
+    struct RestlessSource(u64, u32, Option<u64>);
     impl Source for RestlessSource {
         fn open(&self, _rel: &str) -> io::Result<Box<dyn crate::source::ReadAt>> {
             Ok(Box::new(Restless {
@@ -4078,13 +4079,13 @@ mod tests {
                 false,
             )
         };
-        assert_eq!(one(0, true).await, ("R".into(), Some(0)));
+        assert_eq!(one(0, Some(1)).await, ("R".into(), Some(0)));
         // Written to twice: the third version is sent, whole, and there is nothing to warn of.
-        assert_eq!(one(2, true).await, ("R".into(), Some(2)));
+        assert_eq!(one(2, Some(1)).await, ("R".into(), Some(2)));
         // It never holds still: sent all the same, with the warning first.
-        assert_eq!(one(100, true).await, ("CR".into(), Some(3)));
+        assert_eq!(one(100, Some(1)).await, ("CR".into(), Some(3)));
         // A source that cannot say.
-        assert_eq!(one(100, false).await, ("R".into(), Some(0)));
+        assert_eq!(one(100, None).await, ("R".into(), Some(0)));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4101,17 +4102,20 @@ mod tests {
             r.insert(0, G);
             r
         };
-        assert_eq!(one(0, true, none(), 1).await.0, "ccco");
-        assert_eq!(one(1, true, none(), 1).await.0, "cccCo");
-        assert_eq!(one(1, false, none(), 1).await.0, "ccco");
+        assert_eq!(one(0, Some(1), none(), 1).await.0, "ccco");
+        assert_eq!(one(1, Some(1), none(), 1).await.0, "cccCo");
+        assert_eq!(one(1, None, none(), 1).await.0, "ccco");
         // The receiver has the first group of an earlier attempt, read when the file was as the
         // manifest says: a file written to since is a mix, although it holds still now.
-        assert_eq!(one(0, true, first_group(), 1).await.0, "cco");
-        assert_eq!(one(0, true, first_group(), 7).await.0, "ccCo");
+        assert_eq!(one(0, Some(1), first_group(), 1).await.0, "cco");
+        assert_eq!(one(0, Some(1), first_group(), 7).await.0, "ccCo");
         // With nothing of an earlier attempt it is all one version, and a manifest without times
         // says nothing.
-        assert_eq!(one(0, true, none(), 7).await.0, "ccco");
-        assert_eq!(one(0, true, first_group(), 0).await.0, "cco");
+        assert_eq!(one(0, Some(1), none(), 7).await.0, "ccco");
+        assert_eq!(one(0, Some(1), first_group(), 0).await.0, "cco");
+        // Nor does a stamp without one (an archive's entry); a change while it is read still counts.
+        assert_eq!(one(0, Some(0), first_group(), 7).await.0, "cco");
+        assert_eq!(one(1, Some(0), first_group(), 7).await.0, "ccCo");
     }
 
     #[test]
