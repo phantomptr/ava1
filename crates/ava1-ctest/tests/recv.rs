@@ -253,6 +253,53 @@ fn an_intact_tail_passes_the_resume_check() {
     assert_eq!(std::fs::read(t.join("dest/big")).unwrap(), d);
 }
 
+/// A large file deleted from the unfinished folder while the job runs: its descriptor still takes the rest
+/// of the bytes, and in a new folder no rename of its own would fail. The job must not end well without
+/// the file, and a resume asks for it again.
+#[test]
+fn a_staged_file_deleted_while_it_is_written_is_not_called_done() {
+    let t = tmp("unlinked");
+    let d: Vec<u8> = (0..3 * GROUP as usize).map(|i| (i * 3) as u8).collect();
+    let m = Manifest {
+        entries: vec![f("big", d.len() as u64, 5), f("other", d.len() as u64, 5)],
+    };
+    let root = *blake3::hash(&d).as_bytes();
+    let r = CRecv::open(&t.join("jobs"), &t.join("dest"), 0, gen::POLICY_REPLACE, 0);
+    assert_eq!(r.ack_staged(), 1);
+    r.manifest(&m);
+    r.wait_event("map status=0", 5000);
+    r.chunk(0, 0, &d[..2 * GROUP as usize]);
+    r.wait_event(" ranges=1", 5000);
+    std::fs::remove_file(t.join("dest.ava-part/big")).unwrap();
+    for g in 0..3 {
+        r.chunk(
+            1,
+            g * GROUP,
+            &d[(g * GROUP) as usize..((g + 1) * GROUP) as usize],
+        );
+    }
+    r.root(1, root);
+    r.wait_event("durable files=1+1", 5000);
+    r.chunk(0, 2 * GROUP, &d[2 * GROUP as usize..]);
+    r.root(0, root);
+    assert_eq!(r.wait(10_000), gen::ERR_IO as i32, "{}", r.events());
+    let r = r.restart(0);
+    r.manifest(&m);
+    let ev = r.wait_event("map status=0", 5000);
+    assert!(ev.contains("partial=0"), "{ev}");
+    for g in 0..3 {
+        r.chunk(
+            0,
+            g * GROUP,
+            &d[(g * GROUP) as usize..((g + 1) * GROUP) as usize],
+        );
+    }
+    r.root(0, root);
+    assert_eq!(r.wait(10_000), 0, "{}", r.events());
+    assert_eq!(std::fs::read(t.join("dest/big")).unwrap(), d);
+    assert_eq!(std::fs::read(t.join("dest/other")).unwrap(), d);
+}
+
 #[test]
 fn a_manifest_that_does_not_match_its_end_is_refused() {
     let t = tmp("badend");

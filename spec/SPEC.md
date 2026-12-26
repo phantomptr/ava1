@@ -962,7 +962,8 @@ partial file. A receiver may check more: the Rust receiver re-hashes every durab
 every partial file and resets a file on any mismatch. The verify policy re-hashes whole files.
 A finished file whose path no longer exists (someone deleted it since) is not in the map either, also when
 the job had ended: the receiver looks for each one, and the sender sends the missing ones again. A path that
-exists counts whatever it holds, since a finished file is its owner's to change. When the job was staged and
+exists counts whatever it holds, since a finished file is its owner's to change. (A staged tree is the job's alone
+until its rename: there a receiver may also ask again for a finished file of the wrong size, as the Rust one does.) When the job was staged and
 its tree is already at `<root>`, the receiver goes on there as in a merge and journals an Open that is not
 staged; a changed manifest for such a job (§11.5) is taken up the same way. So is a job whose progress cannot be
 used (its manifest is unreadable, or is not the one the journal names: a stop between the two writes) when its journal
@@ -1138,7 +1139,9 @@ any order and on any threads, but not after the append.
 a sibling of the destination, while `<root>` itself is created as an empty lock folder; at the
 end the finished tree is renamed over that empty folder (never over content). If the
 destination appeared in the meantime the job ends `ERR_EXISTS` and the files stay in
-`<root>.ava-part`. A merge into an existing folder refuses a manifest directory that is a
+`<root>.ava-part`. A job whose staged tree has lost a file by then must not end well: a receiver that finds one missing
+ends it with `ERR_IO`, and a resume sends that file again (§13.4). The C node looks when it commits a large file, the Rust
+receiver at every file it received before the rename. A merge into an existing folder refuses a manifest directory that is a
 symbolic link or not a directory (`ERR_PATH`), and a file already where one must go ends the
 job with `ERR_EXISTS`.
 

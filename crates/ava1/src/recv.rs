@@ -34,7 +34,9 @@ use crate::wire::FrameMessage;
 /// removes none, `recover_log` finds none), so one left out compiles and silently turns that
 /// part of the inner sink off. Look for new ones at each update of this crate.
 pub trait Sink: Send + Sync {
-    /// Called once with the manifest, before any data (create directories, decide staging).
+    /// Called once per attempt with the manifest, before any data (create directories, decide staging).
+    /// A sink used for several attempts of a job forgets here what it still has open: the manifest may be
+    /// another one, and the files of the attempt before may be gone.
     fn prepare(&self, m: &Manifest) -> io::Result<()>;
     /// The checks of `m` that need nothing from the disk, run before anything of the job is
     /// written (its journal and stored manifest included): a manifest this sink refuses leaves
@@ -89,7 +91,9 @@ pub trait Sink: Send + Sync {
     fn log_cleanup(&self) {}
     /// A resume: the files of `done` (the journal calls them finished) that are no longer there,
     /// because someone deleted them since. They are sent again. A file that is there counts,
-    /// whatever it holds now: it is its owner's to change. The default misses none.
+    /// whatever it holds now: it is its owner's to change. In a staged tree, which is the job's alone
+    /// until its rename, one of the wrong size is missing too, and it is asked once more before
+    /// `finish`: what is missing then ends the job with an error. The default misses none.
     fn missing(&self, _done: &BTreeSet<u32>) -> Vec<u32> {
         Vec::new()
     }
@@ -363,6 +367,14 @@ impl LocalSink {
         } else {
             self.root.clone()
         }
+    }
+
+    /// A finished file of a staged tree is there in its size. The tree is this job's alone until it is
+    /// renamed, so anything else is damage (in a merge a finished file is its owner's to change).
+    fn staged_whole(&self, st: &LocalState, id: u32) -> bool {
+        let size = st.m.as_ref().and_then(|m| m.entry(id)).map(|e| e.size);
+        std::fs::symlink_metadata(self.path(st, id, false))
+            .is_ok_and(|md| md.is_file() && Some(md.len()) == size)
     }
 
     /// Whether the folders the job writes into may already hold someone else's entries: a
@@ -715,6 +727,10 @@ impl Sink for LocalSink {
     fn prepare(&self, m: &Manifest) -> io::Result<()> {
         self.check(m)?;
         let mut st = self.st.lock().unwrap();
+        // What an earlier attempt on this sink had open is not this one's: the ids may name other
+        // files now, and the files may have been deleted (`discard_staged`, or by someone else). A
+        // write into such a handle goes nowhere, or into another file, and nothing would say so.
+        st.open.clear();
         st.m = Some(Arc::new(m.clone()));
         if !self.single {
             let base = self.base();
@@ -919,6 +935,9 @@ impl Sink for LocalSink {
         done.iter()
             .copied()
             .filter(|&id| {
+                if !self.single && self.staged.load(Ordering::Relaxed) {
+                    return !self.staged_whole(&st, id);
+                }
                 std::fs::symlink_metadata(self.path(&st, id, false)).is_err_and(|e| {
                     matches!(
                         e.kind(),
@@ -1047,6 +1066,7 @@ impl Sink for LocalSink {
         if self.single {
             return Ok(());
         }
+        self.st.lock().unwrap().open.clear(); // of the files deleted here
         let part = PathBuf::from(format!("{}.ava-part", self.root.display()));
         match std::fs::symlink_metadata(&part) {
             Ok(md) if md.is_dir() => std::fs::remove_dir_all(&part),
@@ -1608,6 +1628,7 @@ fn admit_ordered(
 /// not carry is a protocol error — never a panic.
 #[allow(clippy::too_many_arguments)]
 async fn apply_chunk(
+    hold: &DirLock,
     sink: &Arc<dyn Sink>,
     m: &Arc<Manifest>,
     dir: &std::path::Path,
@@ -1632,7 +1653,7 @@ async fn apply_chunk(
     let s2 = sink.clone();
     let data = Arc::new(data);
     let d2 = data.clone();
-    tokio::task::spawn_blocking(move || s2.write_at(id, off, &d2))
+    blocking(hold, move || s2.write_at(id, off, &d2))
         .await
         .map_err(proto)??;
     // The CVs are hashed before the outboard's lock is taken (BLAKE3 is the slow part);
@@ -1830,6 +1851,7 @@ struct Held {
 /// the chunk machinery.
 #[allow(clippy::too_many_arguments)]
 async fn feed_ordered(
+    hold: &DirLock,
     sink: &Arc<dyn Sink>,
     m: &Arc<Manifest>,
     dir: &Path,
@@ -1845,14 +1867,14 @@ async fn feed_ordered(
 ) -> Result<(), SendError> {
     if whole {
         let s2 = sink.clone();
-        tokio::task::spawn_blocking(move || s2.write_whole(fid, &data))
+        blocking(hold, move || s2.write_whole(fid, &data))
             .await
             .map_err(proto)??;
         pending_small.push(fid);
         small_held.insert(fid);
         Ok(())
     } else {
-        apply_chunk(sink, m, dir, large, fid, off, data, hashes).await
+        apply_chunk(hold, sink, m, dir, large, fid, off, data, hashes).await
     }
 }
 
@@ -2005,6 +2027,38 @@ struct DirHold {
     _in_process: tokio::sync::OwnedMutexGuard<()>,
 }
 
+/// The last look at a staged tree before it is renamed and called complete: a file of `files` that is not
+/// there would otherwise be missing from a job that ended well. (In a merge a finished file is its owner's
+/// to move or change.)
+fn whole_tree(sink: &dyn Sink, m: &Manifest, files: &BTreeSet<u32>) -> io::Result<()> {
+    if !sink.resume_key().is_some_and(|(_, staged)| staged) {
+        return Ok(());
+    }
+    let gone = sink.missing(files);
+    let Some(e) = gone.first().and_then(|id| m.entry(*id)) else {
+        return Ok(());
+    };
+    Err(io::Error::other(format!(
+        "{} of the files in .ava-part are missing or incomplete, {:.100} first; they are sent again when \
+         the job is resumed",
+        gone.len(),
+        e.path
+    )))
+}
+
+/// Blocking work of a run that holds the job directory until it ends: a run whose future is dropped
+/// leaves it running, and the next attempt must not start among its writes.
+fn blocking<T: Send + 'static>(
+    hold: &DirLock,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    let hold = hold.clone();
+    tokio::task::spawn_blocking(move || {
+        let _hold = hold;
+        f()
+    })
+}
+
 /// The in-process lock of the job directory `dir`.
 fn job_dir_lock(dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
     type Locks = Mutex<HashMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>>;
@@ -2021,9 +2075,14 @@ fn job_dir_lock(dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
 
 /// A new job's journal, on the blocking pool: the manifest file (for the C side's resume),
 /// then the journal and its Open.
-async fn new_journal(dir: &Path, m: &Arc<Manifest>, open: &JnlOpen) -> Result<Journal, SendError> {
+async fn new_journal(
+    hold: &DirLock,
+    dir: &Path,
+    m: &Arc<Manifest>,
+    open: &JnlOpen,
+) -> Result<Journal, SendError> {
     let (d2, m2, o2) = (dir.to_path_buf(), m.clone(), open.clone());
-    tokio::task::spawn_blocking(move || {
+    blocking(hold, move || {
         journal::write_manifest(&d2, &m2)?;
         Journal::create(&d2, &o2)
     })
@@ -2033,8 +2092,12 @@ async fn new_journal(dir: &Path, m: &Arc<Manifest>, open: &JnlOpen) -> Result<Jo
 }
 
 /// One journal append (a synced write) on the blocking pool; the journal comes back.
-async fn append_blocking(mut jnl: Journal, rec: Record) -> Result<Journal, SendError> {
-    tokio::task::spawn_blocking(move || jnl.append(&rec).map(|()| jnl))
+async fn append_blocking(
+    hold: &DirLock,
+    mut jnl: Journal,
+    rec: Record,
+) -> Result<Journal, SendError> {
+    blocking(hold, move || jnl.append(&rec).map(|()| jnl))
         .await
         .map_err(proto)?
         .map_err(SendError::from)
@@ -2124,7 +2187,7 @@ async fn run_loop(
     // blocking pool: a session's heartbeats share this runtime, and a re-check reads and hashes
     // every durable byte of every partial file.
     let d2 = dir.clone();
-    tokio::task::spawn_blocking(move || std::fs::create_dir_all(&d2))
+    blocking(dir_lock, move || std::fs::create_dir_all(&d2))
         .await
         .map_err(proto)??;
     // The destination root and the staging decision go into the journal's Open, decided by
@@ -2133,7 +2196,7 @@ async fn run_loop(
     // the bytes, whichever side opened the job), while the C node records the kind of the
     // JobOpen it received (JOB_UPLOAD), so neither side resumes a journal the other wrote.
     let (dest_root, staged) = sink.resume_key().unwrap_or((String::new(), false));
-    let fresh = JnlOpen {
+    let mut fresh = JnlOpen {
         job_id,
         manifest_hash: m.hash(),
         kind: gen::JOB_DOWNLOAD,
@@ -2163,7 +2226,7 @@ async fn run_loop(
     let early_map = need_hint.is_none() && !sink.transient_relay();
     let mut need_sent = false;
     let d2 = dir.clone();
-    let opened = tokio::task::spawn_blocking(move || Journal::open(&d2))
+    let opened = blocking(dir_lock, move || Journal::open(&d2))
         .await
         .map_err(proto)?;
     let (mut jnl, mut open_rec) = match opened {
@@ -2188,21 +2251,30 @@ async fn run_loop(
                 }
                 None => {
                     drop(j); // one writer per directory: a different job
+                    let landed = st.finished == Some(gen::STATUS_OK);
                     let staged = st.open.take().is_some_and(|jo| {
                         jo.kind == gen::JOB_DOWNLOAD && jo.staged & 1 != 0 && jo.root == dest_root
                     });
                     if staged {
                         let s2 = sink.clone();
-                        tokio::task::spawn_blocking(move || s2.discard_staged())
+                        blocking(dir_lock, move || s2.discard_staged())
                             .await
                             .map_err(proto)??;
+                    }
+                    if staged && landed {
+                        // Finished and in its place: the new list is taken up there. A sink that
+                        // still staged would end with a second folder that cannot replace it.
+                        sink.resume_staged(true, true);
+                        if let Some((_, s)) = sink.resume_key() {
+                            fresh.staged = u8::from(s);
+                        }
                     }
                     st = State::default(); // start over
                     if early_map {
                         send_need(link, job_id, &Need::default()).await?;
                         need_sent = true;
                     }
-                    let j = new_journal(&dir, &m, &fresh).await?;
+                    let j = new_journal(dir_lock, &dir, &m, &fresh).await?;
                     st.apply(&Record::Open(fresh.clone()));
                     (j, fresh.clone())
                 }
@@ -2213,7 +2285,7 @@ async fn run_loop(
                 send_need(link, job_id, &Need::default()).await?;
                 need_sent = true;
             }
-            let j = new_journal(&dir, &m, &fresh).await?;
+            let j = new_journal(dir_lock, &dir, &m, &fresh).await?;
             st.apply(&Record::Open(fresh.clone()));
             (j, fresh.clone())
         }
@@ -2221,7 +2293,7 @@ async fn run_loop(
     sink.enable_log(&dir);
     let s2 = sink.clone();
     let m2 = m.clone();
-    tokio::task::spawn_blocking(move || s2.prepare(&m2))
+    blocking(dir_lock, move || s2.prepare(&m2))
         .await
         .map_err(proto)??;
     // Durable-by-log recovery (SPEC.md §15.7): files the journal calls done but not yet swept are made
@@ -2229,15 +2301,15 @@ async fn run_loop(
     // (and so resent). Before the map, so the sender is told the truth.
     {
         let (s2, st2) = (sink.clone(), st.clone());
-        let lost = tokio::task::spawn_blocking(move || s2.recover_log(&st2))
+        let lost = blocking(dir_lock, move || s2.recover_log(&st2))
             .await
             .map_err(proto)??;
         for id in lost {
             let rec = Record::Reset(id);
             st.apply(&rec);
-            jnl = append_blocking(jnl, rec).await?;
+            jnl = append_blocking(dir_lock, jnl, rec).await?;
         }
-        let (j, s) = sweep_logged(&sink, jnl, st, true).await?;
+        let (j, s) = sweep_logged(Some(dir_lock), &sink, jnl, st, true).await?;
         jnl = j;
         st = s;
         sink.log_cleanup();
@@ -2252,7 +2324,7 @@ async fn run_loop(
             )));
         }
         let (s2, d2) = (sink.clone(), st.done.clone());
-        let gone = tokio::task::spawn_blocking(move || s2.missing(&d2))
+        let gone = blocking(dir_lock, move || s2.missing(&d2))
             .await
             .map_err(proto)?;
         if !gone.is_empty() {
@@ -2264,7 +2336,7 @@ async fn run_loop(
                 open_rec.staged = u8::from(staged);
             }
             let (o2, s2) = (open_rec.clone(), st.clone());
-            jnl = tokio::task::spawn_blocking(move || jnl.compact(&o2, &s2).map(|()| jnl))
+            jnl = blocking(dir_lock, move || jnl.compact(&o2, &s2).map(|()| jnl))
                 .await
                 .map_err(proto)??;
         }
@@ -2295,7 +2367,7 @@ async fn run_loop(
             dir.join(format!("{id}.ob")),
             sink.transient_relay(),
         );
-        let (ob, good) = tokio::task::spawn_blocking(move || {
+        let (ob, good) = blocking(dir_lock, move || {
             let ob = open_outboard(&path, verify::groups(size))?;
             let good = if relay {
                 r.clone()
@@ -2315,7 +2387,7 @@ async fn run_loop(
             None => {
                 let rec = Record::Reset(id);
                 st.apply(&rec);
-                jnl = append_blocking(jnl, rec).await?;
+                jnl = append_blocking(dir_lock, jnl, rec).await?;
                 RangeSet::new()
             }
         };
@@ -2346,7 +2418,7 @@ async fn run_loop(
                 .collect()
         };
         let (s2, d2, p2) = (sink.clone(), st.done.clone(), partial_of(&st));
-        let r = tokio::task::spawn_blocking(move || s2.position(&d2, &p2))
+        let r = blocking(dir_lock, move || s2.position(&d2, &p2))
             .await
             .map_err(proto)?;
         if let Err(why) = r {
@@ -2354,18 +2426,22 @@ async fn run_loop(
                 "ava1: the sink cannot resume this job ({why}); starting it over"
             ));
             let (d2, o2) = (dir.clone(), open_rec.clone());
-            jnl = tokio::task::spawn_blocking(move || Journal::create(&d2, &o2))
+            jnl = blocking(dir_lock, move || Journal::create(&d2, &o2))
                 .await
                 .map_err(proto)??;
             st = State::default();
             st.apply(&Record::Open(open_rec.clone()));
             large.clear();
             let s2 = sink.clone();
-            tokio::task::spawn_blocking(move || s2.position(&BTreeSet::new(), &BTreeMap::new()))
-                .await
-                .map_err(proto)??;
+            blocking(dir_lock, move || {
+                s2.position(&BTreeSet::new(), &BTreeMap::new())
+            })
+            .await
+            .map_err(proto)??;
         }
     }
+    // Files the caller has elsewhere: they never come here, so nobody looks for them at the end.
+    let elsewhere = need_hint.as_ref().map(|n| n.done.clone());
     // What the job still needs: the relay's hint when given, else the replayed
     // state after the resume check (built here, not in journal.rs).
     let need = match need_hint.clone() {
@@ -2445,7 +2521,7 @@ async fn run_loop(
             continue; // a resume: the journal already made it durable
         }
         let (s2, id) = (sink.clone(), *id);
-        tokio::task::spawn_blocking(move || s2.write_whole(id, &[]))
+        blocking(dir_lock, move || s2.write_whole(id, &[]))
             .await
             .map_err(proto)??;
         pending_small.push(id);
@@ -2679,8 +2755,10 @@ async fn run_loop(
                                     },
                                 );
                             } else {
-                                apply_chunk(&sink, &m, &dir, &mut large, id, off, data, hashes)
-                                    .await?;
+                                apply_chunk(
+                                    dir_lock, &sink, &m, &dir, &mut large, id, off, data, hashes,
+                                )
+                                .await?;
                             }
                         }
                     }
@@ -2754,15 +2832,12 @@ async fn run_loop(
                             let (s2, gate) = (sink.clone(), write_gate.clone());
                             // The write holds the job directory until it ends: a dropped job
                             // aborts this task but not the blocking write under it.
-                            let held = dir_lock.clone();
+                            let hold = dir_lock.clone();
                             writes.spawn(async move {
                                 let _permit = gate.acquire_owned().await.map_err(proto)?;
-                                tokio::task::spawn_blocking(move || {
-                                    let _held = held;
-                                    write_bundle(&*s2, jobs, len)
-                                })
-                                .await
-                                .map_err(proto)?
+                                blocking(&hold, move || write_bundle(&*s2, jobs, len))
+                                    .await
+                                    .map_err(proto)?
                             });
                             continue;
                         }
@@ -2781,6 +2856,7 @@ async fn run_loop(
                             let n = held.data.len() as u64;
                             reorder_bytes -= held_cost(n);
                             feed_ordered(
+                                dir_lock,
                                 &sink,
                                 &m,
                                 &dir,
@@ -2842,6 +2918,7 @@ async fn run_loop(
                         let (fid, off, n) = (cursor.0, cursor.1, held.data.len() as u64);
                         reorder_bytes -= held_cost(n);
                         feed_ordered(
+                            dir_lock,
                             &sink,
                             &m,
                             &dir,
@@ -3029,11 +3106,13 @@ async fn run_loop(
                 let st0 = st.take().expect("a finished job has no batch in flight");
                 // Every logged file durable in place before the end (and before a staged tree's rename:
                 // the sweep addresses files by path); an engine has no thread to settle behind JobDone.
-                let (jnl, mut st) = sweep_logged(&sink, jnl0, st0, true).await?;
+                let (jnl, mut st) = sweep_logged(Some(dir_lock), &sink, jnl0, st0, true).await?;
                 sink.log_cleanup();
-                let (s2, held) = (sink.clone(), dir_lock.clone());
-                if let Err(e) = tokio::task::spawn_blocking(move || {
-                    let _held = held;
+                let (s2, m2) = (sink.clone(), m.clone());
+                let mut here = std::mem::take(&mut done);
+                here.retain(|id| elsewhere.as_ref().is_none_or(|e| !e.contains(id)));
+                if let Err(e) = blocking(dir_lock, move || {
+                    whole_tree(&*s2, &m2, &here)?;
                     s2.finish()
                 })
                 .await
@@ -3047,7 +3126,7 @@ async fn run_loop(
                     };
                     let rec = Record::Done(status);
                     st.apply(&rec);
-                    append_blocking(jnl, rec).await?;
+                    append_blocking(dir_lock, jnl, rec).await?;
                     link.control
                         .send(&JobDone {
                             job_id,
@@ -3066,7 +3145,7 @@ async fn run_loop(
                 }
                 let rec = Record::Done(0);
                 st.apply(&rec);
-                append_blocking(jnl, rec).await?;
+                append_blocking(dir_lock, jnl, rec).await?;
                 link.control
                     .send(&JobDone {
                         job_id,
@@ -3458,7 +3537,7 @@ async fn batch_task(job: BatchJob) -> Result<BatchDone, SendError> {
     if small.is_empty() && ranges.is_empty() && roots.is_empty() {
         if sink.unswept() > 0 {
             let force = sink.log_pressure();
-            (jnl, st) = sweep_logged(&sink, jnl, st, force).await?;
+            (jnl, st) = sweep_logged(None, &sink, jnl, st, force).await?;
         }
         return Ok(BatchDone {
             jnl,
@@ -3682,7 +3761,7 @@ async fn batch_task(job: BatchJob) -> Result<BatchDone, SendError> {
     // Logged files that have aged become durable in place now (all of them when the log is full).
     if sink.unswept() > 0 {
         let force = sink.log_pressure();
-        (jnl, st) = sweep_logged(&sink, jnl, st, force).await?;
+        (jnl, st) = sweep_logged(None, &sink, jnl, st, force).await?;
     }
     // The journal is compacted once it passes COMPACT_AT: the engine-side
     // journal must not grow without bound, and the C side does the same.
@@ -3754,24 +3833,31 @@ async fn commit_verified(sink: &Arc<dyn Sink>, ids: &[u32]) -> (Vec<u32>, Option
 
 /// Makes the logged files that are due (every one when `force`) durable in place and journals the
 /// sweep (SPEC.md §15.7): files fsynced and directories synced first, then `JnlSweep`, and only then do
-/// the files stop holding their pack segments (I3). With `force`, repeats until none is left.
+/// the files stop holding their pack segments (I3). With `force`, repeats until none is left. `hold`: the
+/// job directory, for a caller that does not hold it itself until this ends (the batch task does).
 async fn sweep_logged(
+    hold: Option<&DirLock>,
     sink: &Arc<dyn Sink>,
     mut jnl: Journal,
     mut st: State,
     force: bool,
 ) -> Result<(Journal, State), SendError> {
     loop {
-        let s2 = sink.clone();
-        let ids = tokio::task::spawn_blocking(move || s2.sweep(force))
-            .await
-            .map_err(proto)??;
+        let (s2, held) = (sink.clone(), hold.cloned());
+        let ids = tokio::task::spawn_blocking(move || {
+            let _held = held;
+            s2.sweep(force)
+        })
+        .await
+        .map_err(proto)??;
         if ids.is_empty() {
             break;
         }
         let set: BTreeSet<u32> = ids.iter().copied().collect();
         let rec = Record::Sweep(runs(&set));
+        let held = hold.cloned();
         let (j, rec, r) = tokio::task::spawn_blocking(move || {
+            let _held = held;
             let r = jnl.append(&rec);
             (jnl, rec, r)
         })
@@ -4355,7 +4441,7 @@ mod tests {
             seen: Mutex::default(),
         });
         let sink: Arc<dyn Sink> = spy.clone();
-        let (jnl, st) = sweep_logged(&sink, jnl, st, true).await.unwrap();
+        let (jnl, st) = sweep_logged(None, &sink, jnl, st, true).await.unwrap();
         assert!(st.unswept.is_empty());
         drop(jnl);
         let seen = spy.seen.lock().unwrap().clone();
@@ -5405,10 +5491,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&jobs_dir);
     }
 
-    /// A `LocalSink` with optional gates at the entry of `prepare` and of `finish`.
+    /// A `LocalSink` with optional gates at the entry of `prepare`, `write_at` and `finish`.
+    #[derive(Default)]
+    struct Hooks {
+        /// At the look for missing files; in a run that resumes nothing, the last one.
+        look: Option<Arc<Gate>>,
+        /// It leaves files out that its caller has elsewhere (`transient_relay` with a hint).
+        relay: bool,
+    }
+
     struct HookSink {
         inner: LocalSink,
+        hooks: Hooks,
         prepare: Option<Arc<Gate>>,
+        write: Option<Arc<Gate>>,
         finish: Option<Arc<Gate>>,
     }
 
@@ -5420,6 +5516,9 @@ mod tests {
             self.inner.prepare(m)
         }
         fn write_at(&self, id: u32, off: u64, d: &[u8]) -> io::Result<()> {
+            if let Some(g) = &self.write {
+                g.pass();
+            }
             self.inner.write_at(id, off, d)
         }
         fn write_whole(&self, id: u32, d: &[u8]) -> io::Result<()> {
@@ -5479,6 +5578,18 @@ mod tests {
         fn resume_staged(&self, journaled: bool, all_done: bool) {
             self.inner.resume_staged(journaled, all_done)
         }
+        fn discard_staged(&self) -> io::Result<()> {
+            self.inner.discard_staged()
+        }
+        fn missing(&self, done: &BTreeSet<u32>) -> Vec<u32> {
+            if let Some(g) = &self.hooks.look {
+                g.pass();
+            }
+            self.inner.missing(done)
+        }
+        fn transient_relay(&self) -> bool {
+            self.hooks.relay
+        }
     }
 
     fn staged_opts(jobs_dir: &Path) -> RecvOptions {
@@ -5535,7 +5646,9 @@ mod tests {
         } = wired(job, None);
         let sink1: Arc<dyn Sink> = Arc::new(HookSink {
             inner: LocalSink::new(root.clone(), false).with_log(false, PackOpts::default()),
+            hooks: Hooks::default(),
             prepare: None,
+            write: None,
             finish: Some(f1.clone()),
         });
         let (m1, o1) = (m.clone(), staged_opts(&jobs));
@@ -5551,7 +5664,9 @@ mod tests {
         } = wired(job, None);
         let sink2: Arc<dyn Sink> = Arc::new(HookSink {
             inner: LocalSink::new(root.clone(), false).with_log(false, PackOpts::default()),
+            hooks: Hooks::default(),
             prepare: Some(p2.clone()),
+            write: None,
             finish: None,
         });
         let (m2, o2) = (m.clone(), staged_opts(&jobs));
@@ -5603,7 +5718,9 @@ mod tests {
         } = wired(job, None);
         let sink1: Arc<dyn Sink> = Arc::new(HookSink {
             inner: LocalSink::new(root.clone(), false).with_log(false, PackOpts::default()),
+            hooks: Hooks::default(),
             prepare: None,
+            write: None,
             finish: Some(f1.clone()),
         });
         let (m1, o1) = (m.clone(), staged_opts(&jobs));
@@ -6451,5 +6568,319 @@ mod tests {
         ] {
             assert_eq!(plain_relative(win), cfg!(not(windows)), "{win}");
         }
+    }
+
+    /// One attempt of a job on `sink`: the receiver runs on a session of its own.
+    #[allow(clippy::type_complexity)]
+    fn attempt(
+        job: [u8; 16],
+        m: &Manifest,
+        sink: &Arc<dyn Sink>,
+        jobs: &Path,
+    ) -> (
+        tokio::task::JoinHandle<Result<RecvReport, SendError>>,
+        Arc<Router>,
+        FrameReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        impl Sized,
+    ) {
+        let Wired {
+            mut link,
+            router,
+            peer,
+            _keep,
+        } = wired(job, None);
+        let (m, s, o) = (Arc::new(m.clone()), sink.clone(), staged_opts(jobs));
+        let task = tokio::spawn(async move { run(&mut link, m, None, s, o).await });
+        (task, router, peer, _keep)
+    }
+
+    async fn send_group(router: &Router, job: [u8; 16], id: u32, data: &[u8], g: u64) {
+        let at = (g * GROUP) as usize;
+        let c = Chunk {
+            job_id: job,
+            file_id: id,
+            offset: at as u64,
+            data: data[at..data.len().min(at + GROUP as usize)].to_vec(),
+            cvs: None,
+        };
+        router
+            .route_lane(1, frame_of(&c, id * 100 + g as u32))
+            .await;
+    }
+
+    /// Every group of the file, and its root.
+    async fn send_file(router: &Router, job: [u8; 16], id: u32, data: &[u8]) {
+        for g in 0..(data.len() as u64).div_ceil(GROUP) {
+            send_group(router, job, id, data, g).await;
+        }
+        let r = FileRoot {
+            job_id: job,
+            file_id: id,
+            root: root_of(data),
+        };
+        router.route_control(frame_of(&r, 0)).await;
+    }
+
+    async fn ended(
+        t: tokio::task::JoinHandle<Result<RecvReport, SendError>>,
+    ) -> Result<RecvReport, SendError> {
+        tokio::time::timeout(Duration::from_secs(10), t)
+            .await
+            .expect("the attempt never ended")
+            .unwrap()
+    }
+
+    fn named(files: &[(&str, &[u8])]) -> Manifest {
+        Manifest {
+            entries: files
+                .iter()
+                .map(|(p, d)| entry(gen::ENTRY_FILE, d.len() as u64, p))
+                .collect(),
+        }
+    }
+
+    fn fresh_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ava1-recv-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// One sink for every attempt of a job, and the source's list has changed in between, so the job
+    /// starts over: nothing the sink still had open may take the new attempt's bytes. In a new folder
+    /// the old handle's file is deleted (the file would be missing from a finished job); in a merge the
+    /// ids have moved, and it is another file's.
+    #[tokio::test]
+    async fn a_job_that_starts_over_on_the_same_sink_writes_none_of_the_old_files() {
+        for merge in [false, true] {
+            let job = [0x71 + u8::from(merge); 16];
+            let d = fresh_dir(&format!("same-sink-{merge}"));
+            let (root, jobs) = (d.join("got"), d.join("jobs"));
+            if merge {
+                std::fs::create_dir_all(&root).unwrap();
+            }
+            let (a, b) = (
+                vec![0xa1u8; 2 * GROUP as usize],
+                vec![0xb2u8; 3 * GROUP as usize],
+            );
+            let sink: Arc<dyn Sink> = Arc::new(LocalSink::new(root.clone(), false));
+            let (t, router, mut peer, _keep) =
+                attempt(job, &named(&[("b", &b), ("c", &a)]), &sink, &jobs);
+            send_group(&router, job, 0, &b, 0).await;
+            send_group(&router, job, 1, &a, 0).await;
+            until(&mut peer, Durable::TYPE).await;
+            t.abort(); // the session drops
+            let _ = t.await;
+            // "a" is new: every id has moved by one.
+            let (t, router, _peer, _keep) = attempt(
+                job,
+                &named(&[("a", &a), ("b", &b), ("c", &a)]),
+                &sink,
+                &jobs,
+            );
+            for (id, data) in [(0, &a), (1, &b), (2, &a)] {
+                send_file(&router, job, id, data).await;
+            }
+            let r = ended(t).await;
+            assert!(r.is_ok(), "merge {merge}: {:?}", r.err());
+            for (name, data) in [("a", &a), ("b", &b), ("c", &a)] {
+                let got = std::fs::read(root.join(name));
+                assert!(
+                    got.as_ref().is_ok_and(|g| g == data),
+                    "merge {merge}: {name} is not what was sent ({:?} bytes)",
+                    got.map(|g| g.len())
+                );
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// The same without a new list: the unfinished folder was deleted between two attempts.
+    #[tokio::test]
+    async fn an_unfinished_folder_deleted_between_two_attempts_is_written_again() {
+        let job = [0x73; 16];
+        let d = fresh_dir("part-deleted");
+        let (root, jobs) = (d.join("got"), d.join("jobs"));
+        let b = vec![0xb2u8; 3 * GROUP as usize];
+        let m = named(&[("b", &b)]);
+        let sink: Arc<dyn Sink> = Arc::new(LocalSink::new(root.clone(), false));
+        let (t, router, mut peer, _keep) = attempt(job, &m, &sink, &jobs);
+        send_group(&router, job, 0, &b, 0).await;
+        until(&mut peer, Durable::TYPE).await;
+        t.abort();
+        let _ = t.await;
+        std::fs::remove_dir_all(d.join("got.ava-part")).unwrap();
+        let (t, router, _peer, _keep) = attempt(job, &m, &sink, &jobs);
+        send_file(&router, job, 0, &b).await;
+        let r = ended(t).await;
+        assert!(r.is_ok(), "{:?}", r.err());
+        assert!(
+            std::fs::read(root.join("b")).is_ok_and(|g| g == b),
+            "the job is done and its file is not there"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A file that goes missing from the unfinished folder while the job runs: the job must not end
+    /// well without it, and the next attempt asks for it again.
+    #[tokio::test]
+    async fn a_new_folder_with_a_file_missing_or_cut_short_is_not_called_done() {
+        for cut in [false, true] {
+            let job = [0x74 + u8::from(cut); 16];
+            let d = fresh_dir(&format!("incomplete-{cut}"));
+            let (root, jobs) = (d.join("got"), d.join("jobs"));
+            let b = vec![0xb2u8; 3 * GROUP as usize];
+            let m = named(&[("a", &b), ("b", &b)]);
+            let gate = Arc::new(Gate::default());
+            let sink: Arc<dyn Sink> = Arc::new(HookSink {
+                inner: LocalSink::new(root.clone(), false),
+                hooks: Hooks {
+                    look: Some(gate.clone()),
+                    relay: false,
+                },
+                prepare: None,
+                write: None,
+                finish: None,
+            });
+            let (t, router, _peer, _keep) = attempt(job, &m, &sink, &jobs);
+            send_file(&router, job, 0, &b).await;
+            send_file(&router, job, 1, &b).await;
+            gate.entered(1).await;
+            let part = d.join("got.ava-part/b");
+            if cut {
+                std::fs::write(&part, b"short").unwrap();
+            } else {
+                std::fs::remove_file(&part).unwrap();
+            }
+            gate.open();
+            let r = ended(t).await;
+            assert!(
+                matches!(&r, Err(SendError::Refused { status, .. }) if *status == gen::ERR_IO),
+                "cut {cut}: {r:?}"
+            );
+            assert!(
+                !root.exists(),
+                "cut {cut}: an incomplete folder was put in place"
+            );
+            let sink: Arc<dyn Sink> = Arc::new(LocalSink::new(root.clone(), false));
+            let (t, router, _peer, _keep) = attempt(job, &m, &sink, &jobs);
+            send_file(&router, job, 1, &b).await;
+            let r = ended(t).await;
+            assert!(r.is_ok(), "cut {cut}: {:?}", r.err());
+            for name in ["a", "b"] {
+                assert_eq!(
+                    std::fs::read(root.join(name)).unwrap(),
+                    b,
+                    "cut {cut}: {name}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// A caller that has some of the files elsewhere (a backup beside its earlier version) says so with a
+    /// hint: they never come, and the job ends well without them.
+    #[tokio::test]
+    async fn a_new_folder_ends_well_without_the_files_its_caller_has_elsewhere() {
+        let job = [0x78; 16];
+        let d = fresh_dir("elsewhere");
+        let (root, jobs) = (d.join("got"), d.join("jobs"));
+        let b = vec![0xb2u8; 2 * GROUP as usize];
+        let m = Arc::new(named(&[("kept", &b), ("new", &b)]));
+        let sink: Arc<dyn Sink> = Arc::new(HookSink {
+            inner: LocalSink::new(root.clone(), false).with_log(false, PackOpts::default()),
+            hooks: Hooks {
+                look: None,
+                relay: true,
+            },
+            prepare: None,
+            write: None,
+            finish: None,
+        });
+        let hint = Need {
+            done: BTreeSet::from([0]),
+            ..Need::default()
+        };
+        let Wired {
+            mut link,
+            router,
+            _keep,
+            ..
+        } = wired(job, None);
+        let o = staged_opts(&jobs);
+        let t = tokio::spawn(async move { run(&mut link, m, Some(hint), sink, o).await });
+        send_file(&router, job, 1, &b).await;
+        let r = ended(t).await;
+        assert!(r.is_ok(), "{:?}", r.err());
+        assert_eq!(std::fs::read(root.join("new")).unwrap(), b);
+        assert!(!root.join("kept").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The next attempt waits for a write the dropped one left running: it would land among its files.
+    #[tokio::test]
+    async fn the_next_attempt_waits_for_a_write_of_the_dropped_one() {
+        let job = [0x76; 16];
+        let d = fresh_dir("late-write");
+        let (root, jobs) = (d.join("got"), d.join("jobs"));
+        let (old, new) = (
+            vec![0x0eu8; 2 * GROUP as usize],
+            vec![0x1fu8; 3 * GROUP as usize],
+        );
+        let gate = Arc::new(Gate::default());
+        let sink: Arc<dyn Sink> = Arc::new(HookSink {
+            inner: LocalSink::new(root.clone(), false),
+            hooks: Hooks::default(),
+            prepare: None,
+            write: Some(gate.clone()),
+            finish: None,
+        });
+        let (t, router, _peer, _keep) = attempt(job, &named(&[("old", &old)]), &sink, &jobs);
+        send_group(&router, job, 0, &old, 0).await;
+        gate.entered(1).await;
+        t.abort();
+        let _ = t.await;
+        let (t, router, mut peer, _keep) = attempt(job, &named(&[("new", &new)]), &sink, &jobs);
+        // Its map would be the first sign of it (the link sends a ping of its own).
+        let early = tokio::time::timeout(Duration::from_millis(500), async {
+            while peer.recv().await.unwrap().ty != gen::JobMap::TYPE {}
+        })
+        .await
+        .is_ok();
+        gate.open();
+        assert!(
+            !early,
+            "an attempt began while a write of the one before still ran"
+        );
+        send_file(&router, job, 0, &new).await;
+        let r = ended(t).await;
+        assert!(r.is_ok(), "{:?}", r.err());
+        assert!(std::fs::read(root.join("new")).unwrap() == new);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A finished job whose list has changed since, on the sink that finished it: the folder is in its
+    /// place, so the changes are made there. Staged again, they would end as a second folder that
+    /// cannot replace the first.
+    #[tokio::test]
+    async fn a_finished_job_with_a_new_list_is_updated_in_place_on_the_same_sink() {
+        let job = [0x77; 16];
+        let d = fresh_dir("finished-new-list");
+        let (root, jobs) = (d.join("got"), d.join("jobs"));
+        let b = vec![0xb2u8; 2 * GROUP as usize];
+        let sink: Arc<dyn Sink> = Arc::new(LocalSink::new(root.clone(), false));
+        let (t, router, _peer, _keep) = attempt(job, &named(&[("b", &b)]), &sink, &jobs);
+        send_file(&router, job, 0, &b).await;
+        ended(t).await.unwrap();
+        let (t, router, _peer, _keep) = attempt(job, &named(&[("a", &b), ("b", &b)]), &sink, &jobs);
+        send_file(&router, job, 0, &b).await;
+        send_file(&router, job, 1, &b).await;
+        let r = ended(t).await;
+        assert!(r.is_ok(), "{:?}", r.err());
+        for name in ["a", "b"] {
+            assert_eq!(std::fs::read(root.join(name)).unwrap(), b, "{name}");
+        }
+        assert!(!d.join("got.ava-part").exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
