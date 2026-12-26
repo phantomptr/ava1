@@ -102,8 +102,9 @@ size_t ava1_test_end_format(int reason, int err, const char *detail, char *out, 
 
 static void on_pair(const char *name, uint32_t code) {
     (void)name;
-    __atomic_add_fetch(&g_pair_requests, 1, __ATOMIC_SEQ_CST);
+    /* The code first: a test that sees the count reads the code that goes with it. */
     __atomic_store_n(&g_last_code, code, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&g_pair_requests, 1, __ATOMIC_SEQ_CST);
 }
 
 

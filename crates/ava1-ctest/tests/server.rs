@@ -1801,8 +1801,10 @@ async fn junk_sessions_never_close_the_c_servers_window() {
             ..opts(60)
         },
     );
+    let mut opened = 0; // every session shows its own code, a moment after its client is through
     for _ in 0..30 {
         let mut g = rogue(&srv.addr()).await;
+        opened += 1;
         g.w.send_msg(1, &gen::PairConfirm { mac: [7; 32] })
             .await
             .unwrap();
@@ -1815,6 +1817,7 @@ async fn junk_sessions_never_close_the_c_servers_window() {
         gen::PairPakeClient { y: [0; 32] }.to_bytes().unwrap(),
     ] {
         let mut g = rogue(&srv.addr()).await;
+        opened += 1;
         g.w.send(0x0d, 1, &body).await.unwrap();
         drop(g);
         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -1822,8 +1825,7 @@ async fn junk_sessions_never_close_the_c_servers_window() {
     assert_eq!(srv.pair_guesses(), 0);
     assert!(srv.pairing_open());
     let mut g = rogue(&srv.addr()).await;
-    let n = srv.pair_requests().0;
-    let code = shown_code(&srv, n).await;
+    let code = shown_code(&srv, opened + 1).await;
     assert!(g.pake(code).await.1, "the real user still pairs");
 }
 
