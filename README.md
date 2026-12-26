@@ -17,14 +17,18 @@
 
 **AVA1 (Adaptive Verified Assembly, version 1)** is a protocol for moving large files and folders
 between two devices over TCP, fast and safely. It was designed for sending files from a PC, phone or
-server to a PlayStation 5, and works between any two devices:
+server to a PlayStation 5, today also serves the PlayStation 4 and the Switch 2, and works between any
+two devices:
 
 - **Fast.** A transfer spreads over up to 8 parallel lanes. A governor adjusts lanes and chunk
   size to whatever is slowest at the moment (network, source disk, receiving disk) and reports it.
 - **Resumable.** The receiver keeps a journal of what is durably written. A dropped connection
   or a restarted device picks up where it stopped instead of starting over.
 - **Verified.** Every file is checked with BLAKE3, in 1 MiB groups, before it counts as written.
-  Damaged data is fetched again.
+  When a block arrives damaged, only that 1 MiB is sent again, not the whole file.
+- **Honest.** A file that was written to while it was transferred is named, so that an application
+  can suggest sending it again. A file that never arrives intact ends the transfer with an error
+  and never counts as done.
 - **Encrypted and paired.** A Noise XX handshake and ChaCha20-Poly1305 on every frame. Devices
   pair once with a short code the receiving device shows (CPace), and recognise each other's keys
   from then on.
@@ -40,9 +44,14 @@ change:
 | Rust | [`crates/ava1`](crates/ava1) | Client and node (tokio): connect, pair, upload, download, RPC, a folder-backed node |
 | C | [`c/`](c) | Node: the server, data plane, journal and apply, for small or embedded devices (POSIX, a small platform layer) |
 
-AVA1 was built for [ps5upload](https://github.com/phantomptr/ps5upload), where the C node runs on
-a PlayStation 5 and the Rust client on a PC, phone or server, and it carries every transfer
-there. Nothing in this repository depends on that application.
+It is used by:
+
+- [PS5Upload](https://github.com/phantomptr/ps5upload), for the PlayStation 5, which it was made for
+- [PS4Upload](https://github.com/phantomptr/ps4upload), for the PlayStation 4
+- [NS2Upload](https://github.com/phantomptr/ns2upload), backups for the Switch 2 (not released yet)
+
+In all three the C node runs on the console and the Rust client on a PC, phone or server. Nothing in
+this repository depends on them.
 
 ## Rust
 
@@ -77,8 +86,13 @@ is open (`ServerCtx::open_pairing`, or `ava1_server_open_pairing` in C): the nod
 and the client passes it to `Session::confirm_pairing`. Each side stores the other only if the
 other proved it knew the code.
 
-The library writes a few diagnostic lines (a transfer's bottleneck summary, kernel buffer sizes)
-to standard error. Send them to your own log with `ava1::diag::set_sink`.
+While a job runs, its `Progress` also says what went wrong on the way: `changed_files` (written to
+while they were read), `damaged_blocks` and `files_restarted`. If you read from something other than
+a folder, implement `ReadAt::stamp` so that changes are noticed, and answer `false` to
+`Source::can_reread` if the bytes can be read only once.
+
+The library writes a few diagnostic lines (a transfer's bottleneck summary, damaged blocks, kernel
+buffer sizes) to standard error. Send them to your own log with `ava1::diag::set_sink`.
 
 ## C
 
@@ -89,7 +103,8 @@ make lib    # build/libava1.a, from c/ plus the bundled Monocypher and BLAKE3
 The C library is a node: you give it an identity, a peers file, an RPC handler and a jobs
 folder, and it serves sessions, pairing and transfers. It needs a C11 compiler and POSIX threads
 and sockets. The platform layer is eight functions ([`c/ava1_platform.h`](c/ava1_platform.h));
-`c/platform_posix.c` covers Linux, macOS and the BSDs. See [docs/c-library.md](docs/c-library.md).
+`c/platform_posix.c` covers Linux, macOS and the BSDs. Its memory, threads and open files can be
+limited for small devices. See [docs/c-library.md](docs/c-library.md).
 
 ## Your own methods
 
@@ -128,9 +143,20 @@ make sanitize   # the interop tests under ASan + UBSan (Linux)
 make fuzz       # C and Rust decoders (clang with libFuzzer, Rust nightly for cargo-fuzz)
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Report security issues privately: [SECURITY.md](SECURITY.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Security problems
+
+I found a security problem. Where do I report it? [Report it privately](https://github.com/phantomptr/ava1/security/advisories/new),
+never in a public issue. [SECURITY.md](SECURITY.md) shows how, also without a GitHub account.
 
 ## Versions
+
+[CHANGELOG.md](CHANGELOG.md) says what each release changed, and the
+[latest release](https://github.com/phantomptr/ava1/releases/latest) has the C sources as one archive.
+Use the newest one on both sides: the warning for changed files needs 1.0.27 on the side that sends,
+and sending only the damaged block again needs 1.0.28 on both. Older versions still work with newer
+ones, without these.
 
 The wire format is version 1. Its frames start with the bytes `A1`, and it grows without breaking
 older peers through tagged extension fields, ignorable frame types and capability bits. A change

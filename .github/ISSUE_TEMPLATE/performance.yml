@@ -2,6 +2,10 @@ name: Slow transfer
 description: Transfers run slower than the link allows, stall, or use too much memory or CPU
 labels: ["performance"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        🔒 **A security problem?** Please don't post it here, issues are public. [Report it privately](https://github.com/phantomptr/ava1/security/advisories/new) instead.
   - type: textarea
     id: what
     attributes:
@@ -29,7 +33,7 @@ body:
     id: sides
     attributes:
       label: Both ends and their versions
-      placeholder: "e.g. ava1 1.0.7 on macOS 15 (M2) to libava1 in ps5upload 11.6.0 on a PS5"
+      placeholder: "e.g. ava1 1.0.28 on macOS 15 (M2) to libava1 in PS5Upload 14.0.8 on a PS5"
     validations:
       required: true
   - type: dropdown

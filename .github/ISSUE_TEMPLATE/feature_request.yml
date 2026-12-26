@@ -2,6 +2,10 @@ name: Feature request
 description: Suggest something new for the crates, the C library or the protocol
 labels: ["enhancement"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        🔒 **A security problem?** Please don't post it here, issues are public. [Report it privately](https://github.com/phantomptr/ava1/security/advisories/new) instead.
   - type: textarea
     id: problem
     attributes:
