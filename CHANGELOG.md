@@ -3,6 +3,24 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## 1.0.29
+
+A folder received by a Rust application could end as done with a file missing. The wire format and the journal are
+unchanged.
+
+- It took an application that keeps one `LocalSink` for all attempts of a job, and a connection that dropped. When the
+  source's list of files had changed by the next attempt, or the unfinished folder (`<name>.ava-part`) had been deleted,
+  the sink still wrote to the files it had open from before. In a new folder those bytes were lost without an error; in
+  an existing folder the job ended with an error. Applications that make a new sink for each attempt were not affected.
+- Before a new folder is put in its place, every file received is checked to be there in its full size. If one is not, the
+  job ends with an error, and resuming it sends that file again.
+- An attempt that was cancelled from outside could leave a write running, which could land among the next attempt's files.
+  The next attempt now waits for it.
+- A finished job whose list of files has changed since is updated in place, also with the sink that finished it. Before,
+  everything was received again and then refused, because the folder already existed.
+- C library: a large file deleted from the unfinished folder while it was being written is noticed. The job ends with an
+  error, and resuming it sends the file again; before, it ended as done without the file.
+
 ## 1.0.28
 
 One damaged block no longer costs the whole file (Rust and C). The wire format gains three optional fields, which older

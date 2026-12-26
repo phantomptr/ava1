@@ -4746,6 +4746,15 @@ static void commit_large(ava1_job_t *j, uint32_t id) {
             ava1_apply_crash(j);
             return;
         }
+    } else {
+        /* In a staged tree the file is written under its own name, so no rename fails when it was deleted
+         * meanwhile: its descriptor took every byte, and the job would end well without it. Only a definite
+         * "not there" counts. A resume finds its ranges gone and asks for the file again. */
+        struct stat st;
+        if (lstat(fin, &st) != 0 && (errno == ENOENT || errno == ENOTDIR)) {
+            commit_fail(j, AVA1_ERR_IO, "a file was deleted while it was written", errno, 0);
+            return;
+        }
     }
     {
         ava1_jnl_batch_t b;
