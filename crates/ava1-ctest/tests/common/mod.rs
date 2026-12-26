@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -94,6 +95,7 @@ pub async fn upload(
             o.flags |= ava1::gen::JF_SINGLE_FILE;
         }
         setup(&mut o);
+        let pg = o.progress.clone();
         match tokio::time::timeout_at(deadline, send_job(&mut link, Arc::new(m), source, o)).await {
             Ok(Ok(r)) => return (r, sessions),
             Ok(Err(SendError::Disconnected(_))) => {
@@ -105,7 +107,19 @@ pub async fn upload(
                 tokio::time::sleep(Duration::from_millis(200)).await
             }
             Ok(Err(e)) => panic!("upload failed: {e}"),
-            Err(_) => panic!("upload: the job did not finish within {UPLOAD_DEADLINE:?}"),
+            Err(_) => {
+                // Seen once, on a very busy computer, and never explained: say where both sides stand.
+                ava1_ctest::c_job_state(&job);
+                panic!(
+                    "upload: the job did not finish within {UPLOAD_DEADLINE:?}: session {sessions}, \
+                     sent={} durable={} lanes={} resent={} bottleneck={}",
+                    pg.bytes_sent.load(Ordering::Relaxed),
+                    pg.bytes_durable.load(Ordering::Relaxed),
+                    pg.lanes.load(Ordering::Relaxed),
+                    pg.resent_bytes.load(Ordering::Relaxed),
+                    pg.bottleneck.load(Ordering::Relaxed),
+                )
+            }
         }
     }
 }

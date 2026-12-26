@@ -246,6 +246,7 @@ pub mod ffi {
         pub fn ava1_pl_spent(p: *const u8) -> c_int;
         pub fn ava1_pl_welcome_allowed(p: *mut u8, ip: u32, now_ms: u64) -> c_int;
         pub fn ava1_test_pair_requests() -> u32;
+        pub fn ava1_test_job_state(id: *const u8);
         pub fn ava1_test_refuse_key(key: *const u8);
         pub fn ava1_test_last_pair_code() -> u32;
         pub fn ava1_test_logs() -> u32;
@@ -2301,6 +2302,11 @@ pub fn c_jobs_owner_is(id: &[u8; 16], me: &[u8; 32]) -> i32 {
 }
 
 /// `ava1_job_cancel_any`: `JOB_CANCEL` without the owner check (0, or `ERR_UNKNOWN_JOB`).
+/// Prints to standard error where a job of the C node stands, for a test that waited too long for it.
+pub fn c_job_state(id: &[u8; 16]) {
+    unsafe { ffi::ava1_test_job_state(id.as_ptr()) }
+}
+
 pub fn c_job_cancel_any(id: &[u8; 16]) -> i32 {
     unsafe { ava1_job_cancel_any(id.as_ptr()) }
 }

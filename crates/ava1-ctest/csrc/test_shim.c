@@ -2795,3 +2795,36 @@ int ava1_test_copy_retry_changed_message(void) {
     ava1_data_stop();
     return rc;
 }
+
+/* One line per job and per large file on stderr: where a job that never ended stands. */
+void ava1_test_job_state(const uint8_t id[16]) {
+    ava1_job_t *j = ava1_job_find(id);
+    uint32_t i;
+    if (!j) {
+        fprintf(stderr, "[test] the C side has no such job\n");
+        return;
+    }
+    pthread_mutex_lock(&j->cmu);
+    fprintf(stderr, "[test] C job: attached %d ready %d frames_in %llu att_gen %llu inbox %d held %d w_avail %llu\n", j->attached, j->ready,
+            (unsigned long long)j->frames_in, (unsigned long long)j->att_gen, j->in_head != NULL, j->held_head != NULL,
+            (unsigned long long)j->w_avail);
+    pthread_mutex_unlock(&j->cmu);
+    pthread_mutex_lock(&j->mu);
+    fprintf(stderr,
+            "[test] C job: prepared %d finished %d status %u ticks %u received %llu durable %llu unsynced %llu outstanding %llu files %u of %u "
+            "queue %u pending %u roots_new %u commits %d feeding %d hold %d adopting %d ev_end %d lf_wait %d syncing %d\n",
+            j->prepared, j->finished, (unsigned)j->final_status, (unsigned)j->ticks, (unsigned long long)j->bytes_received,
+            (unsigned long long)j->bytes_durable, (unsigned long long)j->unsynced_bytes, (unsigned long long)j->outstanding,
+            (unsigned)j->files_done, (unsigned)j->m.files, (unsigned)j->q_len, (unsigned)j->pend_n, (unsigned)j->roots_new,
+            (int)j->commits_inflight, (int)j->feeding, (int)j->feed_hold, (int)j->adopting, (int)j->ev_end, (int)j->lf_wait, (int)j->syncing);
+    for (i = 0; j->lf && i < j->m.n && i < 16; i++) {
+        const ava1_lfile_t *lf = j->lf[i];
+        if (!lf) continue;
+        fprintf(stderr,
+                "[test] C file %u: root %d journaled %d committing %d committed %d opening %d writers %d asked %d written ranges %u durable ranges %u whole %d\n",
+                (unsigned)i, lf->has_root, lf->root_journaled, lf->committing, lf->committed, lf->opening, lf->writers, lf->asked,
+                (unsigned)lf->written.n, (unsigned)lf->durable.n, ava1_rset_covers(&lf->durable, 0, j->m.e[i].size));
+    }
+    pthread_mutex_unlock(&j->mu);
+    ava1_job_put(j);
+}
