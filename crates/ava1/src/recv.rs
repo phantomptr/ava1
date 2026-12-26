@@ -6421,7 +6421,6 @@ mod tests {
         (d, root, outside)
     }
 
-    #[cfg(unix)]
     fn entry(kind: u8, size: u64, path: &str) -> Entry {
         Entry {
             kind,
