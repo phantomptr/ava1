@@ -2,6 +2,10 @@ name: Documentation
 description: Something in the README, the docs, the API docs or the spec's wording is missing, wrong or confusing
 labels: ["documentation"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        🔒 **A security problem?** Please don't post it here, issues are public. [Report it privately](https://github.com/phantomptr/ava1/security/advisories/new) instead.
   - type: input
     id: where
     attributes:

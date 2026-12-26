@@ -128,7 +128,12 @@ make sanitize   # the interop tests under ASan + UBSan (Linux)
 make fuzz       # C and Rust decoders (clang with libFuzzer, Rust nightly for cargo-fuzz)
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Report security issues privately: [SECURITY.md](SECURITY.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Security problems
+
+I found a security problem. Where do I report it? [Report it privately](https://github.com/phantomptr/ava1/security/advisories/new),
+never in a public issue. [SECURITY.md](SECURITY.md) shows how, also without a GitHub account.
 
 ## Versions
 

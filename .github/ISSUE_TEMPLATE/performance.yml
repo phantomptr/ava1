@@ -2,6 +2,10 @@ name: Slow transfer
 description: Transfers run slower than the link allows, stall, or use too much memory or CPU
 labels: ["performance"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        🔒 **A security problem?** Please don't post it here, issues are public. [Report it privately](https://github.com/phantomptr/ava1/security/advisories/new) instead.
   - type: textarea
     id: what
     attributes:

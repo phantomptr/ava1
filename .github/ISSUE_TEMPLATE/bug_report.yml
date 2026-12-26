@@ -5,7 +5,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for the report. Security issues go privately to the maintainer instead (see SECURITY.md).
+        🔒 **A security problem?** Please don't post it here, issues are public. [Report it privately](https://github.com/phantomptr/ava1/security/advisories/new) instead.
+
+        Thanks for the report.
         If the Rust crate and the C library disagree about the protocol, or the spec looks wrong, use **Protocol or interop problem** instead.
   - type: textarea
     id: what-happened

@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Security problem (private)
+    url: https://github.com/phantomptr/ava1/security/advisories/new
+    about: A way past pairing or encryption, or data ending up with the wrong person? Report it here, not in a public issue. Only the maintainers can see it.
   - name: Question / discussion
     url: https://discord.gg/fzK3xddtrM
     about: Ask questions and talk with other users on the UndefinedLab Discord server.
-  - name: Security issue
-    url: https://github.com/phantomptr/ava1/security/policy
-    about: Please report security issues privately, as SECURITY.md describes, not as an issue.

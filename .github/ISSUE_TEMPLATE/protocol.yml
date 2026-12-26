@@ -5,8 +5,9 @@ body:
   - type: markdown
     attributes:
       value: |
+        🔒 **A security problem?** Please don't post it here, issues are public. [Report it privately](https://github.com/phantomptr/ava1/security/advisories/new) instead.
+
         Version 1 peers already run in the field, so anything here is checked against `spec/SPEC.md`, the schema and the test vectors.
-        Security issues (a way past pairing, the handshake or the path checks) go privately to the maintainer instead (see SECURITY.md).
   - type: dropdown
     id: kind
     attributes:
