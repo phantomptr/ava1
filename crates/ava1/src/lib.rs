@@ -3,16 +3,17 @@
 //! implementation, a client and a node; the [specification] is normative, and a C node in the
 //! same [repository] is tested against this crate on every change.
 //!
-//! AVA1 was designed for transfers to a PlayStation 5: in [ps5upload] the C node runs on the
-//! console and this crate is the client on a PC, phone or server. Nothing in the protocol is
-//! specific to the PS5, and it works between any two devices.
+//! AVA1 was designed for transfers to a PlayStation 5. In [PS5Upload], [PS4Upload] and
+//! [NS2Upload] (Switch 2, not released yet) the C node runs on the console and this crate is the
+//! client on a PC, phone or server. Nothing in the protocol is specific to a console, and it works
+//! between any two devices.
 //!
 //! - **Fast.** A transfer spreads over up to 8 parallel lanes; the [`governor`] sets lanes and
 //!   chunk size from whatever is slowest at the moment (network, source disk, receiving disk).
 //! - **Resumable.** The receiver keeps a [`journal`] of what is durably written; a dropped
 //!   connection or a restarted device picks up where it stopped.
 //! - **Verified.** Every file is checked with BLAKE3 in 1 MiB groups ([`verify`]) before it
-//!   counts as written.
+//!   counts as written. Only a block that arrived damaged is sent again.
 //! - **Encrypted and paired.** A Noise XX [`handshake`], ChaCha20-Poly1305 on every frame, and a
 //!   one-time pairing code ([`cpace`]) after which the devices recognise each other's keys.
 //! - **Extensible.** A session also carries RPCs; an application adds its own methods and
@@ -56,6 +57,15 @@
 //! The [examples] run as they are: `send_folder` starts a node and sends a folder to it in one
 //! process, and `send_to_node` is a complete client that pairs over the network.
 //!
+//! # What went wrong on the way
+//!
+//! A job's [`send::Progress`] names the files that were written to while they were read
+//! ([`changed_files`](send::Progress::changed_files)) and counts what had to be sent again
+//! ([`damaged_blocks`](send::Progress::damaged_blocks),
+//! [`files_restarted`](send::Progress::files_restarted)). A [`source::Source`] of your own takes
+//! part with [`ReadAt::stamp`](source::ReadAt::stamp) and
+//! [`Source::can_reread`](source::Source::can_reread).
+//!
 //! # Running a node
 //!
 //! A node is a [`server::ServerCtx`] (its identity, its paired devices, an RPC handler, and a
@@ -85,7 +95,9 @@
 //!
 //! [specification]: https://github.com/phantomptr/ava1/blob/main/spec/SPEC.md
 //! [repository]: https://github.com/phantomptr/ava1
-//! [ps5upload]: https://github.com/phantomptr/ps5upload
+//! [PS5Upload]: https://github.com/phantomptr/ps5upload
+//! [PS4Upload]: https://github.com/phantomptr/ps4upload
+//! [NS2Upload]: https://github.com/phantomptr/ns2upload
 //! [examples]: https://github.com/phantomptr/ava1/tree/main/crates/ava1/examples
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/phantomptr/ava1/main/branding/png/icon-256.png"

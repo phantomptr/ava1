@@ -51,7 +51,7 @@ body:
     id: version
     attributes:
       label: Version
-      placeholder: "e.g. ava1 1.0.7, or the commit you built the C library from"
+      placeholder: "e.g. ava1 1.0.28, or the commit you built the C library from"
     validations:
       required: true
   - type: input
@@ -59,7 +59,7 @@ body:
     attributes:
       label: The other side
       description: What runs on the other end of the connection, and its version.
-      placeholder: "e.g. the C node in ps5upload 11.6.0 on a PS5 (firmware 9.60)"
+      placeholder: "e.g. the C node in PS5Upload 14.0.8 on a PS5 (firmware 9.60)"
   - type: input
     id: platform
     attributes:

@@ -13,16 +13,19 @@ folders between two devices over TCP. It has a client (connect, pair, upload, do
 a node (`server::ServerCtx`, with `host::FolderHost` to serve a folder), and is tested on every
 change against the C node in the same repository.
 
-AVA1 was designed for transfers to a PlayStation 5: in
-[ps5upload](https://github.com/phantomptr/ps5upload) the C node runs on the console and this
-crate is the client on a PC, phone or server. Nothing in it is specific to the PS5, and it works
-between any two devices.
+AVA1 was designed for transfers to a PlayStation 5. It is used by
+[PS5Upload](https://github.com/phantomptr/ps5upload),
+[PS4Upload](https://github.com/phantomptr/ps4upload) and
+[NS2Upload](https://github.com/phantomptr/ns2upload) (Switch 2, not released yet): the C node runs
+on the console and this crate is the client on a PC, phone or server. Nothing in it is specific to
+a console, and it works between any two devices.
 
 - **Fast.** Up to 8 parallel lanes; a governor sets lanes and chunk size from whatever is slowest
   at the moment (network, source disk, receiving disk).
 - **Resumable.** The receiver journals what is durably written; a dropped connection or a
   restarted device picks up where it stopped.
-- **Verified.** Every file is checked with BLAKE3 in 1 MiB groups before it counts as written.
+- **Verified.** Every file is checked with BLAKE3 in 1 MiB groups before it counts as written. Only
+  a block that arrived damaged is sent again, and a file that was written to meanwhile is named.
 - **Encrypted and paired.** Noise XX, ChaCha20-Poly1305 on every frame, and a one-time pairing
   code, after which the devices recognise each other's keys.
 - **Extensible.** Sessions carry RPCs; applications add their own methods with

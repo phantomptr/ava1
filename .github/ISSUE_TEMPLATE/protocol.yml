@@ -36,7 +36,7 @@ body:
     id: versions
     attributes:
       label: Versions on each side
-      placeholder: "e.g. ava1 1.0.7 client, libava1 from commit a6ee659 as the server"
+      placeholder: "e.g. ava1 1.0.28 client, libava1 from commit a0bdf30 as the server"
     validations:
       required: true
   - type: textarea

@@ -39,7 +39,8 @@ preallocation and whether the file must be opened again after it, the name of a 
 setting a file's modification time, and two for read-back (dropping a file's cached pages, opening it
 past the cache). Each comment there says what a platform without the feature returns. `platform_posix.c` implements them for
 Linux, macOS and the BSDs; `platform_ps5.c` is the PlayStation 5 one. A new platform needs only
-these.
+these. Two to look at: PS4Upload's [for the PlayStation 4](https://github.com/phantomptr/ps4upload/blob/main/payload/src/platform_ps4.c)
+and NS2Upload's [for the Switch 2](https://github.com/phantomptr/ns2upload/blob/main/helper/source/platform_nx.c).
 
 ## Starting a node
 
@@ -59,7 +60,10 @@ these.
    from its drive before it commits it.
 5. **RPC.** `cfg.rpc` runs on a worker thread for every request. Call `ava1_data_rpc` first (it
    answers the protocol's own methods and returns -1 for anything else), then answer `node.info`
-   and your application's methods, or return `AVA1_ERR_UNKNOWN_METHOD`.
+   and your application's methods, or return `AVA1_ERR_UNKNOWN_METHOD`. Each request that is not answered
+   with OK is one line on stderr. Where failures are ordinary (an application that asks for folders which may
+   not exist), set `cfg.on_rpc_fail`: it gets the method, the status and the cause, and the library prints
+   nothing.
 6. `ava1_server_start(&cfg)`. Stop with `ava1_server_stop()` and `ava1_data_stop()`.
 
 `ava1_events_set_path(path)` turns on a small human-readable event log (one line per job event,

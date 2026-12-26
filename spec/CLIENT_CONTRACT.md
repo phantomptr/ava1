@@ -45,6 +45,9 @@ and a client that does not have one shows nothing for it.
 | skipping | the Rust sender (§17.2) | a solid-archive resume: the decoder is discarding data the receiver already has. Progress is decoded vs to skip. |
 | bottleneck | the sender's `BN_*` (§16) | one of network (`BN_NETWORK`), source (`BN_SOURCE`), receiver drive (`BN_DISK`), receiver workers (`BN_WORKERS`), receiver memory (`BN_CREDIT`: the credit window is the limit), none (`BN_NONE`). A finished job keeps the last one. |
 | settling | `JobDone` ext `settling`, `Status` ext `unswept` (§15.7) | files are still being made durable in place on the receiver after the job finished. Show it ("finishing on the receiver") while `unswept` > 0. |
+| changed files | `SourceChanged` (§12.9); Rust `Progress::changed_files` | these files were written to while they were read, so the copy may mix old and new content. A warning, not a failure: suggest sending them again. |
+| damaged data | §13.6; Rust `Progress::damaged_blocks` and `files_restarted`, C the same names in `ava1_job_t` | blocks that arrived damaged and were sent again, and files that started over. The result is good. Many of them point at faulty memory or network hardware, so a hint is useful. |
+| given up | `ERR_VERIFY` (§13.6) | the same block or file kept arriving damaged. Show the message, which says what was damaged, and do not retry automatically without end. |
 
 A node that answers but refuses an unpaired client (`ERR_NOT_PAIRED`, `ERR_PAIRING_CLOSED`) is a live
 node that needs pairing, not a node that is down: a client that restarts nodes it thinks are down
