@@ -3,6 +3,15 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## 1.0.30
+
+C library: a new folder no longer ends as done when one of its finished files was deleted before the transfer was over.
+The wire format and the journal are unchanged.
+
+- Before the unfinished folder (`<name>.ava-part`) is put in its place, every file in it is looked for. If one is missing,
+  the job ends with an error that names it, and resuming the job sends the missing files again. Version 1.0.29 only
+  noticed a large file that was deleted while it was still being written. The Rust receiver has this check since 1.0.29.
+
 ## 1.0.29
 
 A folder received by a Rust application could end as done with a file missing. The wire format and the journal are

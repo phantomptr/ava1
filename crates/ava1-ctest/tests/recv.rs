@@ -301,6 +301,61 @@ fn a_staged_file_deleted_while_it_is_written_is_not_called_done() {
 }
 
 #[test]
+fn a_finished_staged_file_deleted_before_the_end_is_not_called_done() {
+    let d: Vec<u8> = (0..3 * GROUP as usize).map(|i| (i * 3) as u8).collect();
+    let small = vec![7u8; 1000];
+    let entry = |path: &str, size: usize| f(path, size as u64, 5);
+    let m = Manifest {
+        entries: vec![
+            entry("last", d.len()),
+            entry("sub/big", d.len()),
+            entry("sub/small", small.len()),
+        ],
+    };
+    let send = |r: &CRecv, id: u32, d: &[u8]| {
+        if d.len() < GROUP as usize {
+            return r.record(id, d, *blake3::hash(d).as_bytes());
+        }
+        for (g, c) in d.chunks(GROUP as usize).enumerate() {
+            r.chunk(id, g as u64 * GROUP, c);
+        }
+        r.root(id, *blake3::hash(d).as_bytes());
+    };
+    // One large file, one small file, and the folder with both.
+    for (tag, gone) in [("big", 1..2), ("small", 2..3), ("", 1..3)] {
+        let t = tmp(&format!("gone{tag}"));
+        let r = CRecv::open(&t.join("jobs"), &t.join("dest"), 0, gen::POLICY_REPLACE, 0);
+        assert_eq!(r.ack_staged(), 1);
+        r.manifest(&m);
+        r.wait_event("map status=0", 5000);
+        send(&r, 1, &d);
+        r.wait_event("durable files=1+1", 5000);
+        send(&r, 2, &small);
+        r.wait_event("durable files=2+1", 5000);
+        let sub = t.join("dest.ava-part/sub");
+        if tag.is_empty() {
+            std::fs::remove_dir_all(sub).unwrap();
+        } else {
+            std::fs::remove_file(sub.join(tag)).unwrap();
+        }
+        send(&r, 0, &d);
+        let ended = r.wait(10_000);
+        assert_eq!(ended, gen::ERR_IO as i32, "{tag}: {}", r.events());
+        assert!(!t.join("dest/last").exists(), "{tag}: put in place");
+        let r = r.restart(0);
+        r.manifest(&m);
+        r.wait_event("map status=0", 5000);
+        for id in gone {
+            send(&r, id, if id == 1 { &d } else { &small });
+        }
+        assert_eq!(r.wait(10_000), 0, "{tag}: {}", r.events());
+        assert_eq!(std::fs::read(t.join("dest/last")).unwrap(), d);
+        assert_eq!(std::fs::read(t.join("dest/sub/big")).unwrap(), d);
+        assert_eq!(std::fs::read(t.join("dest/sub/small")).unwrap(), small);
+    }
+}
+
+#[test]
 fn a_manifest_that_does_not_match_its_end_is_refused() {
     let t = tmp("badend");
     let r = CRecv::open(&t.join("jobs"), &t.join("dest"), 0, gen::POLICY_REPLACE, 0);

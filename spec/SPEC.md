@@ -1139,11 +1139,11 @@ any order and on any threads, but not after the append.
 a sibling of the destination, while `<root>` itself is created as an empty lock folder; at the
 end the finished tree is renamed over that empty folder (never over content). If the
 destination appeared in the meantime the job ends `ERR_EXISTS` and the files stay in
-`<root>.ava-part`. A job whose staged tree has lost a file by then must not end well: a receiver that finds one missing
-ends it with `ERR_IO`, and a resume sends that file again (§13.4). The C node looks when it commits a large file, the Rust
-receiver at every file it received before the rename. A merge into an existing folder refuses a manifest directory that is a
-symbolic link or not a directory (`ERR_PATH`), and a file already where one must go ends the
-job with `ERR_EXISTS`.
+`<root>.ava-part`. A job whose staged tree has lost a file by then must not end well: a receiver that finds
+one missing ends it with `ERR_IO`, and a resume sends that file again (§13.4). Both receivers look at every
+finished file right before the rename, the C node also when it commits a large file. A merge into an existing
+folder refuses a manifest directory that is a symbolic link or not a directory (`ERR_PATH`), and a file
+already where one must go ends the job with `ERR_EXISTS`.
 
 Version 1 has two walk modes and they are deliberately different. The sender/download mode
 follows directory symlinks (the C and Rust senders walk the same tree the same way); a symlink cycle is

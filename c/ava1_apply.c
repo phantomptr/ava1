@@ -4837,6 +4837,79 @@ void ava1_apply_commit_ready(ava1_job_t *j) {
 
 /* ---- finishing --------------------------------------------------------------------- */
 
+/* File `i` is in `tree` (the job's <root> or its .ava-part). Whatever it holds: a file that was finished is
+ * its owner's to change. Only a path that does not exist is a no; any other failure to look is not. */
+int ava1_apply_file_there(const ava1_job_t *j, const char *tree, uint32_t i) {
+    const char *rel = (j->flags & AVA1_JF_SINGLE_FILE) ? "" : ava1_mstore_path(&j->m, i);
+    char p[PATH_CAP];
+    struct stat st;
+    int k;
+    if (!rel) return 1;
+    for (k = 0; k <= ava1_apply_held_rel(rel); k++) { /* a held file: under its own name, or not yet released */
+        if (snprintf(p, sizeof p, "%s%s%s%s", tree, *rel ? "/" : "", rel, k ? ".ava-hold" : "") >= (int)sizeof p) return 1;
+        if (lstat(p, &st) == 0 || (errno != ENOENT && errno != ENOTDIR)) return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    uint32_t stripes;
+    const char *tree;
+    ava1_bits_t *lost;
+    pthread_mutex_t mu;
+} missing_t;
+
+static void missing_stripe(ava1_job_t *j, void *arg, uint32_t s) {
+    missing_t *a = arg;
+    uint32_t i;
+    for (i = s; i < j->m.n; i += a->stripes) {
+        if (j->m.e[i].kind != AVA1_ENTRY_FILE || !ava1_bits_get(&j->done, i) || ava1_apply_file_there(j, a->tree, i)) continue;
+        pthread_mutex_lock(&a->mu);
+        ava1_bits_set(a->lost, i);
+        pthread_mutex_unlock(&a->mu);
+    }
+}
+
+int ava1_apply_missing(ava1_job_t *j, const char *tree, ava1_bits_t *lost) {
+    missing_t a;
+    int rc;
+    memset(&a, 0, sizeof a);
+    a.stripes = j->want_workers ? j->want_workers : 1;
+    a.tree = tree;
+    a.lost = lost;
+    pthread_mutex_init(&a.mu, NULL);
+    rc = ava1_apply_parallel(j, missing_stripe, &a, a.stripes);
+    pthread_mutex_destroy(&a.mu);
+    return rc;
+}
+
+/* A staged tree is whole before it takes its place (SPEC.md 15.5): a finished file that somebody deleted ends
+ * the job with an error. The journal stays open, so a resume finds the file missing and asks for it again
+ * (13.4). 0 when the rename may go on. */
+static int tree_not_whole(ava1_job_t *j) {
+    ava1_bits_t lost;
+    char msg[128]; /* as long as j->message */
+    uint32_t i, n;
+    if (ava1_bits_init(&lost, j->m.n) != 0) {
+        ava1_apply_fail(j, AVA1_ERR_INTERNAL, "out of memory", 0, 0);
+        return 1;
+    }
+    if (ava1_apply_missing(j, j->base, &lost) != 0) { /* stopping: nothing was decided */
+        ava1_bits_free(&lost);
+        return 1;
+    }
+    n = ava1_bits_count(&lost);
+    for (i = 0; n && i < j->m.n && !ava1_bits_get(&lost, i); i++) {}
+    if (n) {
+        snprintf(msg, sizeof msg, "files deleted from .ava-part (%u, %.50s first); a resume sends them again",
+                 (unsigned)n, ava1_mstore_path(&j->m, i));
+        ava1_text_clean(msg); /* a name cut to fit may end inside a character */
+        ava1_apply_fail(j, AVA1_ERR_IO, msg, 0, 0);
+    }
+    ava1_bits_free(&lost);
+    return n != 0;
+}
+
 static void finish(ava1_job_t *j) {
     const ava1_data_cfg_t *cfg = ava1_data_cfg();
     char parent[PATH_CAP];
@@ -4857,6 +4930,7 @@ static void finish(ava1_job_t *j) {
             if (e != EINTR) ava1_apply_fail(j, AVA1_ERR_IO, "making the last files durable failed", e, 1);
             return; /* EINTR: stopping, so no Done is journaled (the resume finishes the job) */
         }
+        if (tree_not_whole(j)) return;
         parent_of(j->root, parent, sizeof parent);
         /* A held root is our own empty lock folder (SPEC.md §11.6): the rename below
          * replaces it only while it is still empty. */
