@@ -637,7 +637,7 @@ impl Window {
             .collect()
     }
     /// Returns to the window the charge of the dead lanes' frames that were lost with them: sent, and at
-    /// `now` still not `Received` [`LOST_AFTER`] their lane's death. The receiver never counted them, so no
+    /// `now` still not `Received` `LOST_AFTER` their lane's death. The receiver never counted them, so no
     /// `Credit` will come for them, and the window would stay smaller by them for the rest of the job.
     /// Returns how many bytes that is.
     pub fn give_up_lost(&mut self, now: Instant) -> u64 {
