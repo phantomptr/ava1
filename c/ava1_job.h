@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #include "ava1_damage.h"
 #include "ava1_gen.h"
@@ -128,7 +129,7 @@ struct ava1_job {
      * in the same session), so the feeder hands nothing more to the engine until it is done.
      * adopting: the job thread took a ManifestEnd and has not answered it yet (ava1_apply_root waits). */
     int feeding, feed_hold, adopting;
-    int discard_parts;              /* a cancelled local copy: destroy removes the .ava-part files this job itself was writing */
+    _Atomic int discard_parts;            /* a local copy that failed (1) or was cancelled (2): its unfinished files go (ava1_copy_clear) */
     _Atomic uint64_t parked_at_ms;
     _Atomic uint64_t concluded_ms;          /* an upload or download: when its end went out (our JobDone) or came in (the peer's),
                                      * nothing of it in flight after; 0 before. The table lets it go from then (#475) */
@@ -148,6 +149,10 @@ struct ava1_job {
     _Atomic int copy_move;                    /* a running move also locks its source tree */
     uint32_t copy_flags;              /* original job.copy flags; same-id opens must agree */
     _Atomic int copy_delete_done;             /* status stays running until source deletion finishes */
+    _Atomic int copy_cleared;                 /* nothing unfinished of an ended copy is left (or it reached its place) */
+    _Atomic int copy_told;                    /* its threads do not end: the failure is reported before the clean-up */
+    dev_t base_dev;                 /* the drive `base` was made on (0: not yet) */
+    int landed;                     /* what the job made is in its place: never to be cleared (job thread) */
     ava1_mstore_t m;                /* the manifest; file ids index everything below */
     ava1_mstore_t m_in;             /* pages of a JobOpen still arriving */
     int have_manifest;
@@ -385,7 +390,9 @@ void ava1_job_park(ava1_job_t *j);
 /* Frees parked jobs older than the park age (data cfg park_ms; finished ones after ended_ms). */
 void ava1_job_reap(uint64_t now_ms);
 void ava1_job_free_all(void);
-unsigned ava1_job_count(void);                     /* jobs in the table now (diagnostics, the soak test) */
+unsigned ava1_job_count(void);
+/* A cancelled copy to a destination that overlaps `root` is still being cleared (its job has left the table). */
+int ava1_job_root_retiring(const char *root);                     /* jobs in the table now (diagnostics, the soak test) */
 void ava1_job_free_one(const uint8_t id[16]);      /* unlists it and drops the table's reference */
 /* Takes the caller's reference. When only the table and the caller hold the job, unlists
  * it and frees it now (its threads joined, its files closed) and returns 0; otherwise drops

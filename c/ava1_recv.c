@@ -440,6 +440,7 @@ uint32_t ava1_recv_recover_pass(const char *jobs_dir, uint32_t max) {
             id[i] = (uint8_t)v;
         }
         ava1_job_dir(jobs_dir, id, dir, sizeof dir);
+        if (ava1_job_dir_is_copy(dir)) continue; /* its source is still there; only a re-issued job.copy goes on with it */
         cursor = at + 1; /* the next pass starts behind this one, whatever came of it */
         tried++;
         if (ava1_jnl_peek_open(dir, buf, sizeof buf, &o) != 0 || o.kind != AVA1_JOB_UPLOAD || o.root_len >= AVA1_MAX_PATH) {
@@ -606,6 +607,16 @@ static int same_job(const ava1_jnl_open_t *o, const ava1_recv_spec_t *s) {
            o->root_len == strlen(s->root) && memcmp(o->root, s->root, o->root_len) == 0;
 }
 
+/* A new job's <root> is not there, but its .ava-part is, and an upload that can go on names it (somebody deleted
+ * the empty <root> that held its place): sharing it would deliver the files of both as one folder. */
+static int taken_by_upload(const ava1_job_t *j) {
+    const char *self = strrchr(j->dir, '/');
+    char part[AVA1_PATH_CAP];
+    struct stat st;
+    snprintf(part, sizeof part, "%s.ava-part", j->root);
+    return self && lstat(part, &st) == 0 && ava1_part_shared(ava1_data_cfg()->jobs_dir, self + 1, part);
+}
+
 ava1_job_t *ava1_recv_open(const ava1_recv_spec_t *s, ava1_job_open_ack_t *ack, char *msg, size_t cap) {
     const ava1_data_cfg_t *cfg = ava1_data_cfg();
     ava1_job_t *j;
@@ -741,6 +752,13 @@ ava1_job_t *ava1_recv_open(const ava1_recv_spec_t *s, ava1_job_open_ack_t *ack, 
                 j->staged = j->dest_held = 0;
         } else {
             j->staged = !(s->flags & AVA1_JF_SINGLE_FILE) && stat(s->root, &st) != 0;
+            if (j->staged && taken_by_upload(j)) {
+                ava1_job_free_one(j->id);
+                ava1_job_put(j);
+                /* Applications know this case by its first words ("an unfinished upload still has files there"). */
+                return refuse(ack, AVA1_ERR_BUSY, msg, cap,
+                              "an unfinished upload still has files there: go on with it, or discard it");
+            }
         }
         /* synced into jobs_dir: the journal and pack logs in it are what acknowledged bytes rest on */
         (void)ava1_mkdirs(j->dir, 1);
@@ -812,7 +830,7 @@ int ava1_recv_resume(ava1_job_t *j, const uint8_t hash[32], uint64_t gen) {
 void ava1_recv_cancel(ava1_job_t *j) {
     pthread_mutex_lock(&j->mu);
     j->stopping = 1;
-    if (j->kind == AVA1_JOB_COPY) j->discard_parts = 1; /* a copy is never resumed: its part files go */
+    if (j->kind == AVA1_JOB_COPY) j->discard_parts = 2; /* it is not taken up again: what is unfinished goes */
     pthread_cond_broadcast(&j->cv);
     pthread_mutex_unlock(&j->mu);
     ava1_job_free_one(j->id); /* the journal stays: a later JobOpen resumes */
@@ -1022,6 +1040,7 @@ static uint16_t take_dest(ava1_job_t *j, int fresh, char *msg, size_t cap) {
     }
     if (mkdir(j->root, AVA1_CONSOLE_DIR_MODE) == 0) {
         if ((rc = ava1_sync_dir(parent)) != 0) {
+            (void)rmdir(j->root); /* not recorded as ours: it would look like someone else's */
             snprintf(msg, cap, "syncing the destination's folder failed: %s", strerror(rc));
             return AVA1_ERR_IO;
         }
@@ -1337,6 +1356,7 @@ static uint16_t prepare(ava1_job_t *j, char *msg, size_t cap) {
             free(d);
             return AVA1_ERR_IO;
         }
+        if (lstat(j->base, &st) == 0) j->base_dev = st.st_dev;
         status = AVA1_STATUS_OK;
         last[0] = 0;
         for (i = 0; i < j->m.n && status == AVA1_STATUS_OK; i++) {
@@ -1564,13 +1584,12 @@ static void answer(ava1_job_t *j) {
     ava1_apply_readback_resumed(j);
 }
 
-/* Removes what this job staged in <root>.ava-part (not when another job's journal names it too). An errno. */
+/* Removes what is in <root>.ava-part. It is this job's alone: no other one that writes there is listed
+ * (root_in_use), and one that could go on was not let in (taken_by_upload). An errno. */
 static int clear_staged(const ava1_job_t *j) {
-    const char *self = strrchr(j->dir, '/');
     char part[AVA1_PATH_CAP];
     int rc;
     snprintf(part, sizeof part, "%s.ava-part", j->root);
-    if (!self || ava1_part_shared(ava1_data_cfg()->jobs_dir, self + 1, part)) return 0;
     rc = ava1_rm_tree(part);
     return rc == -ENOENT ? 0 : -rc;
 }
@@ -1625,9 +1644,11 @@ static uint16_t adopt(ava1_job_t *j, ava1_mstore_t *in, const uint8_t hash[32], 
     }
     if (fresh) {
         ava1_jnl_open_t o;
-        /* A staged job that starts over (one that is new holds nothing yet): what its earlier runs left goes, or
-         * the final rename would deliver files the new manifest does not have. */
-        int e = j->staged && j->dest_held && !(j->flags & AVA1_JF_SINGLE_FILE) ? clear_staged(j) : 0;
+        /* What is in the .ava-part already goes, or the final rename would deliver files the new manifest does
+         * not have: what earlier runs of a job that starts over left, or, when there is no <root> yet, a job
+         * nobody remembers (root_in_use: no other one writes there now). */
+        struct stat rs;
+        int e = j->staged && !(j->flags & AVA1_JF_SINGLE_FILE) && (j->dest_held || lstat(j->root, &rs) != 0) ? clear_staged(j) : 0;
         if (e) {
             snprintf(msg, cap, "clearing the unfinished copy failed: %s", strerror(e));
             return AVA1_ERR_IO;

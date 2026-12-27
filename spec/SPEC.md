@@ -736,6 +736,11 @@ stored or journaled. A staged job, which writes each file under its own name, ta
 receiver takes `<root>` with `mkdir` before it journals the job (an existing `<root>` then
 refuses it, `ERR_EXISTS`) and records that in `JnlOpen.staged` bit 1, so on resume the empty
 `<root>` is its own; the final rename replaces only that empty folder (not empty: `ERR_EXISTS`).
+A new staged job finds nothing in `<root>.ava-part`: the C node removes what a job nobody has a journal of
+left there, since the rename would deliver it. When an unfinished upload's journal still names that
+`.ava-part` (somebody deleted its empty `<root>`), a new job there is answered `ERR_BUSY` and touches nothing. A refused `job.copy` says why in words in its answer's body, like a refused
+`JobOpen` in its `message`. The Rust receiver leaves it to its embedder (`Sink::discard_staged`).
+Removing a staged tree never follows a symbolic link and never enters another file system mounted in it.
 
 11.7 Limits and lifetime. A node lists at most 32 jobs; past that, or when it has no buffer budget
 left for another job (§12.4), a `JobOpen` is answered `ERR_BUSY`. A manifest has at most 4,000,000
@@ -1160,8 +1165,15 @@ applies to it unchanged. The job is owned by the peer key that issued it: `job.s
 `job.cancel` from another key answer `ERR_UNKNOWN_JOB`. A `job.copy` for an id the node already
 lists, from the same owner with the same parameters, answers with that job's `Status` instead of
 starting a second one — which makes re-issuing after a lost connection safe; a failed job is retired
-and restarted by a re-issue. `job.cancel` stops a job and unlists it (the journal stays), so a
-caller never cancels a job whose terminal status it still needs. A finished local job stays listed for the park age, so `job.status`
+and restarted by a re-issue. `job.cancel` stops a job and unlists it, so a
+caller never cancels a job whose terminal status it still needs. A copy that is cancelled or fails before
+its files are in their place leaves nothing unfinished: of a new folder the whole `<dest>.ava-part`, the empty
+folder that held its place (one with something in it stays) and the job directory go; of a single file, or in a
+folder that was there, the part files go, while the files already finished stay and nothing that was there is
+removed. The source is complete in every case. `job.status` answers `state` 0 until a failed copy's leftovers are
+gone, and until then (and after a cancel) a job that would write to the same destination is answered `ERR_BUSY`.
+A copy cut off by a restart keeps everything: a re-issue goes on with it, and one nobody asks for again is
+collected with the abandoned uploads. So is one whose drive was gone when its leftovers were to be removed. A finished local job stays listed for the park age, so `job.status`
 keeps answering for it.
 
 `job.copy` uses the source and destination paths, a stable job id, and flags including

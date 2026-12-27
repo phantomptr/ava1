@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ava1_copy.h"
 #include "ava1_data.h"
 #include "ava1_gen.h"
 #include "ava1_platform.h"
@@ -431,9 +432,7 @@ static void list_one(ava1_job_t *j, void *ctx) {
         e->files_total = j->have_manifest || j->kind == AVA1_JOB_DOWNLOAD ? j->m.files : j->m_in.files;
         e->bytes_done = j->bytes_durable;
         e->bytes_total = j->have_manifest || j->kind == AVA1_JOB_DOWNLOAD ? j->m.bytes : j->m_in.bytes;
-        if (j->kind == AVA1_JOB_COPY && j->copy_move &&
-            !j->copy_delete_done)
-            fin = 0; /* a move is running until its source is gone */
+        if (ava1_copy_ending(j)) fin = 0; /* a move is running until its source is gone, a failed copy until its leftovers are */
     }
     e->state = !fin ? 0 : (j->final_status == AVA1_STATUS_OK ? 1 : 2);
 }
@@ -491,10 +490,7 @@ static void seen_one(ava1_job_t *j, void *ctx) {
     if (s->n >= AVA1_MAX_JOBS || memcmp(j->owner, s->me, 32) != 0) return;
     if (j->kind != AVA1_JOB_OPKIND && j->kind != AVA1_JOB_COPY) return;
     if (!j->finished) return;
-    /* the listing's rule (list_one): a move is running until its source is gone */
-    if (j->kind == AVA1_JOB_COPY && j->copy_move &&
-        !j->copy_delete_done)
-        return;
+    if (ava1_copy_ending(j)) return; /* the listing's rule (list_one) */
     memcpy(s->id[s->n++], j->id, 16);
 }
 

@@ -24,7 +24,7 @@ import sys
 WEIGHTS = {
     "admission": (1, 1), "aead": (2, 7), "apply": (16, 24), "apply_perf": (19, 39),
     "apply_timing": (0, 2), "audit_1019": (14, 16), "audit_1022": (14, 15), "b3": (10, 17),
-    "conformance": (1, 5), "copy": (32, 95), "damage": (98, 337), "data_hooks": (1, 2),
+    "conformance": (1, 5), "copy": (32, 95), "copy_leftovers": (32, 160), "damage": (98, 337), "data_hooks": (1, 2),
     "download": (64, 180), "fd_limit": (0, 0), "fdlimit": (42, 149), "fix_round": (19, 23),
     "fix_round2": (2, 2), "frame_budget": (25, 95), "frame_pool": (0, 0), "governor": (53, 63),
     "journal": (0, 0), "lane_sockbuf": (0, 0), "lf_slots_wedge": (56, 229), "log_small": (8, 8),

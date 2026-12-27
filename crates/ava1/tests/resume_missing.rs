@@ -4,10 +4,12 @@ mod common;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
+use ava1::gen;
 use ava1::host::FolderHost;
 use ava1::manifest;
-use ava1::send::{send_job, SendOptions};
+use ava1::send::{send_job, SendError, SendOptions};
 use ava1::session::{connect, Session};
 use ava1::source::LocalSource;
 
@@ -35,15 +37,27 @@ async fn session(d: &Path) -> Session {
 }
 
 async fn upload(s: &Session, d: &Path) {
-    let src = LocalSource::new(d.join("src"));
-    let m = Arc::new(manifest::walk(&src, &|_: &str| false).unwrap());
-    let mut link = s.job([5; 16]);
-    let run = send_job(&mut link, m, Arc::new(src), SendOptions::upload("in"));
-    let r = tokio::time::timeout(std::time::Duration::from_secs(60), run)
-        .await
-        .expect("hung")
-        .unwrap();
-    assert_eq!(r.status, 0);
+    let src = Arc::new(LocalSource::new(d.join("src")));
+    let m = Arc::new(manifest::walk(&*src, &|_: &str| false).unwrap());
+    for _ in 0..400 {
+        let mut link = s.job([5; 16]);
+        let opts = SendOptions::upload("in");
+        let run = send_job(&mut link, m.clone(), src.clone(), opts);
+        match tokio::time::timeout(Duration::from_secs(60), run)
+            .await
+            .expect("hung")
+        {
+            // The run before this one is still closing: a sender asks again.
+            Err(SendError::Refused { status, .. }) if status == gen::ERR_BUSY => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            r => {
+                assert_eq!(r.unwrap().status, 0);
+                return;
+            }
+        }
+    }
+    panic!("the job's previous run does not close");
 }
 
 fn whole(at: &Path) {

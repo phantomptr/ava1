@@ -601,8 +601,10 @@ void ava1_apply_fail(ava1_job_t *j, uint16_t status, const char *what, int err, 
     pthread_mutex_lock(&j->mu);
     first = !j->finished;
     if (first) {
-        j->finished = 1;
+        /* before `finished`, which some read without the lock */
         j->final_status = status;
+        if (status == AVA1_STATUS_OK) j->landed = 1;
+        j->finished = 1;
         snprintf(j->message, sizeof j->message, "%s%s%s", what, err ? ": " : "", err ? strerror(err) : "");
         /* An ended job takes no more frames (reserve now fails): its credit goes back to
          * the data budget at once, not when the job is finally freed. */
@@ -1229,7 +1231,7 @@ static int lf_slots(ava1_job_t *j, uint32_t need, int force) {
     }
     for (;;) {
         ava1_work_t *w, **pp, *prev = NULL;
-        if (j->stopping) {
+        if (j->stopping || j->finished) { /* ended: no batch will give a slot back */
             if (waited) j->lf_wait--;
             return EINTR;
         }
@@ -4901,8 +4903,8 @@ static int tree_not_whole(ava1_job_t *j) {
     n = ava1_bits_count(&lost);
     for (i = 0; n && i < j->m.n && !ava1_bits_get(&lost, i); i++) {}
     if (n) {
-        snprintf(msg, sizeof msg, "files deleted from .ava-part (%u, %.50s first); a resume sends them again",
-                 (unsigned)n, ava1_mstore_path(&j->m, i));
+        snprintf(msg, sizeof msg, "files deleted from .ava-part (%u, %.50s first)%s", (unsigned)n, ava1_mstore_path(&j->m, i),
+                 j->kind == AVA1_JOB_COPY ? "" : "; a resume sends them again");
         ava1_text_clean(msg); /* a name cut to fit may end inside a character */
         ava1_apply_fail(j, AVA1_ERR_IO, msg, 0, 0);
     }
@@ -4935,7 +4937,9 @@ static void finish(ava1_job_t *j) {
         /* A held root is our own empty lock folder (SPEC.md §11.6): the rename below
          * replaces it only while it is still empty. */
         if (!j->dest_held && stat(j->root, &st) == 0) {
-            ava1_apply_fail(j, AVA1_ERR_EXISTS, "the destination appeared during the upload; the files are in .ava-part", 0, 1);
+            ava1_apply_fail(j, AVA1_ERR_EXISTS,
+                            j->kind == AVA1_JOB_COPY ? "the destination appeared during the copy"
+                                                     : "the destination appeared during the upload; the files are in .ava-part", 0, 1);
             return;
         }
         {
@@ -4951,10 +4955,14 @@ static void finish(ava1_job_t *j) {
         }
         if (rename(j->base, j->root) != 0) {
             e = errno;
-            if (in_the_way(e)) ava1_apply_fail(j, AVA1_ERR_EXISTS, "the destination is not empty; the files are in .ava-part", e, 1);
+            if (in_the_way(e))
+                ava1_apply_fail(j, AVA1_ERR_EXISTS,
+                                j->kind == AVA1_JOB_COPY ? "the destination is not empty"
+                                                         : "the destination is not empty; the files are in .ava-part", e, 1);
             else ava1_apply_fail(j, AVA1_ERR_IO, "renaming the finished folder failed", e, 1);
             return;
         }
+        j->landed = 1;
         HOOK(j, AVA1_HOOK_RENAMED, UINT32_MAX);
         e = ava1_apply_fault ? ava1_apply_fault(j, AVA1_HOOK_DIR_SYNCED, UINT32_MAX) : 0;
         if (!e) e = sync_dir(parent);
@@ -4994,6 +5002,7 @@ static void finish(ava1_job_t *j) {
 void ava1_apply_finish_landed(ava1_job_t *j) {
     char parent[PATH_CAP];
     int err;
+    j->landed = 1;
     parent_of(j->root, parent, sizeof parent);
     err = release_held(j, j->root); /* stopped after the staging rename, before the release */
     if (err) {
@@ -5262,6 +5271,7 @@ static void *job_main(void *arg) {
         }
         if (ev && j->on_events) j->on_events(j);
         if (j->on_tick) j->on_tick(j);
+        if (j->stopping) continue; /* it may have ended the job (a copy that failed) */
         if (flush) emit_credit(j, flush);
         maybe_sweep(j, now);
         if (batch) {
