@@ -9,7 +9,7 @@ use std::time::Duration;
 use ava1::gen::{self, JobCopy, JobRef, Status};
 use ava1::session::{connect, Session};
 use ava1::wire::Message;
-use ava1_ctest::{jobs_gc, CServer};
+use ava1_ctest::{jobs_gc, CRecv, CServer};
 use common::*;
 
 // The C server is a process-wide singleton: run this binary with `--test-threads=1`.
@@ -588,4 +588,52 @@ async fn what_is_mounted_in_the_unfinished_folder_is_not_entered() {
         .unwrap();
     assert_eq!(inside.unwrap(), b"precious");
     assert_eq!(known, 1, "nobody knows of what is left");
+}
+
+/// An upload to `dest` stopped part-way and can go on. Its empty `dest` was deleted, its `.ava-part` was not: a new
+/// job there would deliver the upload's files as its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_job_waits_for_an_unfinished_upload_to_the_same_place() {
+    use ava1::manifest::{Entry, Manifest};
+    let d = dir("left-shared");
+    let (src, dest) = (d.join("usb/g"), d.join("data/g"));
+    source(&src, 40, 1);
+    std::fs::create_dir_all(d.join("data")).unwrap();
+    let body = b"of the upload".to_vec();
+    let entry = |path: &str| Entry {
+        kind: gen::ENTRY_FILE,
+        mode: 0o644,
+        size: body.len() as u64,
+        mtime: 1_700_000_000,
+        path: path.into(),
+        root: None,
+    };
+    {
+        let up = CRecv::open(&d.join("jobs"), &dest, 0, gen::POLICY_REPLACE, 0);
+        up.manifest(&Manifest {
+            entries: vec![entry("a-uploaded"), entry("b-still-to-come")],
+        });
+        up.wait_event("map status=0", 5000);
+        up.record(0, &body, *blake3::hash(&body).as_bytes());
+        up.wait_event("durable", 10_000);
+    }
+    std::fs::remove_dir(&dest).unwrap();
+    let (me, mine) = paired_client(&d.join("peers"));
+    let srv = server(&d, 0);
+    let s = connect(&srv.addr(), me, mine, "rust", calm())
+        .await
+        .unwrap();
+    assert_eq!(start(&s, [70; 16], &src, &dest, 0).await, gen::ERR_BUSY);
+    assert_eq!(
+        std::fs::read(part_of(&dest).join("a-uploaded")).unwrap(),
+        body,
+        "the upload lost what it had"
+    );
+    assert!(!dest.exists());
+    assert_eq!(job_dirs(&d), 1, "only the upload's");
+    // With its files gone too there is nothing to mix.
+    std::fs::remove_dir_all(part_of(&dest)).unwrap();
+    assert_eq!(start(&s, [71; 16], &src, &dest, 0).await, 0);
+    assert_eq!(ended(&s, [71; 16]).await.state, Some(1));
+    assert!(same_tree(&src, &dest));
 }

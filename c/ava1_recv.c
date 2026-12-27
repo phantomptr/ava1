@@ -607,6 +607,16 @@ static int same_job(const ava1_jnl_open_t *o, const ava1_recv_spec_t *s) {
            o->root_len == strlen(s->root) && memcmp(o->root, s->root, o->root_len) == 0;
 }
 
+/* A new job's <root> is not there, but its .ava-part is, and an upload that can go on names it (somebody deleted
+ * the empty <root> that held its place): sharing it would deliver the files of both as one folder. */
+static int taken_by_upload(const ava1_job_t *j) {
+    const char *self = strrchr(j->dir, '/');
+    char part[AVA1_PATH_CAP];
+    struct stat st;
+    snprintf(part, sizeof part, "%s.ava-part", j->root);
+    return self && lstat(part, &st) == 0 && ava1_part_shared(ava1_data_cfg()->jobs_dir, self + 1, part);
+}
+
 ava1_job_t *ava1_recv_open(const ava1_recv_spec_t *s, ava1_job_open_ack_t *ack, char *msg, size_t cap) {
     const ava1_data_cfg_t *cfg = ava1_data_cfg();
     ava1_job_t *j;
@@ -742,6 +752,12 @@ ava1_job_t *ava1_recv_open(const ava1_recv_spec_t *s, ava1_job_open_ack_t *ack, 
                 j->staged = j->dest_held = 0;
         } else {
             j->staged = !(s->flags & AVA1_JF_SINGLE_FILE) && stat(s->root, &st) != 0;
+            if (j->staged && taken_by_upload(j)) {
+                ava1_job_free_one(j->id);
+                ava1_job_put(j);
+                return refuse(ack, AVA1_ERR_BUSY, msg, cap,
+                              "an unfinished upload still has files there: go on with it, or discard it");
+            }
         }
         /* synced into jobs_dir: the journal and pack logs in it are what acknowledged bytes rest on */
         (void)ava1_mkdirs(j->dir, 1);
@@ -1567,13 +1583,12 @@ static void answer(ava1_job_t *j) {
     ava1_apply_readback_resumed(j);
 }
 
-/* Removes what this job staged in <root>.ava-part (not when another job's journal names it too). An errno. */
+/* Removes what is in <root>.ava-part. It is this job's alone: no other one that writes there is listed
+ * (root_in_use), and one that could go on was not let in (taken_by_upload). An errno. */
 static int clear_staged(const ava1_job_t *j) {
-    const char *self = strrchr(j->dir, '/');
     char part[AVA1_PATH_CAP];
     int rc;
     snprintf(part, sizeof part, "%s.ava-part", j->root);
-    if (!self || ava1_part_shared(ava1_data_cfg()->jobs_dir, self + 1, part)) return 0;
     rc = ava1_rm_tree(part);
     return rc == -ENOENT ? 0 : -rc;
 }
