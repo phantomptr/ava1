@@ -17,7 +17,7 @@ use common::*;
 const BIG: u64 = 24 << 20;
 
 fn bytes(i: usize, n: usize) -> Vec<u8> {
-    (0..n).map(|k| (k / 251 + k ^ i) as u8).collect()
+    (0..n).map(|k| ((k / 251 + k) ^ i) as u8).collect()
 }
 
 /// Small files, large ones, a game's param file (held back under another name) and an empty folder.
@@ -235,7 +235,7 @@ async fn a_move_whose_source_cannot_be_read_leaves_nothing_and_the_source_whole(
     let kept = d.join("kept");
     std::fs::create_dir_all(&kept).unwrap();
     copy_of(&src, &kept);
-    std::fs::set_permissions(src.join("z-big1"), std::fs::Permissions::from_mode(0)).unwrap();
+    std::fs::set_permissions(src.join("z-big1"), std::fs::Permissions::from_mode(0o000)).unwrap();
     let (me, mine) = paired_client(&d.join("peers"));
     let srv = server(&d, 0);
     let s = connect(&srv.addr(), me, mine, "rust", calm())
