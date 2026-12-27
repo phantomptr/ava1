@@ -1339,6 +1339,7 @@ static uint16_t prepare(ava1_job_t *j, char *msg, size_t cap) {
             free(d);
             return AVA1_ERR_IO;
         }
+        if (lstat(j->base, &st) == 0) j->base_dev = st.st_dev;
         status = AVA1_STATUS_OK;
         last[0] = 0;
         for (i = 0; i < j->m.n && status == AVA1_STATUS_OK; i++) {
@@ -1627,9 +1628,11 @@ static uint16_t adopt(ava1_job_t *j, ava1_mstore_t *in, const uint8_t hash[32], 
     }
     if (fresh) {
         ava1_jnl_open_t o;
-        /* A staged job that starts over (one that is new holds nothing yet): what its earlier runs left goes, or
-         * the final rename would deliver files the new manifest does not have. */
-        int e = j->staged && j->dest_held && !(j->flags & AVA1_JF_SINGLE_FILE) ? clear_staged(j) : 0;
+        /* What is in the .ava-part already goes, or the final rename would deliver files the new manifest does
+         * not have: what earlier runs of a job that starts over left, or, when there is no <root> yet, a job
+         * nobody remembers (root_in_use: no other one writes there now). */
+        struct stat rs;
+        int e = j->staged && !(j->flags & AVA1_JF_SINGLE_FILE) && (j->dest_held || lstat(j->root, &rs) != 0) ? clear_staged(j) : 0;
         if (e) {
             snprintf(msg, cap, "clearing the unfinished copy failed: %s", strerror(e));
             return AVA1_ERR_IO;

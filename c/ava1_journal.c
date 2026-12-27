@@ -378,7 +378,7 @@ void ava1_job_dir(const char *jobs_dir, const uint8_t job_id[16], char *out, siz
 /* = AVA1_PATH_CAP (ava1_internal.h) plus a name */
 #define RM_PATH_CAP (2 * AVA1_MAX_PATH + 64 + 256)
 
-int ava1_rm_tree(const char *p) {
+static int rm_tree(const char *p, const struct stat *top) {
     DIR *d;
     struct dirent *e;
     struct stat st;
@@ -387,6 +387,7 @@ int ava1_rm_tree(const char *p) {
      * the same rule, and following one here would delete a tree outside the job dir. */
     if (lstat(p, &st) != 0) return -errno;
     if (!S_ISDIR(st.st_mode)) return unlink(p) == 0 ? 0 : -errno;
+    if (top && st.st_dev != top->st_dev) return -EXDEV; /* something is mounted here: not ours to empty */
     /* A staged tree's paths run to AVA1_PATH_CAP; the buffer is on the heap, as a tree can be
      * hundreds of levels deep (one per path component) and each level is a frame here. */
     q = malloc(RM_PATH_CAP);
@@ -402,12 +403,14 @@ int ava1_rm_tree(const char *p) {
         if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
         w = snprintf(q, RM_PATH_CAP, "%s/%s", p, e->d_name);
         if (w < 0 || w >= RM_PATH_CAP) continue; /* a cut path names something else (or p itself) */
-        (void)ava1_rm_tree(q);
+        (void)rm_tree(q, top ? top : &st);
     }
     closedir(d);
     free(q);
     return rmdir(p) == 0 ? 0 : -errno;
 }
+
+int ava1_rm_tree(const char *p) { return rm_tree(p, NULL); }
 
 /* True when the job directory holds a pack log (a file named pack.<n>): the only copy of files not yet durable in
  * place, so recovery must reach it before anything deletes it. */

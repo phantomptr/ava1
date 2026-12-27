@@ -61,7 +61,8 @@ void ava1_jnl_close(ava1_jnl_t *j);
 int ava1_manifest_file_write(const char *dir, const uint8_t *blob, size_t len);
 int ava1_manifest_file_read(const char *dir, uint8_t **blob, size_t *len); /* malloc'd */
 int ava1_jobs_gc(const char *jobs_dir, int64_t now_unix, int64_t max_age_s);
-/* Removes a file, or a folder and everything in it (symlinks are removed, never followed). 0 or -errno. */
+/* Removes a file, or a folder and everything in it (symlinks are removed, never followed; what is mounted
+ * inside is not entered, so it and the folders above it stay). 0 or -errno. */
 int ava1_rm_tree(const char *p);
 /* The staged destination (`<root>.ava-part`) an upload job directory writes into: 1, or 0 when it is not a
  * staged upload or its journal cannot be read. */

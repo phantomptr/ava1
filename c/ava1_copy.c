@@ -173,9 +173,23 @@ static void clear_parts(ava1_job_t *j) {
     }
 }
 
+/* Removes a new folder's .ava-part. 0 when it is gone, else -errno and the journal must stay. */
+static int clear_tree(const ava1_job_t *j, const char *part) {
+    const char *self = strrchr(j->dir, '/');
+    struct stat st;
+    int rc = 0, held = lstat(j->root, &st) == 0;
+    /* An unfinished upload's journal may name the same folder: that upload can go on, so it is not ours alone. */
+    if (!self || ava1_part_shared(ava1_data_cfg()->jobs_dir, self + 1, part)) return -EBUSY;
+    if (lstat(part, &st) != 0) rc = errno == ENOENT ? 0 : -errno;
+    else if (!S_ISDIR(st.st_mode) || (j->base_dev && st.st_dev != j->base_dev)) rc = -EXDEV; /* not what this job made */
+    else rc = ava1_rm_tree(part);
+    /* Without the folder that held its place the drive may have gone away, with the real one on it (a write since
+     * then can have made the path anew). */
+    return rc ? rc : held ? 0 : -ENODEV;
+}
+
 void ava1_copy_clear(ava1_job_t *j) {
     char part[AVA1_PATH_CAP];
-    const char *self = strrchr(j->dir, '/');
     uint32_t i;
     int rc;
     if (j->kind != AVA1_JOB_COPY) return;
@@ -201,9 +215,8 @@ void ava1_copy_clear(ava1_job_t *j) {
                 shut(&j->lf[i]->ob_fd);
             }
         snprintf(part, sizeof part, "%s.ava-part", j->root);
-        /* An unfinished upload's journal may name the same folder: that upload can go on, so it is not ours alone. */
-        rc = self && !ava1_part_shared(ava1_data_cfg()->jobs_dir, self + 1, part) ? ava1_rm_tree(part) : -EBUSY;
-        if (rc == 0 || rc == -ENOENT) {
+        rc = clear_tree(j, part);
+        if (rc == 0) {
             (void)rmdir(j->root); /* our empty lock folder; one with something in it stays */
             ava1_jnl_close(&j->jnl);
             (void)ava1_rm_tree(j->dir); /* it tells of files that are gone */
@@ -581,6 +594,7 @@ ava1_job_t *ava1_copy_open(const ava1_job_copy_t *in, const uint8_t owner[32],
             free(c);
             *status = AVA1_ERR_EXISTS;
             snprintf(msg, cap, "the destination already exists");
+            (void)rmdir(j->dir); /* made for it just now, and empty */
             ava1_job_free_one(in->job_id); /* no role was set: free_one + put destroys it */
             ava1_job_put(j);
             return NULL;

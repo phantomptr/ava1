@@ -122,6 +122,10 @@ pub trait Sink: Send + Sync {
     }
     /// The job starts over (its manifest changed) and what an earlier run staged is this job's alone: it
     /// goes, or the final rename would deliver files the new manifest does not have. Before `prepare`.
+    ///
+    /// The receiver calls it only for what a journal of this job names. An application that starts a new job
+    /// where an earlier one, whose job directory is gone, may have left `<root>.ava-part` calls it itself,
+    /// before the job: otherwise those files end up in the finished folder.
     fn discard_staged(&self) -> io::Result<()> {
         Ok(())
     }

@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #include "ava1_damage.h"
 #include "ava1_gen.h"
@@ -150,6 +151,7 @@ struct ava1_job {
     _Atomic int copy_delete_done;             /* status stays running until source deletion finishes */
     _Atomic int copy_cleared;                 /* nothing unfinished of an ended copy is left (or it reached its place) */
     _Atomic int copy_told;                    /* its threads do not end: the failure is reported before the clean-up */
+    dev_t base_dev;                 /* the drive `base` was made on (0: not yet) */
     int landed;                     /* what the job made is in its place: never to be cleared (job thread) */
     ava1_mstore_t m;                /* the manifest; file ids index everything below */
     ava1_mstore_t m_in;             /* pages of a JobOpen still arriving */

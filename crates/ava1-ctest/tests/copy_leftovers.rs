@@ -397,3 +397,195 @@ async fn a_copy_nobody_took_up_again_is_collected() {
         "something is left"
     );
 }
+
+/// `<dest>.ava-part` of an earlier job nobody remembers (versions before 1.0.31 left them) is there already.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_unfinished_folder_does_not_get_into_a_new_copy() {
+    let d = dir("left-stale");
+    let (src, dest) = (d.join("usb/g"), d.join("data/g"));
+    source(&src, 40, 1);
+    std::fs::create_dir_all(part_of(&dest).join("d00")).unwrap();
+    std::fs::write(part_of(&dest).join("d00/other-game"), b"not of this copy").unwrap();
+    let (me, mine) = paired_client(&d.join("peers"));
+    let srv = server(&d, 0);
+    let s = connect(&srv.addr(), me, mine, "rust", calm())
+        .await
+        .unwrap();
+    assert_eq!(start(&s, [60; 16], &src, &dest, 0).await, 0);
+    assert_eq!(ended(&s, [60; 16]).await.state, Some(1));
+    assert!(
+        same_tree(&src, &dest),
+        "the copy holds something that is not in its source"
+    );
+}
+
+/// A folder that was there before the job, empty: it stays, and so does the empty folder itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_copy_never_removes_a_folder_that_was_there() {
+    let d = dir("left-empty");
+    let (src, dest) = (d.join("usb/g"), d.join("data/g"));
+    source(&src, 1500, 1);
+    std::fs::create_dir_all(&dest).unwrap();
+    let (me, mine) = paired_client(&d.join("peers"));
+    let srv = server(&d, 3000);
+    let s = connect(&srv.addr(), me, mine, "rust", calm())
+        .await
+        .unwrap();
+    assert_eq!(start(&s, [61; 16], &src, &dest, 0).await, gen::ERR_EXISTS);
+    assert!(dest.is_dir());
+    assert_eq!(start(&s, [62; 16], &src, &dest, gen::JF_OVERWRITE).await, 0);
+    // Before anything is durable: nothing finished is in it.
+    until("it began", || dest.join("d00").exists()).await;
+    assert_eq!(rpc(&s, gen::METHOD_JOB_CANCEL, [62; 16]).await.0, 0);
+    until("the job is gone", || job_dirs(&d) == 0).await;
+    assert!(dest.is_dir(), "the user's folder is gone");
+    assert!(!part_of(&dest).exists());
+}
+
+/// A move deletes its source once the copy is in its place. Stopped in that moment, it removes nothing there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_cancelled_while_it_deletes_its_source_keeps_the_copy() {
+    let d = dir("left-move-delete");
+    let (src, dest, kept) = (d.join("usb/g"), d.join("data/g"), d.join("kept"));
+    source(&src, 300, 1);
+    std::fs::create_dir_all(&kept).unwrap();
+    copy_of(&src, &kept);
+    let (me, mine) = paired_client(&d.join("peers"));
+    let srv = server(&d, 0);
+    srv.knob("copy_delete_delay_ms", 1500);
+    let s = connect(&srv.addr(), me, mine, "rust", calm())
+        .await
+        .unwrap();
+    assert_eq!(start(&s, [63; 16], &src, &dest, gen::JF_MOVE).await, 0);
+    until("it deletes the source", || srv.copy_delete_active()).await;
+    assert_eq!(rpc(&s, gen::METHOD_JOB_CANCEL, [63; 16]).await.0, 0);
+    until("the job has let go", || !srv.copy_delete_active()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    srv.knob("copy_delete_delay_ms", 0);
+    assert!(same_tree(&kept, &dest), "the copy is not whole");
+}
+
+/// The source of a move could not all be deleted: it is reported as failed, and the copy stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_that_leaves_source_files_keeps_the_copy() {
+    let d = dir("left-move-left");
+    let (src, dest, kept) = (d.join("usb/g"), d.join("data/g"), d.join("kept"));
+    source(&src, 300, 1);
+    std::fs::create_dir_all(&kept).unwrap();
+    copy_of(&src, &kept);
+    let (me, mine) = paired_client(&d.join("peers"));
+    let srv = server(&d, 0);
+    srv.knob("copy_delete_delay_ms", 1000);
+    let s = connect(&srv.addr(), me, mine, "rust", calm())
+        .await
+        .unwrap();
+    assert_eq!(start(&s, [64; 16], &src, &dest, gen::JF_MOVE).await, 0);
+    until("it deletes the source", || srv.copy_delete_active()).await;
+    std::fs::write(src.join("new"), b"came since").unwrap();
+    let st = ended(&s, [64; 16]).await;
+    srv.knob("copy_delete_delay_ms", 0);
+    assert_eq!(st.state, Some(2));
+    assert!(same_tree(&kept, &dest), "the copy is not whole");
+    assert_eq!(std::fs::read(src.join("new")).unwrap(), b"came since");
+    assert_eq!(rpc(&s, gen::METHOD_JOB_CANCEL, [64; 16]).await.0, 0);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(same_tree(&kept, &dest), "the cancel took the copy");
+}
+
+/// A link inside the unfinished folder: the link goes, what it names stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn links_in_the_unfinished_folder_are_not_followed() {
+    let d = dir("left-links");
+    let (src, dest, own) = (d.join("usb/g"), d.join("data/g"), d.join("own"));
+    source(&src, 1500, 0);
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("f"), b"precious").unwrap();
+    let (me, mine) = paired_client(&d.join("peers"));
+    let srv = server(&d, 3000);
+    let s = connect(&srv.addr(), me, mine, "rust", calm())
+        .await
+        .unwrap();
+    assert_eq!(start(&s, [65; 16], &src, &dest, 0).await, 0);
+    durable_files(&s, [65; 16], 100).await;
+    std::os::unix::fs::symlink(&own, part_of(&dest).join("d00/dir")).unwrap();
+    std::os::unix::fs::symlink(own.join("f"), part_of(&dest).join("file")).unwrap();
+    assert_eq!(rpc(&s, gen::METHOD_JOB_CANCEL, [65; 16]).await.0, 0);
+    until("it is cleared", || {
+        !part_of(&dest).exists() && !dest.exists()
+    })
+    .await;
+    assert_eq!(std::fs::read(own.join("f")).unwrap(), b"precious");
+}
+
+/// The drive goes away in the middle and comes back: the failure is reported, the source is whole, and its leftovers
+/// are not forgotten.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drive_that_went_away_is_cleared_when_it_is_back() {
+    let d = dir("left-drive");
+    let (src, dest, kept) = (d.join("usb/g"), d.join("data/g"), d.join("kept"));
+    source(&src, 1500, 2);
+    std::fs::create_dir_all(&kept).unwrap();
+    copy_of(&src, &kept);
+    let (me, mine) = paired_client(&d.join("peers"));
+    let srv = server(&d, 3000);
+    let s = connect(&srv.addr(), me, mine, "rust", calm())
+        .await
+        .unwrap();
+    assert_eq!(start(&s, [66; 16], &src, &dest, gen::JF_MOVE).await, 0);
+    durable_files(&s, [66; 16], 100).await;
+    std::fs::rename(d.join("data"), d.join("unplugged")).unwrap();
+    assert_eq!(ended(&s, [66; 16]).await.state, Some(2));
+    assert!(same_tree(&src, &kept), "the source is not whole");
+    assert_eq!(job_dirs(&d), 1, "nobody knows of its leftovers any more");
+    drop(s);
+    drop(srv);
+    let _ = std::fs::remove_dir_all(d.join("data")); // what a write in that moment made anew
+    std::fs::rename(d.join("unplugged"), d.join("data")).unwrap();
+    assert!(part_of(&dest).exists());
+    assert_eq!(jobs_gc(&d.join("jobs"), 3 * 86_400, 86_400), 1);
+    assert!(
+        !part_of(&dest).exists() && !dest.exists(),
+        "something is left"
+    );
+}
+
+/// Another drive mounted inside the unfinished folder is not emptied. Mounting takes root: skipped without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_mounted_in_the_unfinished_folder_is_not_entered() {
+    let d = dir("left-mount");
+    let (src, dest) = (d.join("usb/g"), d.join("data/g"));
+    source(&src, 1500, 0);
+    let (me, mine) = paired_client(&d.join("peers"));
+    let srv = server(&d, 3000);
+    let s = connect(&srv.addr(), me, mine, "rust", calm())
+        .await
+        .unwrap();
+    assert_eq!(start(&s, [67; 16], &src, &dest, 0).await, 0);
+    durable_files(&s, [67; 16], 100).await;
+    let at = part_of(&dest).join("d00/mnt");
+    std::fs::create_dir_all(&at).unwrap();
+    let mounted = root_user()
+        && std::process::Command::new("mount")
+            .args(["-t", "tmpfs", "none", at.to_str().unwrap()])
+            .status()
+            .is_ok_and(|s| s.success());
+    if !mounted {
+        eprintln!("SKIPPED: this test cannot mount here");
+        return;
+    }
+    std::fs::write(at.join("f"), b"precious").unwrap();
+    assert_eq!(rpc(&s, gen::METHOD_JOB_CANCEL, [67; 16]).await.0, 0);
+    until("the rest is cleared", || {
+        !part_of(&dest).join("d01").exists()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let inside = std::fs::read(at.join("f"));
+    let known = job_dirs(&d);
+    std::process::Command::new("umount")
+        .arg(&at)
+        .status()
+        .unwrap();
+    assert_eq!(inside.unwrap(), b"precious");
+    assert_eq!(known, 1, "nobody knows of what is left");
+}
