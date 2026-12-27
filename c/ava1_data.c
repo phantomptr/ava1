@@ -1035,11 +1035,13 @@ static int root_in_use(const uint8_t id[16], const char *root) {
         pthread_mutex_lock(&q.hit[i]->mu);
         /* A finished move still deletes its source: what is written there now would go with it. */
         busy |= (!q.hit[i]->finished && !q.hit[i]->stopping) ||
+                (q.hit[i]->kind == AVA1_JOB_COPY && !q.hit[i]->copy_cleared && /* what it left is being removed */
+                 (q.hit[i]->discard_parts || (q.hit[i]->finished && q.hit[i]->final_status != AVA1_STATUS_OK))) ||
                 (q.hit[i]->finished && q.hit[i]->copy_move && !q.hit[i]->copy_delete_done);
         pthread_mutex_unlock(&q.hit[i]->mu);
         ava1_job_put(q.hit[i]);
     }
-    return busy;
+    return busy || ava1_job_root_retiring(root);
 }
 
 typedef struct {
@@ -1255,12 +1257,12 @@ static int encode_status(ava1_job_t *j, uint8_t *out, size_t cap, size_t *out_le
         st.has_code = 1;
         st.code = AVA1_ERR_IO;
     }
-    if (!st.has_code && j->finished && j->final_status != AVA1_STATUS_OK) { /* how a failed job ended */
+    if (!st.has_code && j->finished && !ava1_copy_ending(j) && j->final_status != AVA1_STATUS_OK) { /* how a failed job ended */
         st.has_code = 1;
         st.code = j->final_status;
     }
     st.has_state = 1;
-    st.state = !j->finished || (j->kind == AVA1_JOB_COPY && j->copy_move && !j->copy_delete_done)
+    st.state = !j->finished || ava1_copy_ending(j)
                    ? 0 : (j->final_status == AVA1_STATUS_OK ? 1 : 2);
     if (j->kind == AVA1_JOB_COPY && j->copy_move && j->finished && !j->copy_delete_done) {
         static const char deleting[] = "deleting source";

@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "ava1_apply.h"
+#include "ava1_copy.h"
 #include "ava1_data.h"
 #include "ava1_internal.h"
 #include "ava1_op.h"
@@ -19,18 +20,23 @@ static struct {
      * journal closed): a create of the same id must not touch the job's directory until
      * the destroy finished. Cleared when the job's last reference is dropped. */
     uint8_t retiring[2 * AVA1_MAX_JOBS][16];
+    char *retiring_root[2 * AVA1_MAX_JOBS]; /* a cancelled copy's destination, which its destroy still clears; or NULL */
     unsigned retiring_n;
 } T = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
 /* Caller holds T.mu. */
-static void retiring_add(const uint8_t id[16]) {
+static void retiring_add(const ava1_job_t *j) {
+    const uint8_t *id = j->id;
     unsigned i;
     for (i = 0; i < T.retiring_n; i++)
         if (memcmp(T.retiring[i], id, 16) == 0) return;
     /* Full: unreachable by construction. `create` lists a job only while fewer than
      * AVA1_MAX_JOBS ids are retiring (an eviction included, see there), and at most
      * AVA1_MAX_JOBS jobs are listed, so at most 2 * AVA1_MAX_JOBS - 1 ids ever retire at once. */
-    if (T.retiring_n < 2 * AVA1_MAX_JOBS) memcpy(T.retiring[T.retiring_n++], id, 16);
+    if (T.retiring_n < 2 * AVA1_MAX_JOBS) {
+        T.retiring_root[T.retiring_n] = j->discard_parts ? strdup(j->root) : NULL;
+        memcpy(T.retiring[T.retiring_n++], id, 16);
+    }
 }
 
 /* Caller holds T.mu. */
@@ -38,9 +44,21 @@ static void retiring_clear(const uint8_t id[16]) {
     unsigned i;
     for (i = 0; i < T.retiring_n; i++)
         if (memcmp(T.retiring[i], id, 16) == 0) {
-            memcpy(T.retiring[i], T.retiring[--T.retiring_n], 16);
+            free(T.retiring_root[i]);
+            T.retiring_root[i] = T.retiring_root[--T.retiring_n];
+            memcpy(T.retiring[i], T.retiring[T.retiring_n], 16);
             return;
         }
+}
+
+int ava1_job_root_retiring(const char *root) {
+    unsigned i;
+    int hit = 0;
+    pthread_mutex_lock(&T.mu);
+    for (i = 0; !hit && i < T.retiring_n; i++)
+        hit = T.retiring_root[i] && ava1_copy_paths_overlap(T.retiring_root[i], root);
+    pthread_mutex_unlock(&T.mu);
+    return hit;
 }
 
 /* Control-frame bytes queued for jobs, all jobs together. */
@@ -277,22 +295,7 @@ static void job_destroy(ava1_job_t *j) {
     free(j->pend_root);
     free(j->last_ranges);
     ava1_mstore_free(&j->m_in);
-    if (j->lf && j->discard_parts) {
-        /* A cancelled local copy never resumes (every call draws a fresh id), so the part files it
-         * was still writing are garbage, each preallocated to its file's full size. Only a file
-         * this job opened (an lf entry) that has not been committed or finished is removed: its
-         * part path is a name the job created, never the user's existing file, which the final
-         * rename would have replaced. Threads are joined above. */
-        for (i = 0; i < j->m.n; i++) {
-            char part[AVA1_PATH_CAP], fin[AVA1_PATH_CAP], ob[600];
-            if (!j->lf[i] || j->lf[i]->committed || j->lf[i]->committing || ava1_bits_get(&j->done, i)) continue;
-            ava1_apply_path(j, i, 1, part, sizeof part);
-            ava1_apply_path(j, i, 0, fin, sizeof fin);
-            if (part[0] && strcmp(part, fin) != 0) (void)unlink(part);
-            snprintf(ob, sizeof ob, "%s/%u.ob", j->dir, i);
-            (void)unlink(ob);
-        }
-    }
+    if (j->discard_parts) ava1_copy_clear(j); /* a cancelled copy: every thread is joined */
     ava1_apply_rb_keep_save(j); /* every thread is joined: what was read back stays for a later run */
     if (j->lf) {
         for (i = 0; i < j->m.n; i++)
@@ -365,7 +368,7 @@ static void unlist(ava1_job_t *j) {
     for (i = 0; i < AVA1_MAX_JOBS; i++)
         if (T.jobs[i] == j) {
             T.jobs[i] = NULL;
-            retiring_add(j->id); /* the destroy may still be running: the id stays taken */
+            retiring_add(j); /* the destroy may still be running: the id stays taken */
             return;
         }
 }
@@ -433,10 +436,9 @@ void ava1_job_reap(uint64_t now_ms) {
         if (fin && j->unswept_n && parked_for(now_ms, j->parked_at_ms) <= age) continue;
         /* past the park age a settling job is destroyed anyway (a stuck one must not hold a table slot
          * forever): its directory and log stay, and housekeeping's recovery pass finishes it. */
-        /* The receiver marks finished before the copy role removes its source. A move
-         * must remain listed throughout that delete phase, however long it takes. */
-        if (j->kind == AVA1_JOB_COPY && j->copy_move &&
-            !j->copy_delete_done) continue;
+        /* The receiver marks finished before the copy role removes a move's source, or what a failed
+         * copy left. It must remain listed throughout, however long that takes. */
+        if (ava1_copy_ending(j)) continue;
         /* A local job (JOB_COPY) is a writer with no session. Its park stamp is set at
          * creation and again when it ends, so `!fin` protects a running copy (whose stamp is
          * the creation one) from the age rule, and the window the operator can query is the
@@ -475,7 +477,7 @@ void ava1_job_free_all(void) {
         if (T.jobs[i]) {
             gone[n++] = T.jobs[i];
             T.jobs[i] = NULL;
-            retiring_add(gone[n - 1]->id);
+            retiring_add(gone[n - 1]);
         }
     pthread_mutex_unlock(&T.mu);
     for (i = 0; i < n; i++) ava1_job_put(gone[i]);
@@ -489,7 +491,7 @@ void ava1_job_free_one(const uint8_t id[16]) {
         if (T.jobs[i] && memcmp(T.jobs[i]->id, id, 16) == 0) {
             j = T.jobs[i];
             T.jobs[i] = NULL;
-            retiring_add(j->id); /* like unlist: the destroy may still be running */
+            retiring_add(j); /* like unlist: the destroy may still be running */
             break;
         }
     pthread_mutex_unlock(&T.mu);

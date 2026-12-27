@@ -51,7 +51,7 @@ body:
     id: version
     attributes:
       label: Version
-      placeholder: "e.g. ava1 1.0.30, or the commit you built the C library from"
+      placeholder: "e.g. ava1 1.0.31, or the commit you built the C library from"
     validations:
       required: true
   - type: input

@@ -14,6 +14,8 @@
 
 #include "ava1_apply.h"
 #include "ava1_data.h"
+#include "ava1_internal.h"
+#include "ava1_journal.h"
 #include "ava1_platform.h"
 #include "ava1_recv.h"
 #include "ava1_send.h"   /* ava1_reader_t, ava1_read_files */
@@ -25,7 +27,7 @@ typedef struct {
     uint32_t n; /* entries of `durable`: the copied manifest's, which the job's own is only once adopted */
     int have_map, reader_started, move;
     uint32_t changed_n; /* reader thread only: source files that changed while they were read */
-    _Atomic int stop;
+    _Atomic int stop, reader_done;
     pthread_t reader;
 } cp_t;
 
@@ -126,7 +128,127 @@ static void *cp_reader(void *arg) {
     r.stop = &c->stop;
     rc = ava1_read_files(&r, NULL, 0);
     if (rc != 0 && rc != -ECANCELED) ava1_apply_fail(j, AVA1_ERR_IO, "reading the source failed", -rc, 0);
+    c->reader_done = 1; /* the last thing it does to the job */
     return NULL;
+}
+
+int ava1_copy_ending(const ava1_job_t *j) {
+    if (j->kind != AVA1_JOB_COPY || !j->finished) return 0;
+    return (j->copy_move && !j->copy_delete_done) ||
+           (j->final_status != AVA1_STATUS_OK && !j->copy_cleared && !j->copy_told);
+}
+
+static void shut(int *fd) {
+    if (*fd >= 0) close(*fd);
+    *fd = -1;
+}
+
+/* A game's param files that a job into a folder that was there still holds back under their .ava-hold names. */
+static void drop_held(const ava1_job_t *j) {
+    char hold[AVA1_PATH_CAP];
+    uint32_t i;
+    if (j->staged || (j->flags & AVA1_JF_SINGLE_FILE)) return;
+    for (i = 0; i < j->m.n; i++) {
+        if (j->m.e[i].kind != AVA1_ENTRY_FILE || !ava1_apply_held_rel(ava1_mstore_path(&j->m, i))) continue;
+        ava1_apply_path(j, i, 0, hold, sizeof hold);
+        if (hold[0]) (void)unlink(hold);
+    }
+}
+
+/* In a folder that was there (or for a single file) only the part files go, each preallocated to its file's size.
+ * Files that were finished stay. */
+static void clear_parts(ava1_job_t *j) {
+    char part[AVA1_PATH_CAP], fin[AVA1_PATH_CAP], ob[600];
+    uint32_t i;
+    for (i = 0; i < j->m.n; i++) {
+        ava1_lfile_t *lf = j->lf ? j->lf[i] : NULL;
+        if (!lf || lf->committed || ava1_bits_get(&j->done, i)) continue;
+        ava1_apply_path(j, i, 0, fin, sizeof fin);
+        shut(&lf->fd); /* or the space stays taken while the job is listed */
+        shut(&lf->ob_fd);
+        ava1_apply_path(j, i, 1, part, sizeof part);
+        if (part[0] && strcmp(part, fin) != 0) (void)unlink(part);
+        snprintf(ob, sizeof ob, "%s/%u.ob", j->dir, i);
+        (void)unlink(ob);
+    }
+}
+
+void ava1_copy_clear(ava1_job_t *j) {
+    char part[AVA1_PATH_CAP];
+    const char *self = strrchr(j->dir, '/');
+    uint32_t i;
+    int rc;
+    if (j->kind != AVA1_JOB_COPY) return;
+    if (j->landed || !j->have_manifest) {
+        /* in its place, or nothing was written yet */
+    } else if (!j->staged || (j->flags & AVA1_JF_SINGLE_FILE)) {
+        if (!j->copy_cleared) {
+            clear_parts(j);
+            /* What is finished but only durable in the log is swept first, or a sweep would bring a held file back. */
+            if (j->discard_parts == 1) (void)ava1_pack_drain(j);
+            drop_held(j);
+        }
+        if (j->discard_parts == 2) { /* cancelled: nobody goes on with it (after a failure the same id may) */
+            ava1_jnl_close(&j->jnl);
+            (void)ava1_rm_tree(j->dir);
+        }
+    } else if (j->copy_cleared) {
+        return;
+    } else if (j->dest_held) { /* else the folder that is there is somebody else's */
+        for (i = 0; j->lf && i < j->m.n; i++)
+            if (j->lf[i]) {
+                shut(&j->lf[i]->fd);
+                shut(&j->lf[i]->ob_fd);
+            }
+        snprintf(part, sizeof part, "%s.ava-part", j->root);
+        /* An unfinished upload's journal may name the same folder: that upload can go on, so it is not ours alone. */
+        rc = self && !ava1_part_shared(ava1_data_cfg()->jobs_dir, self + 1, part) ? ava1_rm_tree(part) : -EBUSY;
+        if (rc == 0 || rc == -ENOENT) {
+            (void)rmdir(j->root); /* our empty lock folder; one with something in it stays */
+            ava1_jnl_close(&j->jnl);
+            (void)ava1_rm_tree(j->dir); /* it tells of files that are gone */
+        } else { /* the journal stays: housekeeping tries again when it is old */
+            fprintf(stderr, "[ava1] job %02x%02x%02x%02x: the unfinished copy %s stays: %s\n", j->id[0], j->id[1], j->id[2],
+                    j->id[3], part, strerror(-rc));
+        }
+    }
+    j->copy_cleared = 1;
+}
+
+/* The copy has ended (job thread). When it failed, what it left goes now, not when the job leaves the table: the
+ * drive may be full of it, and nobody takes it up again (a client's next try is a new job). */
+#define TELL_MS 10000u
+static void cp_over(ava1_job_t *j) {
+    cp_t *c = C_(j);
+    uint64_t t0 = ava1_mono_ms();
+    int staged = j->staged && !(j->flags & AVA1_JF_SINGLE_FILE), quiet;
+    uint32_t i;
+    if (j->landed) {
+        j->copy_cleared = 1;
+        return;
+    }
+    c->stop = 1;
+    pthread_mutex_lock(&j->mu);
+    if (!j->discard_parts) j->discard_parts = 1;
+    if (staged) { /* the workers need not finish what is thrown away */
+        j->stopping = 1;
+        pthread_cond_broadcast(&j->cv);
+        pthread_cond_broadcast(&j->rb_cv);
+    }
+    pthread_mutex_unlock(&j->mu);
+    for (;;) {
+        pthread_mutex_lock(&j->mu);
+        quiet = (!c->reader_started || c->reader_done) && !j->busy && !j->rb_live_run && (j->stopping || !j->q_len);
+        pthread_mutex_unlock(&j->mu);
+        if (quiet) break;
+        if (ava1_mono_ms() - t0 > TELL_MS) j->copy_told = 1; /* a read that hangs must not hide the failure */
+        ava1_platform_sleep_ms(5);
+    }
+    if (staged) {
+        for (i = 0; i < j->pend_n; i++) shut(&j->pend_fd[i]);
+        for (i = 0; i < j->npsegs; i++) shut(&j->psegs[i].fd);
+    }
+    ava1_copy_clear(j);
 }
 
 /* Delete only the files the manifest saw. A changed file stays at the source; an
@@ -244,6 +366,10 @@ void ava1_copy_emit(ava1_job_t *j, uint8_t type, uint8_t flags, const uint8_t *b
 
 static void cp_tick(ava1_job_t *j) {
     cp_t *c = C_(j);
+    if (j->finished) {
+        if (!j->copy_cleared) cp_over(j);
+        return;
+    }
     if (c->have_map && !c->reader_started) c->reader_started = ava1_thread_start(cp_reader, j, &c->reader) == 0;
 }
 
@@ -351,12 +477,20 @@ ava1_job_t *ava1_copy_open(const ava1_job_copy_t *in, const uint8_t owner[32],
             ava1_job_put(j);
             return NULL;
         }
+        int clearing;
         pthread_mutex_lock(&j->mu);
         failed = j->finished && j->final_status != AVA1_STATUS_OK;
+        clearing = failed && !j->copy_cleared;
         pthread_mutex_unlock(&j->mu);
         if (!failed) {
             *status = AVA1_STATUS_OK;
             return j;
+        }
+        if (clearing) {
+            *status = AVA1_ERR_BUSY;
+            snprintf(msg, cap, "what the failed copy left is still being removed");
+            ava1_job_put(j);
+            return NULL;
         }
         if (ava1_job_retire(j) != 0) {
             *status = AVA1_ERR_BUSY;

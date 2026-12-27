@@ -440,6 +440,7 @@ uint32_t ava1_recv_recover_pass(const char *jobs_dir, uint32_t max) {
             id[i] = (uint8_t)v;
         }
         ava1_job_dir(jobs_dir, id, dir, sizeof dir);
+        if (ava1_job_dir_is_copy(dir)) continue; /* its source is still there; only a re-issued job.copy goes on with it */
         cursor = at + 1; /* the next pass starts behind this one, whatever came of it */
         tried++;
         if (ava1_jnl_peek_open(dir, buf, sizeof buf, &o) != 0 || o.kind != AVA1_JOB_UPLOAD || o.root_len >= AVA1_MAX_PATH) {
@@ -812,7 +813,7 @@ int ava1_recv_resume(ava1_job_t *j, const uint8_t hash[32], uint64_t gen) {
 void ava1_recv_cancel(ava1_job_t *j) {
     pthread_mutex_lock(&j->mu);
     j->stopping = 1;
-    if (j->kind == AVA1_JOB_COPY) j->discard_parts = 1; /* a copy is never resumed: its part files go */
+    if (j->kind == AVA1_JOB_COPY) j->discard_parts = 2; /* it is not taken up again: what is unfinished goes */
     pthread_cond_broadcast(&j->cv);
     pthread_mutex_unlock(&j->mu);
     ava1_job_free_one(j->id); /* the journal stays: a later JobOpen resumes */
@@ -1022,6 +1023,7 @@ static uint16_t take_dest(ava1_job_t *j, int fresh, char *msg, size_t cap) {
     }
     if (mkdir(j->root, AVA1_CONSOLE_DIR_MODE) == 0) {
         if ((rc = ava1_sync_dir(parent)) != 0) {
+            (void)rmdir(j->root); /* not recorded as ours: it would look like someone else's */
             snprintf(msg, cap, "syncing the destination's folder failed: %s", strerror(rc));
             return AVA1_ERR_IO;
         }

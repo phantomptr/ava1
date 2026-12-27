@@ -3,6 +3,22 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## 1.0.31
+
+A copy or move on the console that is cancelled or fails no longer leaves its unfinished files behind. The wire format
+and the journal are unchanged; only the C library changes.
+
+- A new folder: everything copied so far stayed in `<name>.ava-part`, next to an empty folder that made the next try
+  fail with "it exists". For a game that was many gigabytes, and nothing ever removed them. Now both are removed when the
+  copy is cancelled, and when it fails, before it is reported as failed (a full drive has its space back by then).
+- A copy into a folder that exists: when it failed, the unfinished parts of large files stayed. Now they go, and so does
+  the job's own log after a cancel. Files that were there, and files already copied whole, stay.
+- The source is complete in every case, also for a move.
+- While the leftovers are being removed, another copy or upload to the same place is answered "busy" instead of "it
+  exists". Try again a moment later.
+- A copy that a restart of the console cut off can still be taken up again. If nobody does, its files are now removed
+  with those of abandoned uploads.
+
 ## 1.0.30
 
 Two fixes: a transfer that stood still after bad moments of the network, and a file missing from a folder that was

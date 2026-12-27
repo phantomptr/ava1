@@ -27,5 +27,12 @@ int ava1_copy_put(void *ctx, uint8_t type, uint8_t *msg, size_t len);
 void ava1_copy_emit(ava1_job_t *j, uint8_t type, uint8_t flags, const uint8_t *body, size_t len);
 /* 1 when one path contains the other by text or by disk identity (symlink aliases). */
 int ava1_copy_paths_overlap(const char *a, const char *b);
+/* Removes what an ended copy (cancelled or failed) left unfinished: a new folder's whole .ava-part, the empty folder
+ * that held its place and the job directory; in a folder that was there, the part files. None of the job's threads
+ * may still use its files. Nothing when what it made is in its place. */
+void ava1_copy_clear(ava1_job_t *j);
+/* An ended copy with work left that job.status does not call ended: a move deletes its source, or what a failed
+ * copy left is removed. */
+int ava1_copy_ending(const ava1_job_t *j);
 
 #endif

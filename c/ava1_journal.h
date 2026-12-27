@@ -66,6 +66,8 @@ int ava1_rm_tree(const char *p);
 /* The staged destination (`<root>.ava-part`) an upload job directory writes into: 1, or 0 when it is not a
  * staged upload or its journal cannot be read. */
 int ava1_staged_part_of(const char *job_dir, char *out, size_t cap);
+/* The job directory is a local copy's (job.copy): its log is not the only copy of anything, as the source stays. */
+int ava1_job_dir_is_copy(const char *job_dir);
 /* True when a job directory of jobs_dir other than `self` (a name in it) writes into the staged `part`. */
 int ava1_part_shared(const char *jobs_dir, const char *self, const char *part);
 /* Tests only (0 in the payload): a nonzero value replaces the boot identity the GC strikes use. */
