@@ -104,6 +104,11 @@ void ava1_apply_done_again(ava1_job_t *j);
 /* The staged tree was renamed before a crash or sync failure: sync its parent and
  * journal a fresh Done before a resumed move can remove its source. */
 void ava1_apply_finish_landed(ava1_job_t *j);
+/* Finished file `i` is in `tree`, whatever it holds. */
+int ava1_apply_file_there(const ava1_job_t *j, const char *tree, uint32_t i);
+/* Sets in `lost` (made by the caller, one bit per entry) every finished file that is not in `tree`, the job's
+ * <root> or its .ava-part. On the job thread, with nothing of the job in flight. -1: the job is stopping. */
+int ava1_apply_missing(ava1_job_t *j, const char *tree, ava1_bits_t *lost);
 
 /* Tests only (NULL in the payload): called at these points of a commit, in this order.
  * `id` is the file, or UINT32_MAX for the staged tree's rename. */

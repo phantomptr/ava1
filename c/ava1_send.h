@@ -93,6 +93,7 @@ int ava1_send_test_settle(uint32_t seq, int rc);
 void ava1_send_test_lane(uint16_t lane, int up);
 void ava1_send_test_received(uint32_t seq);
 void ava1_send_test_credit(uint64_t n);
+uint64_t ava1_send_test_lost(uint64_t ms);
 void ava1_send_test_stopping(void);
 void ava1_send_test_state(uint64_t out[4]);
 

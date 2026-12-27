@@ -529,10 +529,23 @@ pub struct Window {
     /// apply), by `release` (the frame provably never left this process — the writer
     /// died without taking it), or the job's end (the whole window dies with the
     /// job). A `Credit` removes nothing: it enlarges the window, which is where the
-    /// charge lives. Frames that did leave the process but are never confirmed stay
-    /// held until the job ends — SPEC §12.3's accepted tradeoff.
-    refunded: HashMap<u32, u64>,
+    /// charge lives. A frame that did leave the process and is not confirmed within
+    /// [`LOST_AFTER`] was lost with its lane: `give_up_lost` returns its bytes.
+    refunded: HashMap<u32, Held>,
 }
+
+/// The charge of a dead lane's frame.
+struct Held {
+    len: u64,
+    since: Instant,
+    /// Its bytes are back in the window (`give_up_lost`); a `Received` after all takes them out again.
+    returned: bool,
+}
+
+/// How long after its lane's death a frame without a `Received` counts as lost (SPEC.md §12.3). A receiver
+/// sends `Received` the moment it has a frame in memory, and by then its own liveness check (12 s) has ended
+/// the lane too. Should one come later all the same, the window is only corrected.
+const LOST_AFTER: Duration = Duration::from_secs(20);
 
 impl Window {
     /// A window with `credit` bytes granted (the `JobOpenAck` grant plus any early
@@ -575,7 +588,11 @@ impl Window {
         // window for it. This side held the charge all along (a lane's death releases
         // nothing), so there is nothing to re-charge: the receiver returns the bytes
         // with a Credit when it applies the frame.
-        self.refunded.remove(&seq);
+        if let Some(h) = self.refunded.remove(&seq) {
+            if h.returned {
+                self.credit = self.credit.saturating_sub(h.len);
+            }
+        }
         None
     }
     /// More window from the receiver (peer-controlled bytes): saturating (M4) — a plain
@@ -596,18 +613,45 @@ impl Window {
     /// credit. The frames are requeued for a re-send and their bytes stay charged here —
     /// the receiver may still charge them if it admitted them — so the sender can never
     /// spend the same window twice. The charge is released only when the receiver
-    /// accounts for the frames (its `Credit` after the apply) or the job ends.
+    /// accounts for the frames (its `Credit` after the apply), when they turn out to be
+    /// lost (`give_up_lost`) or the job ends.
     pub fn lane_down(&mut self, lane: u16) -> Vec<u32> {
         let Some((_, frames)) = self.lanes.remove(&lane) else {
             return Vec::new();
         };
+        let since = Instant::now();
         frames
             .into_iter()
             .map(|(seq, len)| {
-                self.refunded.insert(seq, len);
+                let returned = false;
+                self.refunded.insert(
+                    seq,
+                    Held {
+                        len,
+                        since,
+                        returned,
+                    },
+                );
                 seq
             })
             .collect()
+    }
+    /// Returns to the window the charge of the dead lanes' frames that were lost with them: sent, and at
+    /// `now` still not `Received` `LOST_AFTER` their lane's death. The receiver never counted them, so no
+    /// `Credit` will come for them, and the window would stay smaller by them for the rest of the job.
+    /// Returns how many bytes that is.
+    pub fn give_up_lost(&mut self, now: Instant) -> u64 {
+        let mut lost = 0;
+        self.refunded.retain(|_, h| {
+            let age = now.saturating_duration_since(h.since);
+            if !h.returned && age >= LOST_AFTER {
+                h.returned = true;
+                lost += h.len;
+            }
+            age < 3 * LOST_AFTER // remembered a while for a `Received` that comes after all
+        });
+        self.credit = self.credit.saturating_add(lost);
+        lost
     }
     /// Releases a dead lane's held charge for a frame the writer provably never took
     /// (its queue died with the writer): the receiver's window was never charged for
@@ -615,9 +659,11 @@ impl Window {
     /// receiver stay held until their `Received`/`Credit` or the job's end. `lane_down`
     /// must have run first (the seq is in `refunded`). Returns the length released.
     pub fn release(&mut self, seq: u32) -> Option<u64> {
-        let len = self.refunded.remove(&seq)?;
-        self.credit = self.credit.saturating_add(len);
-        Some(len)
+        let h = self.refunded.remove(&seq)?;
+        if !h.returned {
+            self.credit = self.credit.saturating_add(h.len);
+        }
+        Some(h.len)
     }
     /// Credit left to spend, in bytes.
     pub fn available(&self) -> u64 {
@@ -2259,6 +2305,7 @@ pub async fn run_upload(
         .receiver_silent_timeout
         .unwrap_or(RECEIVER_SILENT_FATAL);
     let mut heard = Instant::now();
+    let (mut lost_times, mut lost_bytes) = (0u64, 0u64);
     let result = loop {
         if opts.cancel.load(Ordering::Relaxed) {
             let _ = link
@@ -2712,6 +2759,19 @@ pub async fn run_upload(
                 } },
             },
             _ = tick.tick() => {
+                let lost = sh.window.lock().unwrap().give_up_lost(Instant::now());
+                if lost > 0 {
+                    lost_times += 1;
+                    lost_bytes += lost;
+                    if crate::damage::logged(lost_times) {
+                        crate::diag::line(format_args!(
+                            "[ava1] sender: job {}: {lost_bytes} bytes were lost with connections that broke; they \
+                             were sent again, and their share of the window is free again",
+                            crate::hex::encode(&job_id[..4])
+                        ));
+                    }
+                    *sh.stall.lock().unwrap() = None; // the window moved: not a deadlock
+                }
                 // I2: a stall that has persisted — nothing sent, Received or credited
                 // since it began — is a job the receiver can never advance: fail it
                 // loudly instead of parking forever.
@@ -3452,6 +3512,36 @@ mod tests {
         w.sent(2, 8, 60);
         assert!(!w.can_send(2, 30, 70), "the lane's in-flight cap");
         assert_eq!(w.received(8), Some(60));
+    }
+
+    #[test]
+    fn a_frame_lost_with_its_lane_gives_its_window_back_once() {
+        let mut w = Window::new(100);
+        assert!(w.sent(1, 1, 60) && w.sent(1, 2, 30));
+        w.lane_down(1);
+        let died = Instant::now();
+        let soon = died + LOST_AFTER / 2;
+        let late = died + LOST_AFTER + Duration::from_secs(1);
+        assert_eq!(
+            (w.give_up_lost(soon), w.available()),
+            (0, 10),
+            "it may still come"
+        );
+        w.received(1); // frame 1 had arrived: its bytes come back with the receiver's Credit
+        assert_eq!((w.give_up_lost(late), w.available()), (30, 40));
+        assert_eq!((w.give_up_lost(late), w.available()), (0, 40), "only once");
+        w.credit(60);
+        assert_eq!((w.available(), w.outstanding()), (100, 0));
+        w.received(2); // it arrived after all: the receiver counted it, and its Credit is still to come
+        assert_eq!(w.available(), 70);
+        w.credit(30);
+        assert_eq!(w.available(), 100);
+        assert!(w.sent(2, 3, 50));
+        w.lane_down(2);
+        assert_eq!(w.give_up_lost(Instant::now() + LOST_AFTER), 50);
+        assert_eq!((w.release(3), w.available()), (Some(50), 100), "not twice");
+        w.give_up_lost(Instant::now() + 4 * LOST_AFTER);
+        assert!(w.refunded.is_empty(), "nothing is remembered for ever");
     }
 
     #[test]

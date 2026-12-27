@@ -1439,37 +1439,6 @@ static int staged_tree_landed(ava1_job_t *j) {
     return all;
 }
 
-/* File `i` is in `tree` (the job's <root> or its .ava-part). Whatever it holds: a file that was finished is
- * its owner's to change. Only a path that does not exist is a no; any other failure to look is not. */
-static int file_there(const ava1_job_t *j, const char *tree, uint32_t i) {
-    const char *rel = (j->flags & AVA1_JF_SINGLE_FILE) ? "" : ava1_mstore_path(&j->m, i);
-    char p[AVA1_PATH_CAP];
-    struct stat st;
-    int k;
-    if (!rel) return 1;
-    for (k = 0; k <= ava1_apply_held_rel(rel); k++) { /* a held file: under its own name, or not yet released */
-        if (snprintf(p, sizeof p, "%s%s%s%s", tree, *rel ? "/" : "", rel, k ? ".ava-hold" : "") >= (int)sizeof p) return 1;
-        if (lstat(p, &st) == 0 || (errno != ENOENT && errno != ENOTDIR)) return 1;
-    }
-    return 0;
-}
-
-typedef struct {
-    policy_t p;
-    const char *tree;
-} missing_t;
-
-static void missing_stripe(ava1_job_t *j, void *arg, uint32_t s) {
-    missing_t *a = arg;
-    uint32_t i;
-    for (i = s; i < j->m.n; i += a->p.stripes) {
-        if (j->m.e[i].kind != AVA1_ENTRY_FILE || !ava1_bits_get(&j->done, i) || file_there(j, a->tree, i)) continue;
-        pthread_mutex_lock(&a->p.mu);
-        ava1_bits_set(&a->p.hit, i);
-        pthread_mutex_unlock(&a->p.mu);
-    }
-}
-
 /* A staged job whose tree is in place: its .ava-part is gone and <root> is a folder. (Or a journaled Done
  * says so, whatever has taken the .ava-part name since.) */
 static int tree_in_place(const ava1_job_t *j) {
@@ -1502,7 +1471,7 @@ static uint16_t part_names_ok(const ava1_mstore_t *m, char *msg, size_t cap) {
 /* A resume (SPEC.md 13.4): finished files that were deleted since are not done, and are sent again. Before
  * the map, on the job thread, with nothing of the job in flight. */
 static uint16_t resend_missing(ava1_job_t *j, char *msg, size_t cap) {
-    missing_t a;
+    ava1_bits_t lost;
     uint32_t i, gone;
     int placed = tree_in_place(j);
     uint16_t status = AVA1_STATUS_OK;
@@ -1515,21 +1484,17 @@ static uint16_t resend_missing(ava1_job_t *j, char *msg, size_t cap) {
     i = j->files_done;
     pthread_mutex_unlock(&j->mu);
     if (!i) return AVA1_STATUS_OK;
-    memset(&a, 0, sizeof a);
-    a.tree = placed ? j->root : j->base;
-    a.p.stripes = j->want_workers ? j->want_workers : 1;
-    if (ava1_bits_init(&a.p.hit, j->m.n) != 0) {
+    if (ava1_bits_init(&lost, j->m.n) != 0) {
         snprintf(msg, cap, "out of memory");
         return AVA1_ERR_INTERNAL;
     }
-    pthread_mutex_init(&a.p.mu, NULL);
-    if (ava1_apply_parallel(j, missing_stripe, &a, a.p.stripes) == 0 && (gone = ava1_bits_count(&a.p.hit)) != 0) {
+    if (ava1_apply_missing(j, placed ? j->root : j->base, &lost) == 0 && (gone = ava1_bits_count(&lost)) != 0) {
         fprintf(stderr, "[ava1] job %02x%02x%02x%02x: %u finished files are no longer there and are asked for again\n",
                 j->id[0], j->id[1], j->id[2], j->id[3], (unsigned)gone);
         if (placed && (status = part_names_ok(&j->m, msg, cap)) == AVA1_STATUS_OK) work_in_place(j);
         if (status == AVA1_STATUS_OK) {
             for (i = 0; i < j->m.n; i++)
-                if (ava1_bits_get(&a.p.hit, i)) {
+                if (ava1_bits_get(&lost, i)) {
                     pthread_mutex_lock(&j->mu);
                     ava1_bits_clear(&j->done, i);
                     pthread_mutex_unlock(&j->mu);
@@ -1547,8 +1512,7 @@ static uint16_t resend_missing(ava1_job_t *j, char *msg, size_t cap) {
             }
         }
     }
-    ava1_bits_free(&a.p.hit);
-    pthread_mutex_destroy(&a.p.mu);
+    ava1_bits_free(&lost);
     return status;
 }
 
@@ -1759,7 +1723,7 @@ static void recv_events_take(ava1_job_t *j) {
             /* So with a file deleted since: the next JobOpen, from the journal, asks for it. */
             uint32_t i;
             for (i = 0; i < j->m.n; i++)
-                if (j->m.e[i].kind == AVA1_ENTRY_FILE && !file_there(j, j->root, i)) {
+                if (j->m.e[i].kind == AVA1_ENTRY_FILE && !ava1_apply_file_there(j, j->root, i)) {
                     ava1_mstore_free(&in);
                     emit_map(j, AVA1_ERR_BUSY, "files of this finished job were deleted since; try again");
                     return;

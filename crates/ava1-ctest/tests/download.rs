@@ -318,6 +318,33 @@ fn a_lane_death_keeps_the_charge_of_a_frame_the_writer_sent() {
     assert!(w.take(2).is_some());
 }
 
+/// What was lost with its lane was never counted by the receiver, so no Credit comes for it. Its charge comes
+/// back after a while, once, and goes again should the frame have arrived after all.
+#[test]
+fn a_frame_lost_with_its_lane_gives_its_window_back_once() {
+    let w = CSendWindow::new(100);
+    w.lane(1, true);
+    assert_eq!((w.put(60), w.put(30)), (0, 0));
+    let (a, b) = (w.take(1).unwrap(), w.take(1).unwrap());
+    assert_eq!(w.settle(a, 0), SETTLE_GO_ON);
+    w.lane(1, false); // frame b is still inside the send
+    assert_eq!(w.settle(b, 0), SETTLE_EXIT);
+    assert_eq!(
+        (w.lost(10_000), w.state().credit),
+        (0, 10),
+        "it may still come"
+    );
+    w.received(a); // frame a had arrived: its bytes come back with the receiver's Credit
+    assert_eq!((w.lost(21_000), w.state().credit), (30, 40));
+    assert_eq!((w.lost(21_000), w.state().credit), (0, 40), "only once");
+    w.credit(60);
+    assert_eq!(w.state().credit, 100);
+    w.received(b); // after all: the receiver counted it, and its Credit is still to come
+    assert_eq!(w.state().credit, 70);
+    w.received(b);
+    assert_eq!(w.state().credit, 70, "only once");
+}
+
 /// Finding 1, the frame mid-send: a lane that dies while its writer is inside the send
 /// leaves that frame to the writer — requeued at once, another lane could send it and its
 /// Received free the buffer the writer still reads. The writer settles it: a send that

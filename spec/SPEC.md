@@ -819,10 +819,13 @@ before any disk work. A sender requeues, on any lane, the frames of a lane that 
 before they were `Received`. Applying a frame twice is harmless. A lane's death releases
 window credit only for frames that provably never left the sender: frames the lane's writer
 never dequeued (still queued when the writer is confirmed dead) are dropped and their bytes
-returned to the window. A frame the writer may have put on the wire stays charged until the
-receiver accounts for it (its `Credit` after the apply) or the job ends — releasing those
-would let the sender spend the same window twice, and the receiver's `ERR_CREDIT` (12.4)
-would fail a healthy job.
+returned to the window. A frame the writer may have put on the wire stays charged until the receiver accounts for it (its `Credit`
+after the apply): released at once, the sender could spend the same window twice, and the receiver's
+`ERR_CREDIT` (12.4) would close a healthy lane. But a frame that was lost with its lane is never accounted
+for, since a receiver counts only frames it has whole. So a frame with no `Received` 20 s after its lane's
+death, on a session that is still alive, counts as lost, and the sender takes its bytes back into the window.
+Should its `Received` come after all, the bytes are charged again. Without this every lane that dies with data
+on the wire makes the window smaller for the rest of the job, until nothing fits it.
 
 A `JobOpen` whose session has ended by the time the receiver comes to it changes nothing: the same device's next
 session may have opened the job since, and taking the job over for the dead one would lose the manifest the new one
@@ -846,9 +849,9 @@ no lane for 10 s with nothing sent, received or credited — ends the job (`ERR_
 stalling. The 10 s applies while the receiver holds no window bytes (a window that can never fit the
 frame). While it still holds some — a drive in a long flush has not yet returned its `Credit` — the
 receiver is slow, not dead, and the sender waits (a dead one is caught by §6 liveness), failing only
-after 10 minutes without progress. A lane's death does not refund window credit that the receiver has not accounted for
-(§12.3): its un-received frames are requeued with their bytes still charged, and the charge is
-released only when the receiver accounts for them (its `Credit` after the apply) or the job ends.
+after 10 minutes without progress. A lane's death does not refund window credit that the receiver has not accounted for at once
+(§12.3): its un-received frames are requeued with their bytes still charged, and the charge is released
+when the receiver accounts for them (its `Credit` after the apply), when they count as lost, or when the job ends.
 
 12.5 Per lane, the sender keeps at most `max(chunk size, lane rate × 2 s)` bytes sent
 and not yet `Received`.
@@ -1139,11 +1142,11 @@ any order and on any threads, but not after the append.
 a sibling of the destination, while `<root>` itself is created as an empty lock folder; at the
 end the finished tree is renamed over that empty folder (never over content). If the
 destination appeared in the meantime the job ends `ERR_EXISTS` and the files stay in
-`<root>.ava-part`. A job whose staged tree has lost a file by then must not end well: a receiver that finds one missing
-ends it with `ERR_IO`, and a resume sends that file again (§13.4). The C node looks when it commits a large file, the Rust
-receiver at every file it received before the rename. A merge into an existing folder refuses a manifest directory that is a
-symbolic link or not a directory (`ERR_PATH`), and a file already where one must go ends the
-job with `ERR_EXISTS`.
+`<root>.ava-part`. A job whose staged tree has lost a file by then must not end well: a receiver that finds
+one missing ends it with `ERR_IO`, and a resume sends that file again (§13.4). Both receivers look at every
+finished file right before the rename, the C node also when it commits a large file. A merge into an existing
+folder refuses a manifest directory that is a symbolic link or not a directory (`ERR_PATH`), and a file
+already where one must go ends the job with `ERR_EXISTS`.
 
 Version 1 has two walk modes and they are deliberately different. The sender/download mode
 follows directory symlinks (the C and Rust senders walk the same tree the same way); a symlink cycle is

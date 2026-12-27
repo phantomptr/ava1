@@ -509,8 +509,22 @@ typedef struct kept {
     stamp_t was;
 } kept_t;
 
+/* The charge of a dead lane's frame that may have arrived (SPEC.md §12.3). */
+typedef struct held {
+    struct held *next;
+    uint64_t len, since_ms;
+    uint32_t seq;
+    int returned; /* its bytes are back in the window; a Received after all takes them out again */
+} held_t;
+
+/* How long after its lane's death a frame without a Received counts as lost. A receiver sends Received the
+ * moment it has a frame in memory, and by then its own liveness check (12 s) has ended the lane too. Should
+ * one come later all the same, the window is only corrected. */
+#define LOST_AFTER_MS 20000u
+
 typedef struct {
     uint64_t credit, queued;
+    held_t *held;
     uint64_t map_ids, map_ranges; /* what the map's pages named so far: bounded by the manifest */
     sframe_t *ready, *ready_tail, *inflight;
     uint32_t next_page;
@@ -940,6 +954,48 @@ static sframe_t *pick_locked(snd_t *s, uint16_t lane) {
     return f;
 }
 
+/* Frame `f` goes again and its charge stays: remembers it for received_locked and give_up_lost_locked (caller
+ * holds mu; before the frame gets its next seq). Without memory it stays charged until the job ends. */
+static void hold_charge(snd_t *s, const sframe_t *f) {
+    held_t *h = malloc(sizeof *h);
+    if (!h) return;
+    h->len = f->len;
+    h->since_ms = ava1_mono_ms();
+    h->seq = f->seq;
+    h->returned = 0;
+    h->next = s->held;
+    s->held = h;
+}
+
+/* Returns to the window what was lost with dead lanes: sent, and at `now_ms` still not Received LOST_AFTER_MS
+ * after the lane's death. The receiver never counted it, so no Credit will come for it, and the window would stay
+ * smaller by it for the rest of the job (caller holds mu). Returns how many bytes that is. */
+static uint64_t give_up_lost_locked(snd_t *s, uint64_t now_ms) {
+    held_t **pp = &s->held, *h;
+    uint64_t lost = 0;
+    while ((h = *pp) != NULL) {
+        uint64_t age = now_ms > h->since_ms ? now_ms - h->since_ms : 0;
+        if (!h->returned && age >= LOST_AFTER_MS) {
+            h->returned = 1;
+            lost += h->len;
+        }
+        if (age >= 3u * LOST_AFTER_MS) { /* remembered a while for a Received that comes after all */
+            *pp = h->next;
+            free(h);
+        } else pp = &h->next;
+    }
+    if (lost) s->credit = window_add(s->credit, lost);
+    return lost;
+}
+
+static void held_free(snd_t *s) {
+    held_t *h;
+    while ((h = s->held) != NULL) {
+        s->held = h->next;
+        free(h);
+    }
+}
+
 /* The writer's resolution of one send that returned `rc` (caller holds mu). Returns 1
  * the writer goes on, 0 its lane generation is over (the lane died meanwhile), -1 the
  * frame can never be sent (the job cannot go on). */
@@ -960,6 +1016,7 @@ static int settle_locked(snd_t *s, sframe_t *f, int rc) {
         /* Sent on a lane that died meanwhile (the sweep left it to us): it may be on the
          * wire, so it is re-sent with its charge held, like the sweep's frames. */
         unlink_inflight(s, f);
+        hold_charge(s, f);
         requeue_front(s, f);
     }
     if (dead) return 0;
@@ -1043,6 +1100,7 @@ static void lane_down_locked(snd_t *s, uint16_t lane) {
             continue;
         }
         *pp = f->next;
+        hold_charge(s, f);
         requeue_front(s, f);
     }
 }
@@ -1143,9 +1201,17 @@ static int attached_now(ava1_job_t *j) {
 
 static void on_tick(ava1_job_t *j) {
     snd_t *s = S_(j);
+    uint64_t lost = 0;
     /* C2: nothing may be emitted before the data layer attaches the job — net_emit would
      * drop the pages while next_page advanced, and the manifest would be lost. */
     if (!attached_now(j)) return;
+    pthread_mutex_lock(&j->mu);
+    if (s->held) lost = give_up_lost_locked(s, ava1_mono_ms());
+    if (lost) pthread_cond_broadcast(&j->cv); /* a writer waits for room in the window */
+    pthread_mutex_unlock(&j->mu);
+    if (lost)
+        fprintf(stderr, "[ava1] job %02x%02x%02x%02x: %llu bytes were lost with connections that broke; sent again\n",
+                j->id[0], j->id[1], j->id[2], j->id[3], (unsigned long long)lost);
     pthread_mutex_lock(&s->pump_mu);
     if (!s->pages_done) emit_page_or_end(j);
     start_threads(j, 1);
@@ -1171,7 +1237,17 @@ static sframe_t *received_locked(ava1_job_t *j, snd_t *s, uint32_t seq) {
     sframe_t *f;
     for (f = s->inflight; f; f = f->next)
         if (f->seq == seq) break;
-    if (!f) return NULL;
+    if (!f) {
+        held_t **pp, *h;
+        for (pp = &s->held; (h = *pp) != NULL; pp = &h->next) {
+            if (h->seq != seq) continue;
+            if (h->returned) s->credit -= h->len < s->credit ? h->len : s->credit; /* it came after all */
+            *pp = h->next;
+            free(h);
+            break;
+        }
+        return NULL;
+    }
     unlink_inflight(s, f);
     j->bytes_received += f->len;
     if (f->sending) {
@@ -1456,6 +1532,7 @@ static void role_free(ava1_job_t *j) {
         s->kept = k->next;
         kept_free(k);
     }
+    held_free(s);
     free(s->again);
     free(s->retry);
     ava1_bits_free(&s->retry_set);
@@ -1662,6 +1739,7 @@ void ava1_send_test_end(void) {
         free(f->msg);
         free(f);
     }
+    held_free(s);
     free(s->retry);
     ava1_bits_free(&s->retry_set);
     pthread_mutex_destroy(&s->pump_mu);
@@ -1741,6 +1819,15 @@ void ava1_send_test_credit(uint64_t n) {
     pthread_mutex_lock(&g_tj->mu);
     credit_locked(S_(g_tj), n);
     pthread_mutex_unlock(&g_tj->mu);
+}
+
+/* The job's tick `ms` from now: the bytes given up as lost. */
+uint64_t ava1_send_test_lost(uint64_t ms) {
+    uint64_t lost;
+    pthread_mutex_lock(&g_tj->mu);
+    lost = give_up_lost_locked(S_(g_tj), ava1_mono_ms() + ms);
+    pthread_mutex_unlock(&g_tj->mu);
+    return lost;
 }
 
 void ava1_send_test_stopping(void) {
