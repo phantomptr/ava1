@@ -471,6 +471,7 @@ pub mod ffi {
         pub fn ava1_send_test_lane(lane: u16, up: c_int);
         pub fn ava1_send_test_received(seq: u32);
         pub fn ava1_send_test_credit(n: u64);
+        pub fn ava1_send_test_lost(ms: u64) -> u64;
         pub fn ava1_send_test_stopping();
         pub fn ava1_send_test_state(out: *mut u64);
         pub fn ava1_send_test_file_retry(id: u32, files: u32) -> c_int;
@@ -1459,6 +1460,10 @@ impl CSendWindow {
     }
     pub fn credit(&self, n: u64) {
         unsafe { ffi::ava1_send_test_credit(n) }
+    }
+    /// The job's tick `ms` from now: the bytes given up as lost with dead lanes.
+    pub fn lost(&self, ms: u64) -> u64 {
+        unsafe { ffi::ava1_send_test_lost(ms) }
     }
     /// The job is ending (j->stopping).
     pub fn stopping(&self) {

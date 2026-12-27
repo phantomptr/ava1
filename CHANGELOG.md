@@ -5,12 +5,18 @@ see [README](README.md#versions).
 
 ## 1.0.30
 
-C library: a new folder no longer ends as done when one of its finished files was deleted before the transfer was over.
-The wire format and the journal are unchanged.
+Two fixes: a transfer that stood still after bad moments of the network, and a file missing from a folder that was
+reported as done. The wire format and the journal are unchanged.
 
-- Before the unfinished folder (`<name>.ava-part`) is put in its place, every file in it is looked for. If one is missing,
-  the job ends with an error that names it, and resuming the job sends the missing files again. Version 1.0.29 only
-  noticed a large file that was deleted while it was still being written. The Rust receiver has this check since 1.0.29.
+- Rust and C senders: when one of a transfer's data connections broke, what was on its way was sent again, but its share
+  of the send window was never given back. After enough broken connections the window was used up: the transfer stood
+  still although the network was fine again, and ended with an error after 10 minutes or more. What was lost now counts
+  as lost after 20 seconds, and the transfer goes on. The sender logs how much it was. Only the sending side needs this
+  version.
+- C library as the receiver: before the unfinished folder (`<name>.ava-part`) is put in its place, every file in it is
+  looked for. If one was deleted meanwhile, the job ends with an error that names it, and resuming the job sends the
+  missing files again. Before, it ended as done without them; version 1.0.29 only noticed a large file that was deleted
+  while it was still being written. The Rust receiver has this check since 1.0.29.
 
 ## 1.0.29
 

@@ -15,6 +15,11 @@ use common::*;
 
 const MIB: u64 = 1 << 20;
 
+extern "C" {
+    fn ava1_budget_take(want: u64, min: u64) -> u64;
+    fn ava1_budget_give(n: u64);
+}
+
 /// Polls `f` every 10 ms until it holds. A timeout is a missing signal: the test fails
 /// with the upload's counters (acked, durable and their gap) instead of hanging the round.
 async fn wait_for(what: &str, ms: u64, pg: &Progress, mut f: impl FnMut() -> bool) {
@@ -167,6 +172,68 @@ async fn lane_killed_mid_chunk_requeues_and_completes() {
         "the dead lanes' frames were requeued"
     );
     assert_eq!(std::fs::read(&dest).unwrap(), std::fs::read(&f).unwrap());
+}
+
+/// What a dying lane had on the wire is lost, and the receiver never returns its credit. Many such deaths
+/// used up the whole window: nothing could be sent, and the job stood still for ten minutes.
+#[tokio::test(flavor = "multi_thread")]
+async fn lanes_that_die_with_data_on_the_wire_do_not_use_up_the_window() {
+    let d = dir("e2e-lostcredit");
+    let f = d.join("big.bin");
+    let size = 160 * MIB;
+    let bytes: Vec<u8> = (0..size as usize).map(|i| (i * 13) as u8).collect();
+    std::fs::write(&f, &bytes).unwrap();
+    let peers = d.join("peers");
+    let (me, mine) = paired_client(&peers);
+    let srv = CServer::start_data(SECRET, &peers, &d.join("jobs"), 200, 2000, 2000, 0);
+    // Other jobs hold most of the node's 96 MiB, so this one gets its smallest window: a few deaths are enough.
+    let taken = unsafe { ava1_budget_take(88 * MIB, 88 * MIB) };
+    assert_eq!(taken, 88 * MIB);
+    let slow = ChaosConfig {
+        bytes_per_sec: Some(40 * MIB),
+        ..Default::default()
+    };
+    let px = Arc::new(
+        ChaosProxy::start(srv.addr().parse().unwrap(), slow)
+            .await
+            .unwrap(),
+    );
+    let progress = Arc::new(Progress::default());
+    let (pg, pg2, px2) = (progress.clone(), progress.clone(), px.clone());
+    let killer = tokio::spawn(async move {
+        for _ in 0..12 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if pg2.lanes.load(Ordering::Relaxed) > 0 {
+                px2.kill_newest_lane();
+            }
+        }
+        px2.set_bytes_per_sec(None); // from here on the network is fine
+    });
+    let dest = d.join("out.bin");
+    let (addr, dest_s) = (px.addr.to_string(), dest.to_str().unwrap().to_string());
+    let mut up = tokio::spawn(async move {
+        upload(&addr, me, mine, &f, &dest_s, [8; 16], move |o| {
+            o.progress = pg.clone()
+        })
+        .await
+    });
+    killer.await.unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(90), &mut up).await;
+    unsafe { ava1_budget_give(taken) };
+    let Ok(r) = r else {
+        up.abort();
+        panic!(
+            "stood still: sent={} durable={} resent={} lanes={}",
+            progress.bytes_sent.load(Ordering::Relaxed),
+            progress.bytes_durable.load(Ordering::Relaxed),
+            progress.resent_bytes.load(Ordering::Relaxed),
+            progress.lanes.load(Ordering::Relaxed),
+        );
+    };
+    let (r, sessions) = r.unwrap();
+    assert_eq!((r.status, sessions), (0, 1));
+    assert!(r.resent > 0, "no frame was lost: the test proves nothing");
+    assert!(std::fs::read(&dest).unwrap() == bytes);
 }
 
 #[tokio::test(flavor = "multi_thread")]
