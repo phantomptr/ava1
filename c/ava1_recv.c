@@ -755,6 +755,7 @@ ava1_job_t *ava1_recv_open(const ava1_recv_spec_t *s, ava1_job_open_ack_t *ack, 
             if (j->staged && taken_by_upload(j)) {
                 ava1_job_free_one(j->id);
                 ava1_job_put(j);
+                /* Applications know this case by its first words ("an unfinished upload still has files there"). */
                 return refuse(ack, AVA1_ERR_BUSY, msg, cap,
                               "an unfinished upload still has files there: go on with it, or discard it");
             }

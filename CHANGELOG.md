@@ -19,6 +19,7 @@ and the journal are unchanged; only the C library changes.
 - An unfinished folder left by an earlier version no longer gets into a new copy or upload to the same place. Its old
   files used to end up in the new folder, which was reported as done. If an unfinished upload can still go on in it, the
   new copy or upload is refused as busy, with a message that says so.
+- A copy or move the console refuses to start now comes with the reason in words, not only its code.
 - Nothing mounted inside an unfinished folder is entered when it is removed, and links in it are not followed. If the
   drive is gone at that moment, its leftovers are removed later.
 - A copy that a restart of the console cut off can still be taken up again. If nobody does, its files are now removed

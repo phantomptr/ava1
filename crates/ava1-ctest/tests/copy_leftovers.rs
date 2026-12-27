@@ -4,6 +4,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use ava1::gen::{self, JobCopy, JobRef, Status};
@@ -623,7 +624,32 @@ async fn a_new_job_waits_for_an_unfinished_upload_to_the_same_place() {
     let s = connect(&srv.addr(), me, mine, "rust", calm())
         .await
         .unwrap();
-    assert_eq!(start(&s, [70; 16], &src, &dest, 0).await, gen::ERR_BUSY);
+    let body70 = JobCopy {
+        job_id: [70; 16],
+        src: src.to_str().unwrap().into(),
+        dest: dest.to_str().unwrap().into(),
+        flags: 0,
+    };
+    let r = s
+        .rpc(gen::METHOD_JOB_COPY, &body70.to_bytes().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r.status, gen::ERR_BUSY);
+    // PS5Upload knows the case by these words, for a copy and for an upload.
+    let words = "an unfinished upload still has files there";
+    let why = String::from_utf8_lossy(&r.body).into_owned();
+    assert!(why.starts_with(words), "{why:?}");
+    let from = Arc::new(ava1::source::LocalSource::new(src.clone()));
+    let m = Arc::new(ava1::manifest::walk(&*from, &|_: &str| false).unwrap());
+    let opts = ava1::send::SendOptions::upload(dest.to_str().unwrap());
+    let mut link = s.job([72; 16]);
+    match ava1::send::send_job(&mut link, m, from, opts).await {
+        Err(ava1::send::SendError::Refused { status, message }) => {
+            assert_eq!(status, gen::ERR_BUSY);
+            assert!(message.starts_with(words), "{message:?}");
+        }
+        other => panic!("the upload was let in: {:?}", other.map(|r| r.status)),
+    }
     assert_eq!(
         std::fs::read(part_of(&dest).join("a-uploaded")).unwrap(),
         body,

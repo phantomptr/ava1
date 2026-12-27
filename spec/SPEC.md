@@ -738,7 +738,8 @@ refuses it, `ERR_EXISTS`) and records that in `JnlOpen.staged` bit 1, so on resu
 `<root>` is its own; the final rename replaces only that empty folder (not empty: `ERR_EXISTS`).
 A new staged job finds nothing in `<root>.ava-part`: the C node removes what a job nobody has a journal of
 left there, since the rename would deliver it. When an unfinished upload's journal still names that
-`.ava-part` (somebody deleted its empty `<root>`), a new job there is answered `ERR_BUSY` and touches nothing. The Rust receiver leaves it to its embedder (`Sink::discard_staged`).
+`.ava-part` (somebody deleted its empty `<root>`), a new job there is answered `ERR_BUSY` and touches nothing. A refused `job.copy` says why in words in its answer's body, like a refused
+`JobOpen` in its `message`. The Rust receiver leaves it to its embedder (`Sink::discard_staged`).
 Removing a staged tree never follows a symbolic link and never enters another file system mounted in it.
 
 11.7 Limits and lifetime. A node lists at most 32 jobs; past that, or when it has no buffer budget

@@ -1559,7 +1559,13 @@ int ava1_data_rpc(uint16_t method, const uint8_t *body, uint32_t len, uint8_t *o
         }
         pthread_mutex_unlock(&g_open_mu);
         ava1_mstore_free(&prepared);
-        if (!j) return st;
+        if (!j) { /* why, in words, as job.discard says it */
+            if (cap && msg[0]) {
+                snprintf((char *)out, cap, "%s", msg);
+                *out_len = strlen((char *)out);
+            }
+            return st;
+        }
         rc = encode_status(j, out, cap, out_len);
         ava1_job_put(j);
         return rc;
