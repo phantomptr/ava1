@@ -492,3 +492,99 @@ async fn a_reverified_sequential_source_is_never_spliced() {
     assert_eq!(z.unwrap().status, gen::STATUS_OK);
     assert!(std::fs::read(root.join("big.bin")).unwrap() == b);
 }
+
+/// The connection breaks in the middle: the node keeps the job ready, with its journal open. A node that cannot open
+/// such a file to look at it (a Switch) lists the upload all the same, and lets its device discard it. While the
+/// files go, nobody else gets the destination.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_whose_journal_is_still_open_is_listed_and_discarded() {
+    let d = dir("parked-open");
+    let src = d.join("src");
+    tree(&src);
+    let peers = d.join("peers");
+    let (me, mine) = paired_client(&peers);
+    let (other, others) = second_client(&peers);
+    let srv = CServer::start_data(SECRET, &peers, &d.join("jobs"), 200, 2000, 2000, 1500);
+    let (root, job) = (d.join("dest"), [0x32; 16]);
+    let m = walk(&src);
+    let (files, total, shape) = (m.files(), m.bytes(), m.shape());
+    srv.knob("journal_open_mode", 1);
+    {
+        let s = Arc::new(session(&srv.addr(), me.clone(), mine.clone()).await);
+        let (s2, root_s) = (s.clone(), root.to_str().unwrap().to_string());
+        let src2 = src.clone();
+        let up =
+            tokio::spawn(
+                async move { send_once(&s2, job, m, &src2, |o| o.root = root_s, None).await },
+            );
+        for _ in 0..4000 {
+            match parked(&s).await.first() {
+                Some(p) if p.bytes_done > 12 * MIB as u64 => break,
+                _ => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+        let running = parked(&s).await;
+        assert_eq!(running.len(), 1, "a running upload is listed too");
+        assert_eq!(running[0].running, 1);
+        up.abort(); // no goodbye: nothing tells the node to close the job
+        let _ = up.await;
+        if let Ok(s) = Arc::try_unwrap(s) {
+            s.close().await;
+        }
+    }
+    let s = session(&srv.addr(), me.clone(), mine.clone()).await;
+    let mut list = parked(&s).await;
+    for _ in 0..600 {
+        if list.first().is_some_and(|p| p.running == 0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        list = parked(&s).await;
+    }
+    assert_eq!(list.len(), 1, "the stopped upload is listed");
+    let p = &list[0];
+    assert_eq!((p.job_id, p.running, p.shape), (job, 0, shape));
+    assert_eq!(p.root, root.to_str().unwrap());
+    assert_eq!((p.files_total, p.bytes_total), (files, total));
+    assert!(p.bytes_done > 0 && p.bytes_done < total && p.files_done < files);
+    assert_eq!(p.staged & 1, 1);
+    let so = session(&srv.addr(), other, others).await;
+    assert!(parked(&so).await.is_empty(), "another device sees it");
+    match ava1::parked::discard(&so, job).await {
+        Err(ava1::Ava1Error::Refused { code, .. }) => assert_eq!(code, gen::ERR_UNKNOWN_JOB),
+        other => panic!("another device's discard: {other:?}"),
+    }
+    srv.knob("discard_delay_ms", 700);
+    let gone = async {
+        for _ in 0..100 {
+            match ava1::parked::discard(&s, job).await {
+                Ok(()) => return,
+                Err(ava1::Ava1Error::Refused { code, .. }) if code == gen::ERR_BUSY => {
+                    tokio::time::sleep(Duration::from_millis(50)).await
+                }
+                Err(e) => panic!("discard: {e}"),
+            }
+        }
+        panic!("the discard stays busy");
+    };
+    let meanwhile = async {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let root_s = root.to_str().unwrap().to_string();
+        let (r, _) = send_once(&so, [0x33; 16], walk(&src), &src, |o| o.root = root_s, None).await;
+        match r {
+            Err(SendError::Refused { status, message }) => (status, message),
+            r => panic!("let in while the files go: {:?}", r.map(|r| r.status)),
+        }
+    };
+    let ((), (status, message)) = tokio::join!(gone, meanwhile);
+    srv.knob("discard_delay_ms", 0);
+    srv.knob("journal_open_mode", 0);
+    assert_eq!(status, gen::ERR_BUSY);
+    assert!(
+        message.starts_with("another transfer is writing"),
+        "{message:?}"
+    );
+    assert!(parked(&s).await.is_empty());
+    assert!(!root.exists() && !d.join("dest.ava-part").exists());
+}

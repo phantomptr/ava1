@@ -30,6 +30,7 @@
 #include "ava1_job.h"
 #include "ava1_pairlimit.h"
 #include "ava1_journal.h"
+#include "ava1_parked.h"
 #include "ava1_manifest.h"
 #include "ava1_ranges.h"
 #include "ava1_send.h"
@@ -2648,6 +2649,7 @@ int ava1_test_data_knob(const char *name, uint32_t v) {
     }
     else if (!strcmp(name, "copy_walk_delay_ms")) __atomic_store_n(&ava1_copy_test_walk_delay_ms, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "journal_open_mode")) __atomic_store_n(&ava1_jnl_test_open_mode, (int)v, __ATOMIC_SEQ_CST);
+    else if (!strcmp(name, "discard_delay_ms")) __atomic_store_n(&ava1_parked_test_discard_delay_ms, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "renamed_delay_ms")) {
         __atomic_store_n(&g_renamed_ms, v, __ATOMIC_SEQ_CST);
         if (v) ava1_apply_hook = t_hook; /* before the job starts; off again when the server stops */

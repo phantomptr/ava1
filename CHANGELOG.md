@@ -5,7 +5,8 @@ see [README](README.md#versions).
 
 ## 1.0.33
 
-A copy or move on the console that is cancelled in its last moment now says what happened. Only the C library changes;
+A copy or move on the console that is cancelled in its last moment now says what happened, and two small fixes for
+unfinished uploads. Only the C library changes;
 the wire format and the journal are unchanged.
 
 - When every file already had its final name, a cancel was still accepted: the answer was "cancelled", and the whole copy
@@ -13,6 +14,10 @@ the wire format and the journal are unchanged.
   that moment and ends as done, and a move deletes its source as usual.
 - A cancel before that works as before: nothing unfinished stays, and a file that was to be replaced is still the old one.
 - Cancelling a copy that is already done no longer makes the console forget it. Its status still says done.
+- An unfinished upload is also listed (`job.parked`) and can be discarded while the console still has its files open.
+  On a Switch it was missing from the list until then.
+- While an unfinished upload is being discarded, a new one to the same place is answered "busy". Before, it could lose its
+  still empty folder to that.
 - For applications: after `job.cancel`, ask `job.status` until the job is unknown (cancelled) or has ended.
 
 ## 1.0.32
