@@ -134,6 +134,51 @@ fn a_symlink_cycle_fails_the_c_follow_walk_and_rust() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
+/// A link is opened by the path it leads to, however long that path is (Linux: up to 4095 bytes).
+#[cfg(target_os = "linux")]
+#[test]
+fn c_opens_a_file_behind_a_link_to_a_long_path() {
+    use std::ffi::{c_char, c_int, CString};
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    extern "C" {
+        fn ava1_open_read_safe(
+            path: *const c_char,
+            deny: Option<extern "C" fn(*const c_char) -> c_int>,
+        ) -> c_int;
+    }
+    extern "C" fn refuse(_: *const c_char) -> c_int {
+        1
+    }
+    let d = TempDir::new(format!("ava1-longlink-{}", std::process::id()));
+    std::fs::create_dir_all(&*d).unwrap();
+    for (name, levels) in [("short", 1), ("long", 18)] {
+        let mut deep = d.join(name);
+        for _ in 0..levels {
+            deep.push("x".repeat(200));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        deep.push("f");
+        std::fs::write(&deep, name).unwrap();
+        let link = d.join(format!("{name}-link"));
+        symlink(&deep, &link).unwrap();
+        let c = CString::new(link.as_os_str().as_bytes()).unwrap();
+        let fd = unsafe { ava1_open_read_safe(c.as_ptr(), None) };
+        assert!(fd >= 0, "{name}: {fd}");
+        let mut got = String::new();
+        unsafe { std::fs::File::from_raw_fd(fd) }
+            .read_to_string(&mut got)
+            .unwrap();
+        assert_eq!(got, name);
+        let rc = unsafe { ava1_open_read_safe(c.as_ptr(), Some(refuse)) };
+        assert_eq!(rc, -13, "{name}: refused by the policy (EACCES)");
+    }
+    symlink(d.join("nowhere"), d.join("dead")).unwrap();
+    let c = CString::new(d.join("dead").as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { ava1_open_read_safe(c.as_ptr(), None) }, -2);
+}
+
 #[test]
 fn c_threads_start_with_their_own_stack() {
     // Not a smoke test: the C side reports the stack it actually ran on and fails unless

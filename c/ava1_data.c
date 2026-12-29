@@ -1034,7 +1034,8 @@ static int root_in_use(const uint8_t id[16], const char *root) {
     for (i = 0; i < q.n; i++) {
         pthread_mutex_lock(&q.hit[i]->mu);
         /* A finished move still deletes its source: what is written there now would go with it. */
-        busy |= (!q.hit[i]->finished && !q.hit[i]->stopping) ||
+        /* A cancelled upload still has its files open until its threads have ended. */
+        busy |= (!q.hit[i]->finished && (!q.hit[i]->stopping || q.hit[i]->kind == AVA1_JOB_UPLOAD)) ||
                 (q.hit[i]->kind == AVA1_JOB_COPY && !q.hit[i]->copy_cleared && /* what it left is being removed */
                  (q.hit[i]->discard_parts || (q.hit[i]->finished && q.hit[i]->final_status != AVA1_STATUS_OK))) ||
                 (q.hit[i]->finished && q.hit[i]->copy_move && !q.hit[i]->copy_delete_done);

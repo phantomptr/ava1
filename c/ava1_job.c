@@ -20,7 +20,8 @@ static struct {
      * journal closed): a create of the same id must not touch the job's directory until
      * the destroy finished. Cleared when the job's last reference is dropped. */
     uint8_t retiring[2 * AVA1_MAX_JOBS][16];
-    char *retiring_root[2 * AVA1_MAX_JOBS]; /* a cancelled copy's destination, which its destroy still clears; or NULL */
+    /* Its destination while its destroy still has files open there (an upload) or clears it (a cancelled copy); or NULL */
+    char *retiring_root[2 * AVA1_MAX_JOBS];
     unsigned retiring_n;
 } T = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
@@ -34,7 +35,7 @@ static void retiring_add(const ava1_job_t *j) {
      * AVA1_MAX_JOBS ids are retiring (an eviction included, see there), and at most
      * AVA1_MAX_JOBS jobs are listed, so at most 2 * AVA1_MAX_JOBS - 1 ids ever retire at once. */
     if (T.retiring_n < 2 * AVA1_MAX_JOBS) {
-        T.retiring_root[T.retiring_n] = j->discard_parts ? strdup(j->root) : NULL;
+        T.retiring_root[T.retiring_n] = (j->discard_parts || j->kind == AVA1_JOB_UPLOAD) && j->root[0] ? strdup(j->root) : NULL;
         memcpy(T.retiring[T.retiring_n++], id, 16);
     }
 }
@@ -49,6 +50,20 @@ static void retiring_clear(const uint8_t id[16]) {
             memcpy(T.retiring[i], T.retiring[T.retiring_n], 16);
             return;
         }
+}
+
+int ava1_job_root_of(const uint8_t id[16], char *out, size_t cap) {
+    const char *root = NULL;
+    unsigned i;
+    int n = 0;
+    pthread_mutex_lock(&T.mu);
+    for (i = 0; !root && i < AVA1_MAX_JOBS; i++)
+        if (T.jobs[i] && memcmp(T.jobs[i]->id, id, 16) == 0) root = T.jobs[i]->root;
+    for (i = 0; !root && i < T.retiring_n; i++)
+        if (memcmp(T.retiring[i], id, 16) == 0) root = T.retiring_root[i];
+    if (root && root[0]) n = snprintf(out, cap, "%s", root);
+    pthread_mutex_unlock(&T.mu);
+    return n > 0 && (size_t)n < cap;
 }
 
 int ava1_job_root_retiring(const char *root) {

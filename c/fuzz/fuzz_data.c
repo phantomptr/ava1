@@ -12,12 +12,21 @@
 
 #include "ava1_frame.h"
 #include "ava1_gen.h"
+#include "ava1_job.h"
 #include "ava1_journal.h"
 #include "ava1_manifest.h"
 #include "ava1_ranges.h"
 #include "ava1_wire.h"
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
+
+/* The journal asks the job table (ava1_job.c, not built here) for the folder of a job that is open: there is none. */
+int ava1_job_root_of(const uint8_t id[16], char *out, size_t cap) {
+    (void)id;
+    (void)out;
+    (void)cap;
+    return 0;
+}
 
 static int visit(void *ctx, uint8_t kind, const uint8_t *body, size_t len) {
     ava1_jnl_batch_t b;

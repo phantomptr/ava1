@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +11,10 @@
 
 #include "ava1_wire.h"
 #include "blake3.h"
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
 int ava1_path_ok(const uint8_t *p, size_t n) {
     size_t i, start = 0;
@@ -379,14 +384,16 @@ int ava1_mstore_walk_ex(ava1_mstore_t *m, const char *root, unsigned flags) {
 int ava1_mstore_walk(ava1_mstore_t *m, const char *root) { return ava1_mstore_walk_ex(m, root, 0); }
 
 int ava1_open_read_safe(const char *path, int (*deny)(const char *abs)) {
-    char res[AVA1_MAX_PATH + 600];
+    char *res; /* on the heap: realpath() may write PATH_MAX bytes, and a job's threads have small stacks */
     int fd = open(path, O_RDONLY | O_NOFOLLOW);
     if (fd >= 0) return fd;
     if (errno != ELOOP && errno != EMLINK) return -errno; /* FreeBSD says EMLINK for O_NOFOLLOW on a link */
-    if (!realpath(path, res)) return -errno;
-    if (deny && deny(res)) return -EACCES;
-    fd = open(res, O_RDONLY | O_NOFOLLOW);
-    return fd >= 0 ? fd : -errno;
+    if (!(res = malloc(PATH_MAX))) return -ENOMEM;
+    if (!realpath(path, res)) fd = -errno;
+    else if (deny && deny(res)) fd = -EACCES;
+    else if ((fd = open(res, O_RDONLY | O_NOFOLLOW)) < 0) fd = -errno;
+    free(res);
+    return fd;
 }
 
 int ava1_mstore_single(ava1_mstore_t *m, const char *file) {
