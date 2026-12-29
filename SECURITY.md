@@ -48,6 +48,8 @@ By design or not yet closed:
 - A receiver refuses a destination whose folders lead through a symlink, but checks them just before it
   opens the file, not in one step. A program on the receiving device that can already write to the
   destination could swap a folder for a link in between.
+  The same goes for removing unfinished files and for a move deleting its source: each path is checked,
+  then deleted.
 - A node that says it already trusts a device the client does not know shows no code.
   `Session::confirm_pairing` refuses it; `Session::confirm_trusted` accepts it on the caller's word.
 
