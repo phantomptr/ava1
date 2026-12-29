@@ -837,6 +837,10 @@ int ava1_recv_resume(ava1_job_t *j, const uint8_t hash[32], uint64_t gen) {
 
 void ava1_recv_cancel(ava1_job_t *j) {
     pthread_mutex_lock(&j->mu);
+    if (ava1_apply_too_late(j)) { /* it stays listed: its status says done, once it is */
+        pthread_mutex_unlock(&j->mu);
+        return;
+    }
     j->stopping = 1;
     if (j->kind == AVA1_JOB_COPY) j->discard_parts = 2; /* it is not taken up again: what is unfinished goes */
     pthread_cond_broadcast(&j->cv);

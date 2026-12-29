@@ -1162,12 +1162,17 @@ in both modes. The node-local copy/move mode skips directory symlinks: the copy 
 a namespace it must not be able to be led out of by the source tree. Both are contracts, not
 bugs; the sender's descend behaviour is not normative for the copy path.
 
+A cancel can come too late: from the moment the last of a copy's files gets its final name (a new folder: its rename to
+`<dest>`), `job.cancel` is answered `STATUS_OK` but changes nothing. The job stays listed and ends as it would have:
+`state` 1, after a move has deleted its source, or 2 when that last step fails. So a caller that cancels a copy asks
+`job.status` until it is `ERR_UNKNOWN_JOB` (cancelled) or an end.
+
 A copy (`job.copy`) is a receiver job whose sender is the in-process reader, so this section
 applies to it unchanged. The job is owned by the peer key that issued it: `job.status` and
 `job.cancel` from another key answer `ERR_UNKNOWN_JOB`. A `job.copy` for an id the node already
 lists, from the same owner with the same parameters, answers with that job's `Status` instead of
 starting a second one — which makes re-issuing after a lost connection safe; a failed job is retired
-and restarted by a re-issue. `job.cancel` stops a job and unlists it, so a
+and restarted by a re-issue. `job.cancel` stops a job that is not done and unlists it, so a
 caller never cancels a job whose terminal status it still needs. A copy that is cancelled or fails before
 its files are in their place leaves nothing unfinished: of a new folder the whole `<dest>.ava-part`, the empty
 folder that held its place (one with something in it stays) and the job directory go; of a single file, or in a

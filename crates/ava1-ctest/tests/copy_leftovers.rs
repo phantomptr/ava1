@@ -815,3 +815,154 @@ async fn a_discard_that_cannot_read_the_journal_removes_nothing() {
     assert_eq!(r, gen::ERR_BUSY);
     assert_eq!(job_dirs(&d), 1);
 }
+
+/// Cancels `job` and asks until it is gone (None) or at an end, as an application does.
+async fn cancel_and_ask(s: &Session, job: [u8; 16]) -> Option<Status> {
+    assert_eq!(rpc(s, gen::METHOD_JOB_CANCEL, job).await.0, 0);
+    for _ in 0..3000 {
+        let (code, body) = rpc(s, gen::METHOD_JOB_STATUS, job).await;
+        if code == gen::ERR_UNKNOWN_JOB {
+            return None;
+        }
+        assert_eq!(code, gen::STATUS_OK);
+        let st = Status::decode(&body).unwrap();
+        if st.state.unwrap_or(0) != 0 {
+            return Some(st);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("no end");
+}
+
+/// Everything has its final name and the drive is still busy with it: a cancel comes too late, and the copy says done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_after_the_last_file_is_in_its_place_ends_as_done() {
+    // name, source is a folder, its size in files of 64 KiB (0: one large file), the destination is there before
+    let cases = [
+        ("large file", false, 0, false),
+        ("large file replaced", false, 0, true),
+        ("small file", false, 1, false),
+        ("new folder", true, 30, false),
+        ("into a folder", true, 30, true),
+    ];
+    for (k, (name, folder, small, there)) in cases.into_iter().enumerate() {
+        for mv in [false, true] {
+            let d = dir(&format!("left-late-{k}-{mv}"));
+            let (src, dest, kept) = (d.join("usb/s"), d.join("data/s"), d.join("kept"));
+            for p in [&src, &dest, &kept] {
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            }
+            if folder {
+                std::fs::create_dir_all(&src).unwrap();
+                std::fs::create_dir_all(&kept).unwrap();
+                for i in 0..small {
+                    std::fs::write(src.join(format!("f{i}")), bytes(i, 65_536)).unwrap();
+                }
+                std::fs::write(src.join("large"), bytes(9, 2 << 20)).unwrap();
+                copy_of(&src, &kept);
+                if there {
+                    std::fs::create_dir_all(&dest).unwrap();
+                }
+            } else {
+                let n = if small == 0 { 2 << 20 } else { 65_536 };
+                std::fs::write(&src, bytes(5, n)).unwrap();
+                std::fs::copy(&src, &kept).unwrap();
+                if there {
+                    std::fs::write(&dest, b"the old one").unwrap();
+                }
+            }
+            let (me, mine) = paired_client(&d.join("peers"));
+            let srv = server(&d, 300_000);
+            srv.knob("renamed_delay_ms", 400);
+            let s = connect(&srv.addr(), me, mine, "rust", calm())
+                .await
+                .unwrap();
+            let mut flags = if folder { 0 } else { gen::JF_SINGLE_FILE };
+            if there {
+                flags |= gen::JF_OVERWRITE;
+            }
+            if mv {
+                flags |= gen::JF_MOVE;
+            }
+            assert_eq!(start(&s, [90; 16], &src, &dest, flags).await, 0, "{name}");
+            until("everything has its name", || {
+                if folder {
+                    dest.join("large").exists()
+                        && (0..small).all(|i| {
+                            std::fs::metadata(dest.join(format!("f{i}")))
+                                .is_ok_and(|m| m.len() == 65_536)
+                        })
+                } else {
+                    let whole = std::fs::metadata(&kept).unwrap().len();
+                    std::fs::metadata(&dest).is_ok_and(|m| m.len() == whole)
+                }
+            })
+            .await;
+            let early = status(&s, [90; 16]).await.state;
+            let end = cancel_and_ask(&s, [90; 16]).await;
+            srv.knob("renamed_delay_ms", 0);
+            assert_eq!(early, Some(0), "{name}: it had ended before the cancel");
+            let end =
+                end.unwrap_or_else(|| panic!("{name} (move {mv}): cancelled, and it is there"));
+            assert_eq!(end.state, Some(1), "{name} (move {mv}): {:?}", end.current);
+            if folder {
+                assert!(same_tree(&kept, &dest), "{name}");
+            } else {
+                assert_eq!(std::fs::read(&kept).unwrap(), std::fs::read(&dest).unwrap());
+            }
+            assert_eq!(src.exists(), !mv, "{name}: the source");
+        }
+    }
+}
+
+/// A moment earlier, with every byte there but not the name, a cancel counts: nothing is put in place, nothing is left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_just_before_the_file_gets_its_name_leaves_the_old_one() {
+    let d = dir("left-just-before");
+    let (src, dest) = (d.join("usb/s"), d.join("data/s"));
+    std::fs::create_dir_all(d.join("usb")).unwrap();
+    std::fs::create_dir_all(d.join("data")).unwrap();
+    std::fs::write(&src, bytes(5, 2 << 20)).unwrap();
+    std::fs::write(&dest, b"the old one").unwrap();
+    let (me, mine) = paired_client(&d.join("peers"));
+    let srv = server(&d, 0);
+    srv.knob("verified_delay_ms", 700);
+    let s = connect(&srv.addr(), me, mine, "rust", calm())
+        .await
+        .unwrap();
+    let flags = gen::JF_SINGLE_FILE | gen::JF_OVERWRITE | gen::JF_MOVE;
+    assert_eq!(start(&s, [91; 16], &src, &dest, flags).await, 0);
+    for _ in 0..2000 {
+        if status(&s, [91; 16]).await.bytes_durable == 2 << 20 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let end = cancel_and_ask(&s, [91; 16]).await;
+    srv.knob("verified_delay_ms", 0);
+    assert!(end.is_none(), "it went on: {end:?}");
+    until("nothing of it is left", || {
+        !part_of(&dest).exists() && job_dirs(&d) == 0
+    })
+    .await;
+    assert_eq!(std::fs::read(&dest).unwrap(), b"the old one");
+    assert_eq!(std::fs::read(&src).unwrap(), bytes(5, 2 << 20));
+}
+
+/// A finished copy stays finished: cancelling it later neither forgets it nor touches what it made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_of_a_finished_copy_still_says_done() {
+    let d = dir("left-finished");
+    let (src, dest) = (d.join("usb/g"), d.join("data/g"));
+    source(&src, 20, 0);
+    let (me, mine) = paired_client(&d.join("peers"));
+    let srv = server(&d, 0);
+    let s = connect(&srv.addr(), me, mine, "rust", calm())
+        .await
+        .unwrap();
+    assert_eq!(start(&s, [92; 16], &src, &dest, 0).await, 0);
+    assert_eq!(ended(&s, [92; 16]).await.state, Some(1));
+    let end = cancel_and_ask(&s, [92; 16]).await;
+    assert_eq!(end.expect("forgotten").state, Some(1));
+    assert!(same_tree(&src, &dest));
+}

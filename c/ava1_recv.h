@@ -27,6 +27,6 @@ ava1_job_t *ava1_recv_open(const ava1_recv_spec_t *s, ava1_job_open_ack_t *ack, 
 int ava1_recv_page(ava1_job_t *j, const ava1_manifest_page_t *p, uint64_t gen); /* reader thread; cheap */
 int ava1_recv_end(ava1_job_t *j, const ava1_manifest_end_t *e, uint64_t gen);   /* queues prepare + map */
 int ava1_recv_resume(ava1_job_t *j, const uint8_t hash[32], uint64_t gen);      /* queues the fast-path map */
-void ava1_recv_cancel(ava1_job_t *j);                             /* stop; the journal stays */
+void ava1_recv_cancel(ava1_job_t *j);                             /* stop; the journal stays. A copy whose files are in their place goes on */
 
 #endif

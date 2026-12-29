@@ -3,6 +3,18 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## 1.0.33
+
+A copy or move on the console that is cancelled in its last moment now says what happened. Only the C library changes;
+the wire format and the journal are unchanged.
+
+- When every file already had its final name, a cancel was still accepted: the answer was "cancelled", and the whole copy
+  lay at its destination. On a slow USB drive that was easy to hit. Now such a cancel comes too late: the copy goes on for
+  that moment and ends as done, and a move deletes its source as usual.
+- A cancel before that works as before: nothing unfinished stays, and a file that was to be replaced is still the old one.
+- Cancelling a copy that is already done no longer makes the console forget it. Its status still says done.
+- For applications: after `job.cancel`, ask `job.status` until the job is unknown (cancelled) or has ended.
+
 ## 1.0.32
 
 Two fixes in the C library. The Rust code, the wire format and the journal are unchanged.

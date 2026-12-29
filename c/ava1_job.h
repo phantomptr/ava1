@@ -151,6 +151,10 @@ struct ava1_job {
     _Atomic int copy_delete_done;             /* status stays running until source deletion finishes */
     _Atomic int copy_cleared;                 /* nothing unfinished of an ended copy is left (or it reached its place) */
     _Atomic int copy_told;                    /* its threads do not end: the failure is reported before the clean-up */
+    /* Under mu. Files that have (or are just getting) their final name and are not in files_done yet, and whether every
+     * file of a copy has: then a cancel comes too late and the copy ends as done (SPEC.md §15.5). */
+    uint32_t names_n;
+    int copy_late;
     dev_t base_dev;                 /* the drive `base` was made on (0: not yet) */
     int landed;                     /* what the job made is in its place: never to be cleared (job thread) */
     ava1_mstore_t m;                /* the manifest; file ids index everything below */
