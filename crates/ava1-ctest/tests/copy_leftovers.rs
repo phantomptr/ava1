@@ -663,3 +663,155 @@ async fn a_new_job_waits_for_an_unfinished_upload_to_the_same_place() {
     assert_eq!(ended(&s, [71; 16]).await.state, Some(1));
     assert!(same_tree(&src, &dest));
 }
+
+/// A new upload to `dest` with its own job id: the refusal's status and words, or None when it was let in.
+async fn refused_upload(
+    s: &Session,
+    job: [u8; 16],
+    src: &Path,
+    dest: &Path,
+) -> Option<(u16, String)> {
+    let from = Arc::new(ava1::source::LocalSource::new(src.to_path_buf()));
+    let m = Arc::new(ava1::manifest::walk(&*from, &|_: &str| false).unwrap());
+    let opts = ava1::send::SendOptions::upload(dest.to_str().unwrap());
+    let mut link = s.job(job);
+    match ava1::send::send_job(&mut link, m, from, opts).await {
+        Err(ava1::send::SendError::Refused { status, message }) => Some((status, message)),
+        Ok(_) => None,
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// Every journal is unreadable for the moment (open elsewhere, no descriptor left): a new job must not take that for
+/// "nobody has files there". Once it can be read, the answer is the one with the known words.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_journal_that_cannot_be_read_now_is_not_nobody() {
+    use ava1::manifest::{Entry, Manifest};
+    let d = dir("left-unread");
+    let (src, dest) = (d.join("usb/g"), d.join("data/g"));
+    source(&src, 40, 0);
+    std::fs::create_dir_all(d.join("data")).unwrap();
+    let body = b"of the upload".to_vec();
+    {
+        let up = CRecv::open(&d.join("jobs"), &dest, 0, gen::POLICY_REPLACE, 0);
+        let entry = |path: &str| Entry {
+            kind: gen::ENTRY_FILE,
+            mode: 0o644,
+            size: body.len() as u64,
+            mtime: 1_700_000_000,
+            path: path.into(),
+            root: None,
+        };
+        up.manifest(&Manifest {
+            entries: vec![entry("a-uploaded"), entry("b-still-to-come")],
+        });
+        up.wait_event("map status=0", 5000);
+        up.record(0, &body, *blake3::hash(&body).as_bytes());
+        up.wait_event("durable", 10_000);
+    }
+    std::fs::remove_dir(&dest).unwrap();
+    let (me, mine) = paired_client(&d.join("peers"));
+    let srv = server(&d, 0);
+    let s = connect(&srv.addr(), me, mine, "rust", calm())
+        .await
+        .unwrap();
+    srv.knob("journal_open_mode", 2);
+    let upload = refused_upload(&s, [81; 16], &src, &dest).await;
+    let copy = start(&s, [82; 16], &src, &dest, 0).await;
+    drop((s, srv)); // the clean-up takes the C server's lock
+    let collected = jobs_gc(&d.join("jobs"), 3 * 86_400, 86_400);
+    let (me, mine) = paired_client(&d.join("peers"));
+    let srv = server(&d, 0);
+    srv.knob("journal_open_mode", 0);
+    let s = connect(&srv.addr(), me, mine, "rust", calm())
+        .await
+        .unwrap();
+    let kept = std::fs::read(part_of(&dest).join("a-uploaded"));
+    let (code, why) = upload.expect("the upload was let in");
+    assert_eq!(code, gen::ERR_BUSY, "{why:?}");
+    assert_eq!(copy, gen::ERR_BUSY, "the copy was let in");
+    assert_eq!(collected, 0, "collected without knowing its folder");
+    assert_eq!(kept.unwrap(), body, "the upload lost what it had");
+    let (code, why) = refused_upload(&s, [83; 16], &src, &dest).await.unwrap();
+    assert_eq!(code, gen::ERR_BUSY);
+    assert!(
+        why.starts_with("an unfinished upload still has files there"),
+        "{why:?}"
+    );
+}
+
+/// An upload is cancelled, its empty `dest` deleted and another one sent there at once, on a device that cannot
+/// open a journal that is still open for writing (a Switch). The first one's files stay its own at every moment.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn another_upload_right_behind_a_cancelled_one_never_gets_its_folder() {
+    let d = dir("left-closing");
+    let (one, two, dest) = (d.join("usb/one"), d.join("usb/two"), d.join("data/g"));
+    source(&one, 600, 1);
+    std::fs::create_dir_all(&two).unwrap();
+    std::fs::write(two.join("of-two"), b"two").unwrap();
+    std::fs::create_dir_all(d.join("data")).unwrap();
+    let (me, mine) = paired_client(&d.join("peers"));
+    // Slow syncs: a cancelled job needs a while to close its files.
+    let srv = server(&d, 60_000);
+    let s = Arc::new(
+        connect(&srv.addr(), me, mine, "rust", calm())
+            .await
+            .unwrap(),
+    );
+    srv.knob("journal_open_mode", 1);
+    let up = {
+        let (s, one, dest) = (s.clone(), one.clone(), dest.clone());
+        tokio::spawn(async move {
+            let from = Arc::new(ava1::source::LocalSource::new(one));
+            let m = Arc::new(ava1::manifest::walk(&*from, &|_: &str| false).unwrap());
+            let opts = ava1::send::SendOptions::upload(dest.to_str().unwrap());
+            let mut link = s.job([84; 16]);
+            let _ = ava1::send::send_job(&mut link, m, from, opts).await;
+        })
+    };
+    let journal = d.join("jobs").join("54".repeat(16)).join("journal");
+    until("it writes", || {
+        journal.exists() && part_of(&dest).join("d00").exists()
+    })
+    .await;
+    assert_eq!(rpc(&s, gen::METHOD_JOB_CANCEL, [84; 16]).await.0, 0);
+    up.abort();
+    let _ = std::fs::remove_dir(&dest);
+    let mut last = String::new();
+    for i in 0..400u16 {
+        let mut id = [85; 16];
+        id[..2].copy_from_slice(&i.to_le_bytes());
+        let r = refused_upload(&s, id, &two, &dest).await;
+        assert!(!part_of(&dest).join("of-two").exists() && !dest.join("of-two").exists());
+        let (code, why) = r.expect("the second upload was let in");
+        assert_eq!(code, gen::ERR_BUSY, "{why:?}");
+        last = why;
+        if last.starts_with("an unfinished upload") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    srv.knob("journal_open_mode", 0);
+    assert!(last.starts_with("an unfinished upload"), "{last:?}");
+    assert!(journal.exists() && part_of(&dest).join("d00").exists());
+}
+
+/// `job.discard` of an upload whose journal cannot be read now: "busy", never "unknown", and nothing is removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_discard_that_cannot_read_the_journal_removes_nothing() {
+    let d = dir("left-discard");
+    let id = "56".repeat(16);
+    std::fs::create_dir_all(d.join("jobs").join(&id)).unwrap();
+    std::fs::write(d.join("jobs").join(&id).join("journal"), b"x").unwrap();
+    let (me, mine) = paired_client(&d.join("peers"));
+    let srv = server(&d, 0);
+    let s = connect(&srv.addr(), me, mine, "rust", calm())
+        .await
+        .unwrap();
+    srv.knob("journal_open_mode", 2);
+    let r = rpc(&s, gen::METHOD_JOB_DISCARD, [0x56; 16]).await.0;
+    srv.knob("journal_open_mode", 0);
+    assert_eq!(r, gen::ERR_BUSY);
+    assert_eq!(job_dirs(&d), 1);
+}

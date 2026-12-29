@@ -272,9 +272,10 @@ static int cand_newest_first(const void *a, const void *b) {
     return memcmp(x->id, y->id, 16);
 }
 
-/* The directory's JnlOpen, when the job is an upload the caller opened. */
+/* The directory's JnlOpen, when the job is an upload the caller opened: 1, 0, or AVA1_JNL_LATER. */
 static int peek_mine(const char *dir, const uint8_t peer[32], uint8_t *buf, size_t cap, ava1_jnl_open_t *o) {
-    if (ava1_jnl_peek_open(dir, buf, cap, o) != 0) return 0;
+    int rc = ava1_jnl_peek_open(dir, buf, cap, o);
+    if (rc != 0) return rc == AVA1_JNL_LATER ? rc : 0;
     return o->kind == AVA1_JOB_UPLOAD && o->has_owner && memcmp(o->owner, peer, 32) == 0 && o->root_len > 0 &&
            o->root_len <= AVA1_MAX_PATH;
 }
@@ -330,7 +331,7 @@ int ava1_parked_list(const uint8_t peer[32], const uint8_t *body, uint32_t len, 
         end_t e;
         if (parse_id(de->d_name, id) != 0) continue;
         snprintf(dir, DIR_CAP, "%s/%s", cfg->jobs_dir, de->d_name);
-        if (!peek_mine(dir, peer, ob, AVA1_MAX_PATH + 256, &o)) continue;
+        if (peek_mine(dir, peer, ob, AVA1_MAX_PATH + 256, &o) != 1) continue;
         if (!(jb = read_journal(dir, &jn))) continue;
         memset(&e, 0, sizeof e);
         each_record(jb, jn, end_visit, &e);
@@ -365,7 +366,7 @@ int ava1_parked_list(const uint8_t peer[32], const uint8_t *body, uint32_t len, 
         size_t jn = 0;
         ava1_job_dir(cfg->jobs_dir, c[k].id, dir, DIR_CAP);
         /* Read again: the directory may have gone or changed since the walk. */
-        if (!peek_mine(dir, peer, ob, AVA1_MAX_PATH + 256, &o) || !(jb = read_journal(dir, &jn))) continue;
+        if (peek_mine(dir, peer, ob, AVA1_MAX_PATH + 256, &o) != 1 || !(jb = read_journal(dir, &jn))) continue;
         memset(&pj, 0, sizeof pj);
         memcpy(pj.job_id, c[k].id, 16);
         pj.flags = o.flags;
@@ -433,7 +434,7 @@ int ava1_parked_discard(const uint8_t peer[32], const uint8_t *body, uint32_t le
     static const uint8_t no_owner[32]; /* like recovery's: a JobOpen for it is answered BUSY */
     uint8_t *ob;
     char *dir, *root, *part;
-    int rc = AVA1_STATUS_OK;
+    int rc = AVA1_STATUS_OK, mine, staged, shared = 0;
     (void)out;
     (void)cap;
     *out_len = 0;
@@ -449,8 +450,14 @@ int ava1_parked_discard(const uint8_t peer[32], const uint8_t *body, uint32_t le
     }
     ava1_job_dir(cfg->jobs_dir, r.job_id, dir, DIR_CAP);
     /* Only the caller's own upload, as job.parked listed it: another key is told nothing more. */
-    if (!peek_mine(dir, peer, ob, AVA1_MAX_PATH + 256, &o)) {
-        rc = AVA1_ERR_UNKNOWN_JOB;
+    mine = peek_mine(dir, peer, ob, AVA1_MAX_PATH + 256, &o);
+    if (mine == AVA1_JNL_LATER && (j = ava1_job_find(r.job_id)) != NULL) {
+        /* Parked in the table, its journal may be open: this caller's own is closed first, then read. */
+        if (memcmp(j->owner, peer, 32) != 0) ava1_job_put(j);
+        else if (ava1_job_retire_parked(j) == 0) mine = peek_mine(dir, peer, ob, AVA1_MAX_PATH + 256, &o);
+    }
+    if (mine != 1) {
+        rc = mine == AVA1_JNL_LATER ? AVA1_ERR_BUSY : AVA1_ERR_UNKNOWN_JOB;
         goto out;
     }
     memcpy(root, o.root, o.root_len);
@@ -475,9 +482,17 @@ int ava1_parked_discard(const uint8_t peer[32], const uint8_t *body, uint32_t le
         uint32_t ms = __atomic_load_n(&ava1_parked_test_discard_delay_ms, __ATOMIC_RELAXED);
         if (ms) ava1_platform_sleep_ms(ms);
     }
-    if (ava1_staged_part_of(dir, part, AVA1_MAX_PATH + 16)) {
+    staged = ava1_staged_part_of(dir, part, AVA1_MAX_PATH + 16);
+    if (staged == 1) {
         const char *self = strrchr(dir, '/');
-        if (!ava1_part_shared(cfg->jobs_dir, self ? self + 1 : dir, part)) (void)ava1_rm_tree(part);
+        shared = ava1_part_shared(cfg->jobs_dir, self ? self + 1 : dir, part);
+    }
+    if (staged == AVA1_JNL_LATER || shared == AVA1_JNL_LATER) {
+        rc = AVA1_ERR_BUSY; /* with its journal gone nothing would ever remove the folder */
+        goto out;
+    }
+    if (staged) {
+        if (!shared) (void)ava1_rm_tree(part);
         if (o.staged & AVA1_STAGED_HELD) (void)rmdir(root); /* our empty lock folder; a non-empty one stays */
     } else if (o.flags & AVA1_JF_SINGLE_FILE) {
         struct stat st;

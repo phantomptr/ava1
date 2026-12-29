@@ -47,8 +47,9 @@ typedef int (*ava1_jnl_visit_fn)(void *ctx, uint8_t kind, const uint8_t *body, s
 
 int ava1_jnl_create(ava1_jnl_t *j, const char *dir, const ava1_jnl_open_t *o);
 int ava1_jnl_open(ava1_jnl_t *j, const char *dir, ava1_jnl_visit_fn visit, void *ctx);
-/* Reads the journal's first record (its JnlOpen) without touching the file: 0, or -1 when
- * there is no intact Open. `o->root` points into `buf`. */
+/* Reads the journal's first record (its JnlOpen) without touching the file: 0, -1 when there is no intact Open, or
+ * AVA1_JNL_LATER when it cannot be read now: it may well name a job. `o->root` points into `buf`. */
+#define AVA1_JNL_LATER (-2)
 int ava1_jnl_peek_open(const char *dir, uint8_t *buf, size_t cap, ava1_jnl_open_t *o);
 int ava1_jnl_append(ava1_jnl_t *j, uint8_t kind, const uint8_t *body, size_t len); /* + fsync */
 /* Rewrites the journal as Open ‖ Snapshot ‖ Done. The snapshot carries no terminal
@@ -64,15 +65,22 @@ int ava1_jobs_gc(const char *jobs_dir, int64_t now_unix, int64_t max_age_s);
 /* Removes a file, or a folder and everything in it (symlinks are removed, never followed; what is mounted
  * inside is not entered, so it and the folders above it stay). 0 or -errno. */
 int ava1_rm_tree(const char *p);
-/* The staged destination (`<root>.ava-part`) an upload job directory writes into: 1, or 0 when it is not a
- * staged upload or its journal cannot be read. */
+/* An errno that says "not now", not "there is none": the file is open elsewhere (a Switch refuses to open a file
+ * that is open for writing, even for the same program), or no descriptor or memory is left. */
+int ava1_try_later(int e);
+/* The staged destination (`<root>.ava-part`) an upload job directory writes into: 1, 0 when it is not a staged
+ * upload or has no usable journal, or AVA1_JNL_LATER. */
 int ava1_staged_part_of(const char *job_dir, char *out, size_t cap);
 /* The job directory is a local copy's (job.copy): its log is not the only copy of anything, as the source stays. */
 int ava1_job_dir_is_copy(const char *job_dir);
-/* True when a job directory of jobs_dir other than `self` (a name in it) writes into the staged `part`. */
+/* 1 when a job directory of jobs_dir other than `self` (a name in it) writes into the staged `part`, 0 when none
+ * does, or AVA1_JNL_LATER when that cannot be told now: `part` is not to be touched then either. */
 int ava1_part_shared(const char *jobs_dir, const char *self, const char *part);
 /* Tests only (0 in the payload): a nonzero value replaces the boot identity the GC strikes use. */
 extern uint64_t ava1_gc_test_boot_id;
+/* Tests only: 1, a journal that is open for writing cannot be opened to look at it, as on a Switch (Linux only);
+ * 2, no journal can. */
+extern int ava1_jnl_test_open_mode;
 void ava1_job_dir(const char *jobs_dir, const uint8_t job_id[16], char *out, size_t cap);
 
 /* The journal's length, for the receiver's compaction check: compact once it passes

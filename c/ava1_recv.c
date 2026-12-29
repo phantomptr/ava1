@@ -332,7 +332,7 @@ static int landed_before(const ava1_job_t *j, int ended_ok) {
     return any;
 }
 
-#define LOAD_UNRECOVERED (-2) /* load_from_disk: its log could not be recovered now; the directory must stay */
+#define LOAD_UNRECOVERED (-2) /* load_from_disk: it could not be read or recovered now; the directory must stay */
 
 /* Loads <dir>/manifest and replays <dir>/journal. 0 when a usable earlier job was found:
  * the journal opens for this job and root, and was written for exactly this manifest. -1 when there is none. */
@@ -343,16 +343,16 @@ static int load_from_disk(ava1_job_t *j) {
     replay_t r;
     memset(&r, 0, sizeof r);
     r.j = j;
-    if (ava1_manifest_file_read(j->dir, &blob, &len) != 0) return -1;
+    if ((rc = ava1_manifest_file_read(j->dir, &blob, &len)) != 0) return ava1_try_later(-rc) ? LOAD_UNRECOVERED : -1;
     rc = ava1_mstore_from_blob(&j->m, blob, len);
     free(blob);
     if (rc != 0 || alloc_state(j) != 0 || ava1_bits_init(&r.unswept, j->m.n) != 0) {
         replay_free(&r);
         return -1;
     }
-    if (ava1_jnl_open(&j->jnl, j->dir, replay, &r) != 0 || !r.opened) {
+    if ((rc = ava1_jnl_open(&j->jnl, j->dir, replay, &r)) != 0 || !r.opened) {
         replay_free(&r);
-        return -1;
+        return ava1_try_later(-rc) ? LOAD_UNRECOVERED : -1;
     }
     ava1_mstore_hash(&j->m, hash);
     if (memcmp(hash, j->manifest_hash, 32) != 0) { /* a crash between the two writes */
@@ -608,13 +608,14 @@ static int same_job(const ava1_jnl_open_t *o, const ava1_recv_spec_t *s) {
 }
 
 /* A new job's <root> is not there, but its .ava-part is, and an upload that can go on names it (somebody deleted
- * the empty <root> that held its place): sharing it would deliver the files of both as one folder. */
+ * the empty <root> that held its place): sharing it would deliver the files of both as one folder. 1, 0, or
+ * AVA1_JNL_LATER when another job's journal cannot be read now to know. */
 static int taken_by_upload(const ava1_job_t *j) {
     const char *self = strrchr(j->dir, '/');
     char part[AVA1_PATH_CAP];
     struct stat st;
     snprintf(part, sizeof part, "%s.ava-part", j->root);
-    return self && lstat(part, &st) == 0 && ava1_part_shared(ava1_data_cfg()->jobs_dir, self + 1, part);
+    return self && lstat(part, &st) == 0 ? ava1_part_shared(ava1_data_cfg()->jobs_dir, self + 1, part) : 0;
 }
 
 ava1_job_t *ava1_recv_open(const ava1_recv_spec_t *s, ava1_job_open_ack_t *ack, char *msg, size_t cap) {
@@ -710,7 +711,10 @@ ava1_job_t *ava1_recv_open(const ava1_recv_spec_t *s, ava1_job_open_ack_t *ack, 
         uint8_t buf[AVA1_MAX_PATH + 256];
         ava1_jnl_open_t o;
         ava1_job_dir(cfg->jobs_dir, s->id, dir, sizeof dir);
-        peeked = ava1_jnl_peek_open(dir, buf, sizeof buf, &o) == 0;
+        peeked = ava1_jnl_peek_open(dir, buf, sizeof buf, &o);
+        if (peeked == AVA1_JNL_LATER)
+            return refuse(ack, AVA1_ERR_BUSY, msg, cap, "this job's journal cannot be read right now; try again");
+        peeked = peeked == 0;
         if (peeked && !same_job(&o, s))
             return refuse(ack, AVA1_ERR_PROTOCOL, msg, cap, "this job was opened for another destination");
         peek_staged = peeked ? o.staged : 0;
@@ -751,10 +755,14 @@ ava1_job_t *ava1_recv_open(const ava1_recv_spec_t *s, ava1_job_open_ack_t *ack, 
             if (j->staged && j->dest_held && !(j->flags & AVA1_JF_SINGLE_FILE) && landed_before(j, ended_ok))
                 j->staged = j->dest_held = 0;
         } else {
+            int taken;
             j->staged = !(s->flags & AVA1_JF_SINGLE_FILE) && stat(s->root, &st) != 0;
-            if (j->staged && taken_by_upload(j)) {
+            taken = j->staged ? taken_by_upload(j) : 0;
+            if (taken) {
                 ava1_job_free_one(j->id);
                 ava1_job_put(j);
+                if (taken == AVA1_JNL_LATER)
+                    return refuse(ack, AVA1_ERR_BUSY, msg, cap, "the console is still closing another transfer; try again");
                 /* Applications know this case by its first words ("an unfinished upload still has files there"). */
                 return refuse(ack, AVA1_ERR_BUSY, msg, cap,
                               "an unfinished upload still has files there: go on with it, or discard it");

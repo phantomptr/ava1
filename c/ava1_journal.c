@@ -1,3 +1,6 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1 /* F_SETLEASE */
+#endif
 #include "ava1_journal.h"
 
 #include <dirent.h>
@@ -255,14 +258,41 @@ int ava1_jnl_open(ava1_jnl_t *j, const char *dir, ava1_jnl_visit_fn visit, void 
     return 0;
 }
 
+int ava1_try_later(int e) {
+    return e == EBUSY || e == ETXTBSY || e == EAGAIN || e == EINTR || e == EMFILE || e == ENFILE || e == ENOMEM;
+}
+
+int ava1_jnl_test_open_mode;
+
+static int open_to_look(const char *p) {
+    int mode = __atomic_load_n(&ava1_jnl_test_open_mode, __ATOMIC_RELAXED), fd;
+    if (mode == 2) {
+        errno = EBUSY;
+        return -1;
+    }
+    fd = open(p, O_RDONLY);
+#ifdef F_SETLEASE
+    if (fd >= 0 && mode == 1 && fcntl(fd, F_SETLEASE, F_RDLCK) != 0) { /* refused while a writer has it open */
+        close(fd);
+        errno = EBUSY;
+        return -1;
+    }
+#endif
+    return fd;
+}
+
 int ava1_jnl_peek_open(const char *dir, uint8_t *buf, size_t cap, ava1_jnl_open_t *o) {
     char p[600];
     ssize_t n;
     uint32_t len;
     int fd;
     path_in(dir, "journal", p, sizeof p);
-    if ((fd = open(p, O_RDONLY)) < 0) return -1;
+    if ((fd = open_to_look(p)) < 0) return ava1_try_later(errno) ? AVA1_JNL_LATER : -1;
     n = pread(fd, buf, cap, 0);
+    if (n < 0 && ava1_try_later(errno)) {
+        close(fd);
+        return AVA1_JNL_LATER;
+    }
     close(fd);
     if (n < (ssize_t)sizeof MAGIC + 8 || memcmp(buf, MAGIC, sizeof MAGIC) != 0) return -1;
     len = get32(buf + sizeof MAGIC);
@@ -499,12 +529,13 @@ static int gc_strike(const char *dir, const struct stat *st, int64_t now_unix) {
     return n;
 }
 
-/* The staged destination a job writes into (`<root>.ava-part`), or 0 when the job is not a staged upload (or,
- * with `copies`, a staged local copy) or its journal cannot be read. *held: the job made <root> to hold its place. */
+/* The staged destination a job writes into (`<root>.ava-part`), 0 when the job is not a staged upload (or, with
+ * `copies`, a staged local copy) or has no usable journal, AVA1_JNL_LATER when it cannot be read now. *held: the job made <root> to hold its place. */
 static int staged_part(const char *job_dir, int copies, char *out, size_t cap, int *held) {
     uint8_t buf[AVA1_MAX_PATH + 256];
     ava1_jnl_open_t o;
-    if (ava1_jnl_peek_open(job_dir, buf, sizeof buf, &o) != 0) return 0;
+    int rc = ava1_jnl_peek_open(job_dir, buf, sizeof buf, &o);
+    if (rc != 0) return rc == AVA1_JNL_LATER ? rc : 0;
     if ((o.kind != AVA1_JOB_UPLOAD && !(copies && o.kind == AVA1_JOB_COPY)) || !(o.staged & 1) ||
         o.root_len == 0 || o.root_len >= AVA1_MAX_PATH || o.root[0] != '/')
         return 0;
@@ -524,20 +555,39 @@ int ava1_staged_part_of(const char *job_dir, char *out, size_t cap) {
     return staged_part(job_dir, 0, out, cap, &held);
 }
 
-/* True when a job directory other than `self` in jobs_dir writes into the same staged `part`: that
- * job may still resume into it, so it is not this job's to delete. */
+/* The staged folder of a job this program has open itself, by its directory's name: 1 and in `out`, or 0. */
+static int open_job_part(const char *name, char *out, size_t cap) {
+    uint8_t id[16];
+    size_t i, n;
+    if (strlen(name) != 32) return 0;
+    for (i = 0; i < 16; i++) {
+        unsigned v;
+        if (sscanf(name + 2 * i, "%2x", &v) != 1) return 0;
+        id[i] = (uint8_t)v;
+    }
+    if (!ava1_job_root_of(id, out, cap)) return 0;
+    n = strlen(out);
+    return (size_t)snprintf(out + n, cap - n, ".ava-part") < cap - n;
+}
+
+/* 1 when a job directory other than `self` in jobs_dir writes into the same staged `part`: that job may still
+ * resume into it, so it is not this job's to delete. AVA1_JNL_LATER when one could not be asked, 0 when none does. */
 static int part_shared(const char *jobs_dir, const char *self, const char *part, int copies) {
     DIR *d = opendir(jobs_dir);
     struct dirent *e;
     char p[700], other[AVA1_MAX_PATH + 16];
-    int shared = 0, held;
-    while (d && !shared && (e = readdir(d)) != NULL) {
+    int shared = 0, later = 0, held;
+    if (!d) return ava1_try_later(errno) ? AVA1_JNL_LATER : 0;
+    while (!shared && (e = readdir(d)) != NULL) {
+        int rc;
         if (e->d_name[0] == '.' || strcmp(e->d_name, self) == 0) continue;
         snprintf(p, sizeof p, "%s/%s", jobs_dir, e->d_name);
-        shared = staged_part(p, copies, other, sizeof other, &held) && strcmp(other, part) == 0;
+        rc = staged_part(p, copies, other, sizeof other, &held);
+        if (rc == AVA1_JNL_LATER && !(rc = open_job_part(e->d_name, other, sizeof other))) later = 1;
+        shared = rc == 1 && strcmp(other, part) == 0;
     }
-    if (d) closedir(d);
-    return shared;
+    closedir(d);
+    return shared ? 1 : later ? AVA1_JNL_LATER : 0;
 }
 
 int ava1_part_shared(const char *jobs_dir, const char *self, const char *part) {
@@ -591,9 +641,10 @@ int ava1_jobs_gc(const char *jobs_dir, int64_t now_unix, int64_t max_age_s) {
                  * holds storage for good (the PS5 counts it as "Other"). A finished job renamed it away,
                  * so this only finds leftovers. */
                 char part[AVA1_MAX_PATH + 16];
-                int held = 0;
-                if (staged_part(p, 1, part, sizeof part, &held) && !part_shared(jobs_dir, e->d_name, part, 1) &&
-                    ava1_rm_tree(part) == 0) {
+                int held = 0, own = staged_part(p, 1, part, sizeof part, &held);
+                int shared = own == 1 ? part_shared(jobs_dir, e->d_name, part, 1) : 0;
+                if (own == AVA1_JNL_LATER || shared == AVA1_JNL_LATER) continue; /* the next pass asks again */
+                if (own && !shared && ava1_rm_tree(part) == 0) {
                     fprintf(stderr, "[ava1] gc: removed the abandoned unfinished folder %s\n", part);
                     part[strlen(part) - (sizeof ".ava-part" - 1)] = 0;
                     if (held) (void)rmdir(part); /* the empty folder that held its place; one with something in it stays */

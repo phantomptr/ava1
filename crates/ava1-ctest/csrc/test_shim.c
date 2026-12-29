@@ -1723,9 +1723,11 @@ static int t_same_device(const char *a, const char *b) {
     int v = __atomic_load_n(&g_same_device, __ATOMIC_SEQ_CST);
     if (v == -2) return -1; /* (not reached with a NULL hook) */
     if (v == 2) { /* "a mount": the path is on another device than any different folder */
-        char ra[1024], rb[1024];
-        if (!realpath(a, ra) || !realpath(b, rb)) return -1;
-        return strcmp(ra, rb) == 0 ? 1 : 0;
+        char *ra = realpath(a, NULL), *rb = realpath(b, NULL);
+        int same = ra && rb ? strcmp(ra, rb) == 0 : -1;
+        free(ra);
+        free(rb);
+        return same;
     }
     return v;
 }
@@ -2638,6 +2640,7 @@ int ava1_test_data_knob(const char *name, uint32_t v) {
         ava1_budget_give(v);
     }
     else if (!strcmp(name, "copy_walk_delay_ms")) __atomic_store_n(&ava1_copy_test_walk_delay_ms, v, __ATOMIC_SEQ_CST);
+    else if (!strcmp(name, "journal_open_mode")) __atomic_store_n(&ava1_jnl_test_open_mode, (int)v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "copy_delete_delay_ms")) __atomic_store_n(&ava1_copy_test_delete_delay_ms, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "copy_crash_before_delete"))
         __atomic_store_n(&ava1_copy_test_crash_before_delete, (int)v, __ATOMIC_SEQ_CST);
@@ -2827,4 +2830,34 @@ void ava1_test_job_state(const uint8_t id[16]) {
     }
     pthread_mutex_unlock(&j->mu);
     ava1_job_put(j);
+}
+
+/* An upload that left the table while somebody still holds it: its files are open, so its destination counts as in
+ * use until it is destroyed, and its folder is known without its journal. 0, or the failed step. */
+int ava1_test_closing_upload_holds_its_root(void) {
+    static const uint8_t OWNER[32] = { 1 }, ID[16] = { 0x91 };
+    char root[AVA1_PATH_CAP];
+    ava1_data_cfg_t dc;
+    ava1_job_t *j;
+    int rc = 0;
+    memset(&dc, 0, sizeof dc);
+    snprintf(dc.jobs_dir, sizeof dc.jobs_dir, "%s", "/tmp/ava1-closing-unused");
+    if (ava1_data_start(&dc) != 0) return -100;
+    if (!(j = ava1_job_create(ID, OWNER))) {
+        ava1_data_stop();
+        return -101;
+    }
+    j->kind = AVA1_JOB_UPLOAD;
+    snprintf(j->root, sizeof j->root, "%s", "/tmp/ava1-closing/g");
+    if (ava1_job_root_retiring("/tmp/ava1-closing/g")) rc = -1; /* listed: root_in_use sees it there */
+    ava1_job_free_one(ID);
+    if (!rc && !ava1_job_root_retiring("/tmp/ava1-closing/g")) rc = -2;
+    if (!rc && !ava1_job_root_retiring("/tmp/ava1-closing/g/inside")) rc = -3;
+    if (!rc && ava1_job_root_retiring("/tmp/ava1-closing/other")) rc = -4;
+    if (!rc && (!ava1_job_root_of(ID, root, sizeof root) || strcmp(root, "/tmp/ava1-closing/g") != 0)) rc = -5;
+    ava1_job_put(j);
+    if (!rc && ava1_job_root_retiring("/tmp/ava1-closing/g")) rc = -6;
+    if (!rc && ava1_job_root_of(ID, root, sizeof root)) rc = -7;
+    ava1_data_stop();
+    return rc;
 }

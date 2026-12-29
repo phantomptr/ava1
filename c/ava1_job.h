@@ -392,6 +392,8 @@ void ava1_job_reap(uint64_t now_ms);
 void ava1_job_free_all(void);
 unsigned ava1_job_count(void);
 /* A cancelled copy to a destination that overlaps `root` is still being cleared (its job has left the table). */
+/* The destination of a job that is listed, or was and is still being closed: 1, or 0 when there is none. */
+int ava1_job_root_of(const uint8_t id[16], char *out, size_t cap);
 int ava1_job_root_retiring(const char *root);                     /* jobs in the table now (diagnostics, the soak test) */
 void ava1_job_free_one(const uint8_t id[16]);      /* unlists it and drops the table's reference */
 /* Takes the caller's reference. When only the table and the caller hold the job, unlists

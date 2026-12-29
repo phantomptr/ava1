@@ -24,6 +24,7 @@ extern "C" {
     fn ava1_test_set_open_work_delay_ms(ms: u32);
     /// 0 = the full retiring table refused a create and, drained, took one again.
     fn ava1_test_retiring_full_blocks_create() -> std::os::raw::c_int;
+    fn ava1_test_closing_upload_holds_its_root() -> std::os::raw::c_int;
 }
 
 /// Both tests here drive the same C data layer: one at a time.
@@ -148,4 +149,10 @@ async fn a_cap_refusal_landing_mid_open_refuses_the_open_busy() {
 async fn a_full_retiring_table_refuses_creates() {
     let _g = SERIAL.lock().await;
     assert_eq!(unsafe { ava1_test_retiring_full_blocks_create() }, 0);
+}
+
+/// An upload whose job is being closed still has files open in its folder: nobody else gets it before that is over.
+#[test]
+fn an_upload_being_closed_keeps_its_destination() {
+    assert_eq!(unsafe { ava1_test_closing_upload_holds_its_root() }, 0);
 }

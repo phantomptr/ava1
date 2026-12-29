@@ -3,6 +3,20 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## 1.0.32
+
+Two fixes in the C library. The Rust code, the wire format and the journal are unchanged.
+
+- A new upload or copy could get into the unfinished folder of another upload that was just being closed, when that
+  one's empty destination folder had been deleted. It then failed with an input/output error, or removed what the other
+  upload had sent so far. Seen with a simulated Switch on a very busy computer. Now a folder counts as in use until the
+  upload is closed completely, and a job file that cannot be read at that moment means "busy, try again", not "nobody".
+  The same goes for clearing old unfinished uploads and for discarding one.
+- An upload whose job files cannot be read for a moment (too many files open) no longer starts over; it is answered
+  "busy" and goes on where it was.
+- Sending a folder with a link to a file could end the program on Linux: always in builds with hardened C library checks
+  (`_FORTIFY_SOURCE`), otherwise when the path behind the link was longer than about 1,600 characters.
+
 ## 1.0.31
 
 A copy or move on the console that is cancelled or fails no longer leaves its unfinished files behind. The wire format
