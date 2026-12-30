@@ -462,6 +462,7 @@ pub mod ffi {
         pub fn ava1_test_copy_retry_changed_message() -> c_int;
         pub fn ava1_test_send_chunk_bytes() -> u64;
         pub fn ava1_test_send_read_bytes() -> u64;
+        pub fn ava1_test_send_walks() -> u32;
         pub fn ava1_test_send_small_reads() -> u32;
         pub fn ava1_send_timing_enabled() -> c_int;
         pub fn ava1_send_test_begin(credit: u64);
@@ -936,6 +937,10 @@ impl CServer {
     /// long it waits after each read of a source file).
     pub fn small_reads(&self) -> u32 {
         unsafe { ffi::ava1_test_send_small_reads() }
+    }
+    /// Folder listings the C download sender has begun since knob "walks" set it.
+    pub fn walks(&self) -> u32 {
+        unsafe { ffi::ava1_test_send_walks() }
     }
     /// Bytes of large source files the C download sender has read since knob "read_bytes" set it.
     pub fn sent_read_bytes(&self) -> u64 {

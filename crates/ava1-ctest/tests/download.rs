@@ -609,10 +609,10 @@ fn a_download_that_ends_while_its_reader_is_about_to_wait_is_freed() {
     t.join().unwrap();
 }
 
-/// A client goes away while its open still reads a folder (12 s here), and the device's next session opens the
-/// same job. Pre-fix it was refused, with no reason given, until the whole folder had been read for nobody.
+/// A client goes away while its open still reads a folder (12 s here), and the device's next session opens another
+/// folder under the same job id: that one is not held up by the listing nobody waits for.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_open_whose_client_has_gone_soon_frees_its_job_id() {
+async fn an_open_whose_client_has_gone_does_not_hold_its_job_id() {
     ava1_ctest::c_set_read_allowed(true);
     let d = dir("dl-gone");
     write_tree(&d.join("console/big"), 1300, |_| 1);
@@ -642,27 +642,18 @@ async fn an_open_whose_client_has_gone_soon_frees_its_job_id() {
         .await
         .unwrap();
     let mut link = b.job([0x69; 16]);
-    let (t, mut refused) = (std::time::Instant::now(), 0);
-    loop {
-        // A single file: its own open reads no folder.
-        link.control.send(&open("console/f.bin")).await.unwrap();
-        let ack: JobOpenAck = next_control_of(&mut link, JobOpenAck::TYPE)
-            .await
-            .decode()
-            .unwrap();
-        if ack.status == gen::STATUS_OK {
-            break;
-        }
-        assert_eq!(ack.status, gen::ERR_BUSY);
-        assert!(
-            ack.message.is_some_and(|m| m.contains("still closing")),
-            "refused without a reason"
-        );
-        refused += 1;
-        assert!(t.elapsed() < Duration::from_secs(5), "the id stays taken");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(refused > 0, "the first open had already ended");
+    let t = std::time::Instant::now();
+    // A single file: its own open reads no folder.
+    link.control.send(&open("console/f.bin")).await.unwrap();
+    let ack: JobOpenAck = next_control_of(&mut link, JobOpenAck::TYPE)
+        .await
+        .decode()
+        .unwrap();
+    assert_eq!(ack.status, gen::STATUS_OK, "{:?}", ack.message);
+    assert!(
+        t.elapsed() < Duration::from_secs(5),
+        "it waited for the other one"
+    );
 }
 
 async fn next_control_of(link: &mut JobLink, ty: u8) -> ava1::conn::Frame {
@@ -1363,4 +1354,97 @@ async fn a_download_taken_up_again_reads_only_what_is_missing() {
             assert!(read <= 64 << 20, "{read} bytes read, at most 64 MiB missed");
         }
     }
+}
+
+/// SPEC.md §12.10: to list the folder takes the console 1.5 s, and no connection lasts longer than 0.9 s. The listing
+/// goes on without one, and the sessions after it use it again, so the download ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_takes_longer_to_list_than_a_connection_lasts_downloads() {
+    ava1_ctest::c_set_read_allowed(true);
+    let d = dir("dl-list");
+    let src = d.join("console/big");
+    write_tree(&src, 1900, |i| 3000 + i);
+    let (me, mine) = paired_client(&d.join("peers"));
+    let (p, j) = (d.join("peers"), d.join("jobs"));
+    let srv = CServer::start_data(SECRET, &p, &j, 200, 2000, 2000, 0);
+    let slow = if cfg!(ava1_ctest_sanitize) { 4 } else { 1 };
+    srv.knob("walk_gap_ms", 50 * slow); // every 64 entries, about 30 times
+    srv.knob("walks", 0);
+    let mut sessions = 0;
+    loop {
+        sessions += 1;
+        assert!(sessions <= 60, "no end after 60 sessions");
+        let s = connect(&srv.addr(), me.clone(), mine.clone(), "rust", calm())
+            .await
+            .unwrap();
+        let mut link = s.job([0x73; 16]);
+        let sink = Arc::new(LocalSink::new(d.join("got"), false));
+        let o = ro(&d.join("ejobs"), false);
+        let one = download_job(&mut link, src.to_str().unwrap(), 0, sink, o);
+        let cut = Duration::from_millis(900 * u64::from(slow));
+        let r = tokio::time::timeout(cut, one).await;
+        s.close().await;
+        match r {
+            Ok(Ok(_)) => break,
+            Ok(Err(e)) => eprintln!("session {sessions}: {e}"),
+            Err(_) => {}
+        }
+    }
+    eprintln!("{sessions} sessions, {} listings", srv.walks());
+    assert!(sessions > 1, "one connection was enough");
+    assert_eq!(srv.walks(), 1, "it was listed again");
+    assert!(same_tree(&src, &d.join("got")));
+}
+
+/// A listing is used again only for its own job, for a while, and only when it took long: what is new in the folder is
+/// seen by every other download.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_is_not_kept_for_another_download_nor_for_good() {
+    ava1_ctest::c_set_read_allowed(true);
+    let d = dir("dl-list-new");
+    let src = d.join("console/f");
+    write_tree(&src, 300, |_| 10);
+    let (me, mine) = paired_client(&d.join("peers"));
+    let (p, j) = (d.join("peers"), d.join("jobs"));
+    let srv = CServer::start_data(SECRET, &p, &j, 200, 2000, 2000, 0);
+    srv.knob("walk_gap_ms", 40);
+    srv.knob("walk_slow_ms", 100);
+    srv.knob("walk_keep_ms", 1500);
+    let s = connect(&srv.addr(), me, mine, "rust", calm())
+        .await
+        .unwrap();
+    // How many entries the console says there are, asked under `job`.
+    let entries = |job: u8| {
+        let mut link = s.job([job; 16]);
+        let root = src.to_str().unwrap().to_string();
+        async move {
+            link.control
+                .send(&JobOpen {
+                    job_id: [job; 16],
+                    kind: gen::JOB_DOWNLOAD,
+                    root,
+                    credit: Some(4 << 20),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let end: ManifestEnd = next_control_of(&mut link, ManifestEnd::TYPE)
+                .await
+                .decode()
+                .unwrap();
+            end.manifest_hash
+        }
+    };
+    let before = entries(0x74).await;
+    std::fs::write(src.join("new"), b"new").unwrap();
+    assert_eq!(entries(0x74).await, before, "the same job, at once");
+    let now = entries(0x75).await;
+    assert_ne!(now, before, "another job must see the new file");
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    assert_eq!(entries(0x74).await, now, "kept for good");
+    // Listed quickly: never kept.
+    srv.knob("walk_slow_ms", 60_000);
+    let a = entries(0x76).await;
+    std::fs::write(src.join("newer"), b"newer").unwrap();
+    assert_ne!(entries(0x76).await, a);
 }

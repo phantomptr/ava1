@@ -3,6 +3,17 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## 1.0.35
+
+Only the C library changes; the wire format and the journal are unchanged.
+
+- Downloading a folder with thousands of files from a console over a connection that keeps breaking: to list the folder
+  takes the console several seconds, and every new connection began that again, so the download could never start. Now
+  the listing goes on without a connection, and the next one uses it. A listing that took a second or longer is used
+  for up to a minute, by the same download only.
+- A new download under the id of one whose connection has just ended is no longer refused as "still closing" while the
+  console reads the old one's folder.
+
 ## 1.0.34
 
 A transfer over a connection that breaks again and again now gets on every time. The wire format and the journal are

@@ -56,6 +56,12 @@ typedef struct ava1_reader {
 
 /* Forgets the hashes kept of files that were not sent to their end (SPEC.md §12.10). */
 void ava1_send_forget_hashes(void);
+/* Lets go of the listings nobody came back for (SPEC.md §12.10); `all`: of every one that is not being made. */
+void ava1_send_forget_walks(int all);
+/* How long a listing must have taken to be kept, and for how long it is: the tests shorten it. */
+extern uint32_t ava1_send_walk_slow_ms, ava1_send_walk_keep_ms;
+/* Tests only: counts the listings that were begun. */
+extern uint32_t ava1_send_test_walks;
 /* Tests only: counts the bytes of large source files read by a sender. */
 extern uint64_t ava1_send_test_read_bytes;
 
