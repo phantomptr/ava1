@@ -58,8 +58,11 @@ typedef struct ava1_reader {
 void ava1_send_forget_hashes(void);
 /* Lets go of the listings nobody came back for (SPEC.md §12.10); `all`: of every one that is not being made. */
 void ava1_send_forget_walks(int all);
-/* How long a listing must have taken to be kept, and for how long it is: the tests shorten it. */
-extern uint32_t ava1_send_walk_slow_ms, ava1_send_walk_keep_ms;
+/* The download `id` is over: what comes under that id now is a new run, which lists its folder itself. */
+void ava1_send_over(const uint8_t id[16]);
+/* How long a listing must have taken to be kept, for how long it is, and how soon after the last session's end the
+ * next one must come to go on with it: the tests shorten them. */
+extern uint32_t ava1_send_walk_slow_ms, ava1_send_walk_keep_ms, ava1_send_walk_again_ms;
 /* Tests only: counts the listings that were begun. */
 extern uint32_t ava1_send_test_walks;
 /* Tests only: counts the bytes of large source files read by a sender. */

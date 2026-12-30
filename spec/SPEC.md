@@ -952,8 +952,10 @@ and 8 MiB of hashes), and uses them as long as the file has the same size and ti
 found by the receiver, which compares the root (§13.4) and asks for the file again.
 Nor does it list a big folder again for each session: the C sender goes on with the listing of a download when its
 session ends, for 20 s, or longer when a session of the same device, job and source asks for it again. A listing
-that took 1 s or more is used for that job's sessions for 60 s after it was made, so what changes in the folder in
-that time is seen by the job's later sessions only; another job always lists the folder itself.
+that took 1 s or more is kept for 60 s, but only to go on after a lost connection: a new run under the same job id
+must see what is new. So it is forgotten when the job is done, cancelled or fails, and when all that was asked for has
+arrived (the last JobDone may be what got lost); and it is not used while the job's last session still lives, nor by a
+session that comes more than 10 s after that one ended. Another job always lists the folder itself.
 
 ## 13. Verification
 

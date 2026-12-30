@@ -658,6 +658,7 @@ typedef struct {
     /* Stage timers (microseconds, CLOCK_MONOTONIC), printed once when the job is freed:
      * where a download's time goes. The sums are across the job's lanes. */
     pthread_mutex_t pump_mu; /* serialises the tick's and the map's thread starts and page emission */
+    int first_pass, over; /* under mu: every file was read once; nothing is left to send */
     uint64_t t_open, walk_us, t_first_send, t_last_send, reader_end, reader_wait_us;
     uint64_t send_us, idle_us, sent_frames, sent_bytes;
     uint64_t skipped, skip_told_us; /* reader thread only: bytes read past, when that was last sent */
@@ -949,7 +950,17 @@ static void source_changed(void *ctx, uint32_t id) {
     ava1_send_note_changed(j, id, S_(j)->changed_n++);
 }
 
-static void walk_forget(const uint8_t id[16]); /* below, with the listings */
+/* Everything the receiver lacked was sent and has arrived. Should its JobDone get lost with the connection, the next
+ * session may as well be a new run: it lists the folder itself. */
+static void sent_all(ava1_job_t *j) {
+    snd_t *s = S_(j);
+    int all;
+    pthread_mutex_lock(&j->mu);
+    all = s->first_pass && !s->ready && !s->inflight && !s->over;
+    if (all) s->over = 1;
+    pthread_mutex_unlock(&j->mu);
+    if (all) ava1_send_over(j->id);
+}
 
 static void *reader_main(void *arg) {
     ava1_job_t *j = arg;
@@ -979,6 +990,12 @@ static void *reader_main(void *arg) {
     r.keep = keep_hashes;
     rc = ava1_read_files(&r, NULL, 0);
     s->reader_end = now_us();
+    if (rc == 0 && !s->stop && !j->stopping) {
+        pthread_mutex_lock(&j->mu);
+        s->first_pass = 1;
+        pthread_mutex_unlock(&j->mu);
+        sent_all(j);
+    }
     /* FileRetry: the engine asked for ranges or whole files again. */
     while (rc == 0) {
         uint32_t *ids = NULL, n = 0;
@@ -1001,7 +1018,7 @@ static void *reader_main(void *arg) {
         free(ids);
     }
     if (rc != 0 && rc != -ECANCELED) {
-        walk_forget(j->id);
+        ava1_send_over(j->id); /* the source is not as it was listed */
         ava1_apply_fail(j, AVA1_ERR_IO, "reading the source failed", -rc, 0);
     }
     return NULL;
@@ -1493,6 +1510,7 @@ static int on_frame(ava1_job_t *j, uint8_t type, const uint8_t *body, size_t len
         pthread_mutex_lock(&j->mu);
         f = received_locked(j, s, r.seq);
         pthread_mutex_unlock(&j->mu);
+        sent_all(j);
         if (f) {
             free(f->msg);
             free(f);
@@ -1559,6 +1577,7 @@ static int on_frame(ava1_job_t *j, uint8_t type, const uint8_t *body, size_t len
     }
     case AVA1_TYPE_JOB_DONE:
     case AVA1_TYPE_JOB_CANCEL:
+        ava1_send_over(j->id);
         /* The peer concluded the job: stop, never answer with a JobDone of our own (C10). */
         ava1_log_job_event(type == AVA1_TYPE_JOB_DONE ? "peer-done" : "peer-cancel", j, AVA1_STATUS_OK);
         pthread_mutex_lock(&j->mu);
@@ -1665,11 +1684,16 @@ static pthread_mutex_t g_take_mu = PTHREAD_MUTEX_INITIALIZER;
  * To list a big folder takes a console seconds (a Switch: about 1,000 files each), and a link that is cut sooner would
  * begin it again every time. So the listing of a download goes on when its session ends, and the next session of the
  * same job waits for it, or finds it finished. It is kept for a while also after it was used, for the session after
- * that one. A folder that is listed quickly is listed anew each time. */
+ * that one. A folder that is listed quickly is listed anew each time.
+ *
+ * It serves only to go on after a lost connection. An application may use one job id for each backup of a folder, and
+ * a new run that got the listing of the one before would miss what is new and call itself complete. So it goes when
+ * the job is over or everything has arrived (ava1_send_over), and it is not for an open whose job's last session still
+ * lives, nor for one that comes long after that session ended. */
 #define WALKS 4u
 #define WALK_WANT_MS 20000u          /* a listing nobody has asked for that long is given up */
 #define WALK_COPY_MAX (8u << 20)     /* a larger one is handed over, not kept as well */
-uint32_t ava1_send_walk_slow_ms = 1000, ava1_send_walk_keep_ms = 60000;
+uint32_t ava1_send_walk_slow_ms = 1000, ava1_send_walk_keep_ms = 60000, ava1_send_walk_again_ms = 10000;
 uint32_t ava1_send_test_walks;
 
 typedef struct {
@@ -1677,6 +1701,9 @@ typedef struct {
     uint8_t id[16], peer[32];
     char root[AVA1_MAX_PATH + 1];
     uint64_t want_ms, done_ms;
+    int has_sid;      /* the last session that used it (none has yet: 0) */
+    uint8_t sid[16];
+    uint64_t seen_ms; /* when that one was last seen alive, or the listing was finished */
     ava1_mstore_t m;
 } walk_t;
 static struct {
@@ -1690,16 +1717,27 @@ static void walk_drop_locked(walk_t *w) {
 }
 
 void ava1_send_forget_walks(int all) {
-    uint64_t now = ava1_mono_ms();
     uint32_t i;
-    pthread_mutex_lock(&W.mu);
-    for (i = 0; i < WALKS; i++)
-        if (W.w[i].used && W.w[i].done && (all || now - W.w[i].done_ms > ava1_send_walk_keep_ms)) walk_drop_locked(&W.w[i]);
-    pthread_mutex_unlock(&W.mu);
+    for (i = 0; i < WALKS; i++) {
+        walk_t *w = &W.w[i];
+        uint8_t sid[16];
+        uint64_t now = ava1_mono_ms();
+        int ask, alive;
+        pthread_mutex_lock(&W.mu);
+        if (w->used && w->done && (all || now - w->done_ms > ava1_send_walk_keep_ms || now - w->seen_ms > ava1_send_walk_again_ms))
+            walk_drop_locked(w);
+        ask = w->used && w->done && w->has_sid;
+        memcpy(sid, w->sid, 16);
+        pthread_mutex_unlock(&W.mu);
+        alive = ask && ava1_server_alive(sid); /* not under our lock: it takes the server's */
+        if (!alive) continue;
+        pthread_mutex_lock(&W.mu);
+        if (w->used && w->done && w->has_sid && memcmp(w->sid, sid, 16) == 0) w->seen_ms = ava1_mono_ms();
+        pthread_mutex_unlock(&W.mu);
+    }
 }
 
-/* The source is not as it was listed: the job's next session lists it anew. */
-static void walk_forget(const uint8_t id[16]) {
+void ava1_send_over(const uint8_t id[16]) {
     uint32_t i;
     pthread_mutex_lock(&W.mu);
     for (i = 0; i < WALKS; i++)
@@ -1730,6 +1768,8 @@ static int walk_stop(void *ctx) {
 /* What is in the folder `root`, for the download `id` of `peer`: *m, and 0 or an error of ava1_mstore_walk_until. */
 static int walk_for(const uint8_t id[16], const uint8_t peer[32], const uint8_t *sid, const char *root, ava1_mstore_t *m) {
     walk_ctx_t c = { .sid = sid, .w = NULL };
+    uint8_t last[16];
+    int waited = 0;
     uint64_t t0;
     uint32_t i;
     int rc, keep;
@@ -1740,16 +1780,39 @@ static int walk_for(const uint8_t id[16], const uint8_t peer[32], const uint8_t 
         if (!w->used || memcmp(w->id, id, 16) != 0 || memcmp(w->peer, peer, 32) != 0 || strcmp(w->root, root) != 0) continue;
         while (w->used && !w->done && memcmp(w->id, id, 16) == 0) { /* another session's, still at it */
             w->want_ms = ava1_mono_ms();
+            waited = 1;
             pthread_mutex_unlock(&W.mu);
             if (!sid_alive(sid) || !ava1_data_running()) return AVA1_E_IO;
             ava1_platform_sleep_ms(10);
             pthread_mutex_lock(&W.mu);
         }
         if (!w->used || memcmp(w->id, id, 16) != 0 || memcmp(w->peer, peer, 32) != 0 || strcmp(w->root, root) != 0) break;
+        /* Nothing was lost when its last session still lives: this is a new run. (A session whose link died without a
+         * word lives on for a while. So one that has waited here takes the listing, which is newer than its open.) */
+        if (w->has_sid && !waited) {
+            int alive;
+            memcpy(last, w->sid, 16);
+            pthread_mutex_unlock(&W.mu);
+            alive = ava1_server_alive(last);
+            pthread_mutex_lock(&W.mu);
+            if (!w->used || !w->done || memcmp(w->id, id, 16) != 0 || !w->has_sid || memcmp(w->sid, last, 16) != 0) break;
+            if (alive) {
+                walk_drop_locked(w);
+                break;
+            }
+        }
+        if (!sid || ava1_mono_ms() - w->seen_ms > ava1_send_walk_again_ms) {
+            walk_drop_locked(w);
+            break;
+        }
         if (w->m.n * sizeof *w->m.e + w->m.arena_len > WALK_COPY_MAX || ava1_mstore_copy(m, &w->m) != 0) {
             *m = w->m;
             memset(&w->m, 0, sizeof w->m);
             walk_drop_locked(w);
+        } else {
+            w->has_sid = 1;
+            memcpy(w->sid, sid, 16);
+            w->seen_ms = ava1_mono_ms();
         }
         pthread_mutex_unlock(&W.mu);
         return 0;
@@ -1771,10 +1834,15 @@ static int walk_for(const uint8_t id[16], const uint8_t peer[32], const uint8_t 
     if (!c.w) return rc;
     keep = rc == 0 && ava1_mono_ms() - t0 >= ava1_send_walk_slow_ms;
     pthread_mutex_lock(&W.mu);
-    if (!keep || (sid_alive(sid) && m->n * sizeof *m->e + m->arena_len > WALK_COPY_MAX)) {
+    if (!keep || !sid || (sid_alive(sid) && m->n * sizeof *m->e + m->arena_len > WALK_COPY_MAX)) {
         walk_drop_locked(c.w); /* one that waits for it lists the folder itself, or hears the same error */
     } else if (sid_alive(sid)) {
-        if (ava1_mstore_copy(&c.w->m, m) != 0) walk_drop_locked(c.w);
+        if (ava1_mstore_copy(&c.w->m, m) != 0) {
+            walk_drop_locked(c.w);
+        } else {
+            c.w->has_sid = 1;
+            memcpy(c.w->sid, sid, 16);
+        }
     } else {
         c.w->m = *m; /* for the job's next session */
         memset(m, 0, sizeof *m);
@@ -1782,7 +1850,7 @@ static int walk_for(const uint8_t id[16], const uint8_t peer[32], const uint8_t 
     }
     if (c.w->used) {
         c.w->done = 1;
-        c.w->done_ms = ava1_mono_ms();
+        c.w->done_ms = c.w->seen_ms = ava1_mono_ms();
     }
     pthread_mutex_unlock(&W.mu);
     return rc;

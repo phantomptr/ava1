@@ -1,4 +1,5 @@
 #include "ava1_recv.h"
+#include "ava1_send.h"
 #include "ava1_server.h"
 
 #include <dirent.h>
@@ -841,6 +842,7 @@ void ava1_recv_cancel(ava1_job_t *j) {
         pthread_mutex_unlock(&j->mu);
         return;
     }
+    if (j->kind == AVA1_JOB_DOWNLOAD) ava1_send_over(j->id);
     j->stopping = 1;
     if (j->kind == AVA1_JOB_COPY) j->discard_parts = 2; /* it is not taken up again: what is unfinished goes */
     pthread_cond_broadcast(&j->cv);
