@@ -25,6 +25,9 @@ typedef struct ava1_reader {
     const char *src_root;          /* directory, or the file itself when single */
     int single;
     uint32_t cutoff, chunk, bundle;
+    /* So many chunks of one group go out before the first of `chunk` bytes: a link that is cut every few seconds
+     * must get something through each time (SPEC.md §12.10). */
+    uint32_t small_first;
     const ava1_bits_t *skip;       /* files the receiver already has */
     ava1_rset_t *const *durable;   /* per file id: ranges the receiver has (may be NULL) */
     /* Takes ownership of msg (an encoded Chunk or Bundle); may block for backpressure.
@@ -50,6 +53,11 @@ typedef struct ava1_reader {
     int cur_fd;
     uint8_t (*cur_cvs)[32];
 } ava1_reader_t;
+
+/* Forgets the hashes kept of files that were not sent to their end (SPEC.md §12.10). */
+void ava1_send_forget_hashes(void);
+/* Tests only: counts the bytes of large source files read by a sender. */
+extern uint64_t ava1_send_test_read_bytes;
 
 /* Logs that file `id` was written to while it was read; `nth` counts the job's from 0. */
 void ava1_send_note_changed(const ava1_job_t *j, uint32_t id, uint32_t nth);

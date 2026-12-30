@@ -2680,6 +2680,8 @@ int ava1_test_data_knob(const char *name, uint32_t v) {
         ava1_lf_peak_reset();
         __atomic_store_n(&ava1_data_test_cal_peak, 0, __ATOMIC_SEQ_CST);
     }
+    else if (!strcmp(name, "read_bytes")) __atomic_store_n(&ava1_send_test_read_bytes, v, __ATOMIC_SEQ_CST);
+    else if (!strcmp(name, "forget_hashes")) ava1_send_forget_hashes();
     else if (!strcmp(name, "chunk_bytes")) __atomic_store_n(&ava1_send_test_chunk_bytes, v, __ATOMIC_SEQ_CST);
     else if (ava1_test_hooks.knob) return ava1_test_hooks.knob(name, v);
     else return -1;
@@ -2728,6 +2730,7 @@ uint32_t ava1_test_fd_peak(int which) {
 
 /* Chunk bytes the download sender has queued since the counter was last set (knob
  * "chunk_bytes"). */
+uint64_t ava1_test_send_read_bytes(void) { return __atomic_load_n(&ava1_send_test_read_bytes, __ATOMIC_SEQ_CST); }
 uint64_t ava1_test_send_chunk_bytes(void) { return __atomic_load_n(&ava1_send_test_chunk_bytes, __ATOMIC_SEQ_CST); }
 
 /* A copy's in-process put: a Chunk/Bundle that does not decode is freed and its reserved

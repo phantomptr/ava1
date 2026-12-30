@@ -3,6 +3,19 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## 1.0.34
+
+A transfer over a connection that breaks again and again now gets on every time. The wire format and the journal are
+unchanged; for downloads both sides have to be updated for the full effect.
+
+- After every reconnect the sender read everything again that it had already sent of a file, and the receiver of a
+  download checked everything again that it already had. For a file of 100 GB that can take many minutes without a new
+  byte, and when the connection broke sooner, the transfer never ended. Now both remember it, as long as the program runs
+  and nobody else changes the file. After a restart of the program everything is read and checked once, as before.
+- Every connection starts with a few small pieces, so that even a very short one gets something through.
+- For applications with a `Sink` of their own that passes its calls on to a `LocalSink`: pass on the new
+  `Sink::untouched` too, or large files are still checked again in full at every reconnect.
+
 ## 1.0.33
 
 A copy or move on the console that is cancelled in its last moment now says what happened, and two small fixes for
