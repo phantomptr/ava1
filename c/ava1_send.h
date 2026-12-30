@@ -60,6 +60,9 @@ void ava1_send_forget_hashes(void);
 void ava1_send_forget_walks(int all);
 /* The download `id` is over: what comes under that id now is a new run, which lists its folder itself. */
 void ava1_send_over(const uint8_t id[16]);
+/* All of it has arrived, but the receiver has not said that it is durable: it may be over, or lose the last files with
+ * the connection. Only a session that comes at once goes on with the listing then. */
+void ava1_send_arrived(const uint8_t id[16]);
 /* How long a listing must have taken to be kept, for how long it is, and how soon after the last session's end the
  * next one must come to go on with it: the tests shorten them. */
 extern uint32_t ava1_send_walk_slow_ms, ava1_send_walk_keep_ms, ava1_send_walk_again_ms;

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ava1::gen::{
-    self, JobCancel, JobDone, JobMap, JobOpen, JobOpenAck, ManifestEnd, Received, Resume,
+    self, Durable, JobCancel, JobDone, JobMap, JobOpen, JobOpenAck, ManifestEnd, Received, Resume,
 };
 use ava1::recv::{download_job, LocalSink, RecvOptions};
 use ava1::router::{Inbound, JobLink};
@@ -1435,6 +1435,43 @@ async fn tiny_files_from_a_slow_drive_get_through_a_link_that_is_cut_all_the_tim
     assert!(same_tree(&src, &d.join("got")));
 }
 
+/// Both lanes die while the console still lists the folder, and the control connection lives on. Seen by Emutron: the
+/// download went by the lanes it had when the listing came, none, joined no new one and stood still.
+#[tokio::test(flavor = "multi_thread")]
+async fn lanes_that_die_while_the_folder_is_listed_are_joined_again() {
+    ava1_ctest::c_set_read_allowed(true);
+    let d = dir("dl-lanes-list");
+    let src = d.join("console/f");
+    write_tree(&src, 640, |i| 2000 + i);
+    let (me, mine) = paired_client(&d.join("peers"));
+    let (p, j) = (d.join("peers"), d.join("jobs"));
+    let srv = CServer::start_data(SECRET, &p, &j, 200, 2000, 2000, 0);
+    srv.knob("walk_gap_ms", 150); // 11 times: 1.6 s
+    let proxy = ava1_chaos::ChaosProxy::start(srv.addr().parse().unwrap(), Default::default())
+        .await
+        .unwrap();
+    let s = connect(&proxy.addr.to_string(), me, mine, "rust", calm())
+        .await
+        .unwrap();
+    let mut link = s.job([0x7b; 16]);
+    let watch = s.job([0x7c; 16]); // sees the session's lanes
+    let sink = Arc::new(LocalSink::new(d.join("got"), false));
+    let o = ro(&d.join("ejobs"), false);
+    let run = download_job(&mut link, src.to_str().unwrap(), 0, sink, o);
+    let cut = async {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(watch.lanes().len(), 2, "the lanes are not up yet");
+        proxy.kill_newest_lane();
+        proxy.kill_newest_lane();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(watch.lanes().is_empty(), "a lane lives on");
+    };
+    let limit = tokio::time::timeout(Duration::from_secs(20), run);
+    let (r, ()) = tokio::join!(limit, cut);
+    r.expect("it stands still").unwrap();
+    assert!(same_tree(&src, &d.join("got")));
+}
+
 /// A listing serves only to go on after a lost connection (SPEC.md §12.10). NS2Upload, on a Switch 2: a backup that
 /// had ended, a file added, the same backup at once: it ended well, without the file.
 #[tokio::test(flavor = "multi_thread")]
@@ -1496,7 +1533,7 @@ async fn a_listing_serves_only_after_a_lost_connection() {
     let srv = CServer::start_data(SECRET, &p, &j, 200, 2000, 2000, 0);
     srv.knob("walk_gap_ms", 40);
     srv.knob("walk_slow_ms", 100);
-    srv.knob("walk_again_ms", 1500);
+    srv.knob("walk_again_ms", 4000);
     let open = |s: &ava1::session::Session, job: [u8; 16]| {
         let mut link = s.job(job);
         let root = src.to_str().unwrap().to_string();
@@ -1519,16 +1556,20 @@ async fn a_listing_serves_only_after_a_lost_connection() {
         ("cut, long ago", false),
         ("done", false),
         ("cancelled", false),
-        ("everything arrived, then cut", false),
+        ("everything is there for good, then cut", false),
         ("the session goes on", false),
         ("another job", false),
+        ("everything arrived, then cut", true),
+        ("everything arrived, then cut, a while ago", false),
+        ("cut, a while ago", true),
     ];
     for (k, (what, again)) in cases.into_iter().enumerate() {
         let job = [0x80 + k as u8; 16];
         let s = connect(&srv.addr(), me.clone(), mine.clone(), "rust", calm())
             .await
             .unwrap();
-        if k == 4 {
+        let takes_all = matches!(k, 4 | 7 | 8);
+        if takes_all {
             let link = s.job(job);
             link.opener().unwrap().open().await.unwrap();
         }
@@ -1553,7 +1594,7 @@ async fn a_listing_serves_only_after_a_lost_connection() {
                 };
                 link.control.send(&c).await.unwrap();
             }
-            4 => {
+            _ if takes_all => {
                 link.control.send(&map).await.unwrap();
                 let end = tokio::time::Instant::now() + Duration::from_millis(1000);
                 while let Ok(Some(f)) = tokio::time::timeout_at(end, link.rx.recv()).await {
@@ -1566,6 +1607,17 @@ async fn a_listing_serves_only_after_a_lost_connection() {
                         link.control.send(&r).await.unwrap();
                     }
                 }
+                if k == 4 {
+                    let all = Durable {
+                        job_id: job,
+                        files: vec![gen::FileRun {
+                            first: 0,
+                            count: 10_000,
+                        }],
+                        ..Default::default()
+                    };
+                    link.control.send(&all).await.unwrap();
+                }
             }
             _ => {}
         }
@@ -1575,7 +1627,12 @@ async fn a_listing_serves_only_after_a_lost_connection() {
         if k != 5 {
             held.take().unwrap().close().await;
         }
-        tokio::time::sleep(Duration::from_millis(if k == 1 { 2200 } else { 200 })).await;
+        tokio::time::sleep(Duration::from_millis(match k {
+            1 => 4600,
+            8 | 9 => 2600,
+            _ => 200,
+        }))
+        .await;
         std::fs::write(src.join(format!("new{k}")), b"new").unwrap();
         // (A new session of the device would end the old one.)
         let s2 = match held {

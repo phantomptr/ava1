@@ -664,7 +664,10 @@ typedef struct {
     /* Stage timers (microseconds, CLOCK_MONOTONIC), printed once when the job is freed:
      * where a download's time goes. The sums are across the job's lanes. */
     pthread_mutex_t pump_mu; /* serialises the tick's and the map's thread starts and page emission */
-    int first_pass, over; /* under mu: every file was read once; nothing is left to send */
+    /* Under mu: every file was read once; nothing of it is on the way; the receiver has all files for good. */
+    int first_pass, arrived, over;
+    ava1_bits_t got; /* files the receiver has for good, and how many */
+    uint32_t got_n;
     uint64_t t_open, walk_us, t_first_send, t_last_send, reader_end, reader_wait_us;
     uint64_t send_us, idle_us, sent_frames, sent_bytes;
     uint64_t skipped, skip_told_us; /* reader thread only: bytes read past, when that was last sent */
@@ -956,16 +959,29 @@ static void source_changed(void *ctx, uint32_t id) {
     ava1_send_note_changed(j, id, S_(j)->changed_n++);
 }
 
-/* Everything the receiver lacked was sent and has arrived. Should its JobDone get lost with the connection, the next
- * session may as well be a new run: it lists the folder itself. */
+/* Everything the receiver lacked was sent and has arrived in its memory. */
 static void sent_all(ava1_job_t *j) {
     snd_t *s = S_(j);
     int all;
     pthread_mutex_lock(&j->mu);
-    all = s->first_pass && !s->ready && !s->inflight && !s->over;
-    if (all) s->over = 1;
+    all = s->first_pass && !s->ready && !s->inflight && !s->arrived;
+    if (all) s->arrived = 1;
     pthread_mutex_unlock(&j->mu);
-    if (all) ava1_send_over(j->id);
+    if (all) ava1_send_arrived(j->id);
+}
+
+/* Files the receiver has for good (caller holds mu); 1 when these were the last. Should its JobDone get lost with the
+ * connection, the next session may as well be a new run: it lists the folder itself. */
+static int got_locked(ava1_job_t *j, snd_t *s, uint32_t first, uint32_t count) {
+    uint32_t f;
+    for (f = first; f < j->m.n && f - first < count; f++)
+        if (j->m.e[f].kind == AVA1_ENTRY_FILE && !ava1_bits_get(&s->got, f)) {
+            ava1_bits_set(&s->got, f);
+            s->got_n++;
+        }
+    if (s->over || s->got_n < j->m.files) return 0;
+    s->over = 1;
+    return 1;
 }
 
 static void *reader_main(void *arg) {
@@ -1504,7 +1520,12 @@ static int on_frame(ava1_job_t *j, uint8_t type, const uint8_t *body, size_t len
             ava1_data_fail_soon(j, AVA1_ERR_PROTOCOL, "the receiver's map names files or bytes the manifest does not have");
             return 0;
         }
-        if (m.last) s->have_map = 1;
+        if (m.last) {
+            uint32_t f;
+            s->have_map = 1;
+            for (f = 0; f < j->m.n; f++)
+                if (ava1_bits_get(&s->skip, f)) (void)got_locked(j, s, f, 1);
+        }
         pthread_mutex_unlock(&j->mu);
         if (m.last) kick(j);
         return 0;
@@ -1543,11 +1564,13 @@ static int on_frame(ava1_job_t *j, uint8_t type, const uint8_t *body, size_t len
         ava1_r_t it;
         ava1_file_run_t run;
         ava1_file_range_t g;
+        int over = 0;
         if (ava1_durable_decode(body, len, &d) != 0) return 0;
         pthread_mutex_lock(&j->mu);
         ava1_r_init(&it, d.files, d.files_len);
-        while (s->kept && ava1_file_run_next(&it, &run) == 1) {
+        while (ava1_file_run_next(&it, &run) == 1) {
             kept_t **pp = &s->kept, *k;
+            over |= got_locked(j, s, run.first, run.count);
             while ((k = *pp) != NULL) {
                 if (k->id < run.first || k->id - run.first >= run.count) {
                     pp = &k->next;
@@ -1561,6 +1584,7 @@ static int on_frame(ava1_job_t *j, uint8_t type, const uint8_t *body, size_t len
         while (j->bad_blocks.n && ava1_file_range_next(&it, &g) == 1)
             ava1_tally_drop(&j->bad_blocks, g.file_id, g.offset / AVA1_GROUP_LEN, sat_add(sat_add(g.offset, g.len), AVA1_GROUP_LEN - 1) / AVA1_GROUP_LEN);
         pthread_mutex_unlock(&j->mu);
+        if (over) ava1_send_over(j->id);
         return 0;
     }
     case AVA1_TYPE_JOB_OPEN_ACK: {
@@ -1677,6 +1701,7 @@ static void role_free(ava1_job_t *j) {
     free(s->retry);
     ava1_bits_free(&s->retry_set);
     ava1_bits_free(&s->skip);
+    ava1_bits_free(&s->got);
     pthread_mutex_destroy(&s->pump_mu);
     free(s);
     j->role = NULL;
@@ -1694,8 +1719,8 @@ static pthread_mutex_t g_take_mu = PTHREAD_MUTEX_INITIALIZER;
  *
  * It serves only to go on after a lost connection. An application may use one job id for each backup of a folder, and
  * a new run that got the listing of the one before would miss what is new and call itself complete. So it goes when
- * the job is over or everything has arrived (ava1_send_over), and it is not for an open whose job's last session still
- * lives, nor for one that comes long after that session ended. */
+ * the job is over or the receiver has all files for good (ava1_send_over), and it is not for an open whose job's last
+ * session still lives, nor for one that comes long after that session ended. */
 #define WALKS 4u
 #define WALK_WANT_MS 20000u          /* a listing nobody has asked for that long is given up */
 #define WALK_COPY_MAX (8u << 20)     /* a larger one is handed over, not kept as well */
@@ -1709,6 +1734,7 @@ typedef struct {
     uint64_t want_ms, done_ms;
     int has_sid;      /* the last session that used it (none has yet: 0) */
     uint8_t sid[16];
+    int arrived;      /* all of that one's files were on the other side: see ava1_send_arrived */
     uint64_t seen_ms; /* when that one was last seen alive, or the listing was finished */
     ava1_mstore_t m;
 } walk_t;
@@ -1716,6 +1742,11 @@ static struct {
     pthread_mutex_t mu;
     walk_t w[WALKS];
 } W = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+#define WALK_ARRIVED_MS 2000u
+static uint64_t walk_again(const walk_t *w) {
+    return w->arrived && ava1_send_walk_again_ms > WALK_ARRIVED_MS ? WALK_ARRIVED_MS : ava1_send_walk_again_ms;
+}
 
 static void walk_drop_locked(walk_t *w) {
     ava1_mstore_free(&w->m);
@@ -1730,7 +1761,7 @@ void ava1_send_forget_walks(int all) {
         uint64_t now = ava1_mono_ms();
         int ask, alive;
         pthread_mutex_lock(&W.mu);
-        if (w->used && w->done && (all || now - w->done_ms > ava1_send_walk_keep_ms || now - w->seen_ms > ava1_send_walk_again_ms))
+        if (w->used && w->done && (all || now - w->done_ms > ava1_send_walk_keep_ms || now - w->seen_ms > walk_again(w)))
             walk_drop_locked(w);
         ask = w->used && w->done && w->has_sid;
         memcpy(sid, w->sid, 16);
@@ -1748,6 +1779,14 @@ void ava1_send_over(const uint8_t id[16]) {
     pthread_mutex_lock(&W.mu);
     for (i = 0; i < WALKS; i++)
         if (W.w[i].used && W.w[i].done && memcmp(W.w[i].id, id, 16) == 0) walk_drop_locked(&W.w[i]);
+    pthread_mutex_unlock(&W.mu);
+}
+
+void ava1_send_arrived(const uint8_t id[16]) {
+    uint32_t i;
+    pthread_mutex_lock(&W.mu);
+    for (i = 0; i < WALKS; i++)
+        if (W.w[i].used && W.w[i].done && memcmp(W.w[i].id, id, 16) == 0) W.w[i].arrived = 1;
     pthread_mutex_unlock(&W.mu);
 }
 
@@ -1807,7 +1846,7 @@ static int walk_for(const uint8_t id[16], const uint8_t peer[32], const uint8_t 
                 break;
             }
         }
-        if (!sid || ava1_mono_ms() - w->seen_ms > ava1_send_walk_again_ms) {
+        if (!sid || ava1_mono_ms() - w->seen_ms > walk_again(w)) {
             walk_drop_locked(w);
             break;
         }
@@ -1818,12 +1857,19 @@ static int walk_for(const uint8_t id[16], const uint8_t peer[32], const uint8_t 
         } else {
             w->has_sid = 1;
             memcpy(w->sid, sid, 16);
+            w->arrived = 0;
             w->seen_ms = ava1_mono_ms();
         }
         pthread_mutex_unlock(&W.mu);
         return 0;
     }
     for (i = 0; i < WALKS && W.w[i].used; i++) {}
+    if (i == WALKS) { /* the finished one that was wanted longest ago makes room */
+        uint32_t k;
+        for (k = 0; k < WALKS; k++)
+            if (W.w[k].done && (i == WALKS || W.w[k].seen_ms < W.w[i].seen_ms)) i = k;
+        if (i < WALKS) walk_drop_locked(&W.w[i]);
+    }
     if (i < WALKS) {
         c.w = &W.w[i];
         memset(c.w, 0, sizeof *c.w);
@@ -1982,7 +2028,7 @@ ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], con
     s->walk_us = walk_us;
     j->m = m;
     s->credit = window_add(0, o->has_credit ? o->credit : (16u << 20));
-    if (ava1_bits_init(&s->skip, j->m.n) != 0 ||
+    if (ava1_bits_init(&s->skip, j->m.n) != 0 || ava1_bits_init(&s->got, j->m.n) != 0 ||
         !(s->durable = calloc((size_t)j->m.n + 1, sizeof *s->durable)) ||
         !(j->lf = calloc((size_t)j->m.n + 1, sizeof *j->lf)) || ava1_bits_init(&j->done, j->m.n) != 0) {
         ack->status = AVA1_ERR_BUSY;

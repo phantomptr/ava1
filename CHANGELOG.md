@@ -5,7 +5,8 @@ see [README](README.md#versions).
 
 ## 1.0.35
 
-Only the C library changes; the wire format and the journal are unchanged.
+Downloads over a connection that keeps breaking, second part. The wire format and the journal are unchanged. The first
+three points are the console's side (C), the last one is the computer's (Rust).
 
 - Downloading a folder with thousands of files from a console over a connection that keeps breaking: to list the folder
   takes the console several seconds, and every new connection began that again, so the download could never start. Now
@@ -15,6 +16,8 @@ Only the C library changes; the wire format and the journal are unchanged.
   read about 1 MB, which can take seconds. Now what it has goes out after a quarter of a second at the latest.
 - A new download under the id of one whose connection has just ended is no longer refused as "still closing" while the
   console reads the old one's folder.
+- A download stood still when its data connections broke while the console was still listing the folder and the control
+  connection lived on. It now opens new ones.
 
 ## 1.0.34
 

@@ -2720,11 +2720,13 @@ async fn run_loop(
     let write_gate = Arc::new(tokio::sync::Semaphore::new(WRITE_PAR));
     // The files a running batch reset (`BatchJob::resets`), started over here as they come.
     let (reset_tx, mut reset_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
-    // A download's lanes are this side's to join: the count it started with is kept up.
-    let lanes_wanted = link
-        .lanes()
-        .len()
-        .min(crate::governor::START_LANES as usize);
+    // A download's lanes are this side's to join, and as many as it opened are kept up. Not as many as are up now:
+    // they may have died while the other side listed its folder, and it would stand still without one.
+    let lanes_wanted = if link.opener().is_some() {
+        crate::governor::START_LANES as usize
+    } else {
+        0
+    };
     let mut lane_opening: Option<tokio::task::JoinHandle<()>> = None;
     let mut lane_tried = Instant::now();
     let mut no_lane_since: Option<Instant> = None;

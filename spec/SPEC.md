@@ -954,9 +954,9 @@ Small files wait for a full bundle for 250 ms at most in the C sender (the Rust 
 Nor does it list a big folder again for each session: the C sender goes on with the listing of a download when its
 session ends, for 20 s, or longer when a session of the same device, job and source asks for it again. A listing
 that took 1 s or more is kept for 60 s, but only to go on after a lost connection: a new run under the same job id
-must see what is new. So it is forgotten when the job is done, cancelled or fails, and when all that was asked for has
-arrived (the last JobDone may be what got lost); and it is not used while the job's last session still lives, nor by a
-session that comes more than 10 s after that one ended. Another job always lists the folder itself.
+must see what is new. So it is forgotten when the job is done, cancelled or fails, and when the receiver has every file
+for good (the last JobDone may be what got lost); and it is not used while the job's last session still lives, nor by a
+session that comes more than 10 s after that one ended, or 2 s when every file had been received. Another job always lists the folder itself.
 
 ## 13. Verification
 
