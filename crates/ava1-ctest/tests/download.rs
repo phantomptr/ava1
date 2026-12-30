@@ -9,7 +9,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ava1::gen::{self, JobCancel, JobMap, JobOpen, JobOpenAck, ManifestEnd, Resume};
+use ava1::gen::{
+    self, Durable, JobCancel, JobDone, JobMap, JobOpen, JobOpenAck, ManifestEnd, Received, Resume,
+};
 use ava1::recv::{download_job, LocalSink, RecvOptions};
 use ava1::router::{Inbound, JobLink};
 use ava1::send::Progress;
@@ -609,10 +611,10 @@ fn a_download_that_ends_while_its_reader_is_about_to_wait_is_freed() {
     t.join().unwrap();
 }
 
-/// A client goes away while its open still reads a folder (12 s here), and the device's next session opens the
-/// same job. Pre-fix it was refused, with no reason given, until the whole folder had been read for nobody.
+/// A client goes away while its open still reads a folder (12 s here), and the device's next session opens another
+/// folder under the same job id: that one is not held up by the listing nobody waits for.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_open_whose_client_has_gone_soon_frees_its_job_id() {
+async fn an_open_whose_client_has_gone_does_not_hold_its_job_id() {
     ava1_ctest::c_set_read_allowed(true);
     let d = dir("dl-gone");
     write_tree(&d.join("console/big"), 1300, |_| 1);
@@ -642,27 +644,18 @@ async fn an_open_whose_client_has_gone_soon_frees_its_job_id() {
         .await
         .unwrap();
     let mut link = b.job([0x69; 16]);
-    let (t, mut refused) = (std::time::Instant::now(), 0);
-    loop {
-        // A single file: its own open reads no folder.
-        link.control.send(&open("console/f.bin")).await.unwrap();
-        let ack: JobOpenAck = next_control_of(&mut link, JobOpenAck::TYPE)
-            .await
-            .decode()
-            .unwrap();
-        if ack.status == gen::STATUS_OK {
-            break;
-        }
-        assert_eq!(ack.status, gen::ERR_BUSY);
-        assert!(
-            ack.message.is_some_and(|m| m.contains("still closing")),
-            "refused without a reason"
-        );
-        refused += 1;
-        assert!(t.elapsed() < Duration::from_secs(5), "the id stays taken");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(refused > 0, "the first open had already ended");
+    let t = std::time::Instant::now();
+    // A single file: its own open reads no folder.
+    link.control.send(&open("console/f.bin")).await.unwrap();
+    let ack: JobOpenAck = next_control_of(&mut link, JobOpenAck::TYPE)
+        .await
+        .decode()
+        .unwrap();
+    assert_eq!(ack.status, gen::STATUS_OK, "{:?}", ack.message);
+    assert!(
+        t.elapsed() < Duration::from_secs(5),
+        "it waited for the other one"
+    );
 }
 
 async fn next_control_of(link: &mut JobLink, ty: u8) -> ava1::conn::Frame {
@@ -1362,5 +1355,294 @@ async fn a_download_taken_up_again_reads_only_what_is_missing() {
         } else {
             assert!(read <= 64 << 20, "{read} bytes read, at most 64 MiB missed");
         }
+    }
+}
+
+/// SPEC.md §12.10: to list the folder takes the console 1.5 s, and no connection lasts longer than 0.9 s. The listing
+/// goes on without one, and the sessions after it use it again, so the download ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_takes_longer_to_list_than_a_connection_lasts_downloads() {
+    ava1_ctest::c_set_read_allowed(true);
+    let d = dir("dl-list");
+    let src = d.join("console/big");
+    write_tree(&src, 1900, |i| 3000 + i);
+    let (me, mine) = paired_client(&d.join("peers"));
+    let (p, j) = (d.join("peers"), d.join("jobs"));
+    let srv = CServer::start_data(SECRET, &p, &j, 200, 2000, 2000, 0);
+    let slow = if cfg!(ava1_ctest_sanitize) { 4 } else { 1 };
+    srv.knob("walk_gap_ms", 50 * slow); // every 64 entries, about 30 times
+    srv.knob("walks", 0);
+    let mut sessions = 0;
+    loop {
+        sessions += 1;
+        assert!(sessions <= 60, "no end after 60 sessions");
+        let s = connect(&srv.addr(), me.clone(), mine.clone(), "rust", calm())
+            .await
+            .unwrap();
+        let mut link = s.job([0x73; 16]);
+        let sink = Arc::new(LocalSink::new(d.join("got"), false));
+        let o = ro(&d.join("ejobs"), false);
+        let one = download_job(&mut link, src.to_str().unwrap(), 0, sink, o);
+        let cut = Duration::from_millis(900 * u64::from(slow));
+        let r = tokio::time::timeout(cut, one).await;
+        s.close().await;
+        match r {
+            Ok(Ok(_)) => break,
+            Ok(Err(e)) => eprintln!("session {sessions}: {e}"),
+            Err(_) => {}
+        }
+    }
+    eprintln!("{sessions} sessions, {} listings", srv.walks());
+    assert!(sessions > 1, "one connection was enough");
+    // Again only when a cut came after everything had arrived, right before the end.
+    assert!(srv.walks() <= 3, "it was listed {} times", srv.walks());
+    assert!(same_tree(&src, &d.join("got")));
+}
+
+/// SPEC.md §12.10: tiny files that all fit in one bundle, from a drive that needs 2 s to read them, over a link that is
+/// cut every 0.9 s. Seen by NS2Upload on a Switch 2: nothing ever arrived.
+#[tokio::test(flavor = "multi_thread")]
+async fn tiny_files_from_a_slow_drive_get_through_a_link_that_is_cut_all_the_time() {
+    ava1_ctest::c_set_read_allowed(true);
+    let d = dir("dl-tiny-cut");
+    let src = d.join("console/tiny");
+    write_tree(&src, 700, |_| 50);
+    let (me, mine) = paired_client(&d.join("peers"));
+    let (p, j) = (d.join("peers"), d.join("jobs"));
+    let srv = CServer::start_data(SECRET, &p, &j, 200, 2000, 2000, 0);
+    let slow = if cfg!(ava1_ctest_sanitize) { 4 } else { 1 };
+    srv.knob("read_gap_ms", 3 * slow); // after every file
+    let mut sessions = 0;
+    loop {
+        sessions += 1;
+        assert!(sessions <= 60, "no end after 60 sessions");
+        let s = connect(&srv.addr(), me.clone(), mine.clone(), "rust", calm())
+            .await
+            .unwrap();
+        let mut link = s.job([0x7a; 16]);
+        let sink = Arc::new(LocalSink::new(d.join("got"), false));
+        let o = ro(&d.join("ejobs"), false);
+        let one = download_job(&mut link, src.to_str().unwrap(), 0, sink, o);
+        let cut = Duration::from_millis(900 * u64::from(slow));
+        let r = tokio::time::timeout(cut, one).await;
+        s.close().await;
+        if matches!(r, Ok(Ok(_))) {
+            break;
+        }
+    }
+    eprintln!("{sessions} sessions");
+    assert!(sessions > 1, "one connection was enough");
+    assert!(same_tree(&src, &d.join("got")));
+}
+
+/// Both lanes die while the console still lists the folder, and the control connection lives on. Seen by Emutron: the
+/// download went by the lanes it had when the listing came, none, joined no new one and stood still.
+#[tokio::test(flavor = "multi_thread")]
+async fn lanes_that_die_while_the_folder_is_listed_are_joined_again() {
+    ava1_ctest::c_set_read_allowed(true);
+    let d = dir("dl-lanes-list");
+    let src = d.join("console/f");
+    write_tree(&src, 640, |i| 2000 + i);
+    let (me, mine) = paired_client(&d.join("peers"));
+    let (p, j) = (d.join("peers"), d.join("jobs"));
+    let srv = CServer::start_data(SECRET, &p, &j, 200, 2000, 2000, 0);
+    srv.knob("walk_gap_ms", 150); // 11 times: 1.6 s
+    let proxy = ava1_chaos::ChaosProxy::start(srv.addr().parse().unwrap(), Default::default())
+        .await
+        .unwrap();
+    let s = connect(&proxy.addr.to_string(), me, mine, "rust", calm())
+        .await
+        .unwrap();
+    let mut link = s.job([0x7b; 16]);
+    let watch = s.job([0x7c; 16]); // sees the session's lanes
+    let sink = Arc::new(LocalSink::new(d.join("got"), false));
+    let o = ro(&d.join("ejobs"), false);
+    let run = download_job(&mut link, src.to_str().unwrap(), 0, sink, o);
+    let cut = async {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(watch.lanes().len(), 2, "the lanes are not up yet");
+        proxy.kill_newest_lane();
+        proxy.kill_newest_lane();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(watch.lanes().is_empty(), "a lane lives on");
+    };
+    let limit = tokio::time::timeout(Duration::from_secs(20), run);
+    let (r, ()) = tokio::join!(limit, cut);
+    r.expect("it stands still").unwrap();
+    assert!(same_tree(&src, &d.join("got")));
+}
+
+/// A listing serves only to go on after a lost connection (SPEC.md §12.10). NS2Upload, on a Switch 2: a backup that
+/// had ended, a file added, the same backup at once: it ended well, without the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_run_of_a_download_sees_what_is_new_in_the_folder() {
+    ava1_ctest::c_set_read_allowed(true);
+    let d = dir("dl-list-new");
+    let src = d.join("console/f");
+    write_tree(&src, 300, |_| 10);
+    let (me, mine) = paired_client(&d.join("peers"));
+    let (p, j) = (d.join("peers"), d.join("jobs"));
+    let srv = CServer::start_data(SECRET, &p, &j, 200, 2000, 2000, 0);
+    srv.knob("walk_gap_ms", 40);
+    srv.knob("walk_slow_ms", 100); // so this one, 0.2 s, is worth keeping
+    let connect_ = || async {
+        connect(&srv.addr(), me.clone(), mine.clone(), "rust", calm())
+            .await
+            .unwrap()
+    };
+    let got = d.join("got");
+    let run = |s: Arc<ava1::session::Session>, src: std::path::PathBuf| {
+        let (got, ejobs) = (got.clone(), d.join("ejobs"));
+        async move {
+            let mut link = s.job([0x74; 16]);
+            let sink = Arc::new(LocalSink::new(got, false));
+            let o = ro(&ejobs, false);
+            download(&mut link, src.to_str().unwrap(), 0, sink, o)
+                .await
+                .unwrap();
+        }
+    };
+    // Done, then again at once: over the same session, and over a new one.
+    let s = Arc::new(connect_().await);
+    run(s.clone(), src.clone()).await;
+    assert!(same_tree(&src, &got));
+    std::fs::write(src.join("d00/new"), b"new").unwrap();
+    run(s.clone(), src.clone()).await;
+    assert!(
+        same_tree(&src, &got),
+        "same session: the new file is missing"
+    );
+    std::fs::write(src.join("d00/newer"), b"newer").unwrap();
+    std::fs::write(src.join("d00/new"), b"written anew").unwrap();
+    drop(s);
+    let s = Arc::new(connect_().await);
+    run(s, src.clone()).await;
+    assert!(same_tree(&src, &got), "new session: something is missing");
+}
+
+/// What becomes of a job's listing, seen by the hash of the manifest the console sends: a job is opened, `then` happens
+/// on its session, a file is added, and the job is opened again, on a new session unless the first goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_serves_only_after_a_lost_connection() {
+    ava1_ctest::c_set_read_allowed(true);
+    let d = dir("dl-list-kept");
+    let src = d.join("console/f");
+    write_tree(&src, 300, |_| 10);
+    let (me, mine) = paired_client(&d.join("peers"));
+    let (p, j) = (d.join("peers"), d.join("jobs"));
+    let srv = CServer::start_data(SECRET, &p, &j, 200, 2000, 2000, 0);
+    srv.knob("walk_gap_ms", 40);
+    srv.knob("walk_slow_ms", 100);
+    srv.knob("walk_again_ms", 4000);
+    let open = |s: &ava1::session::Session, job: [u8; 16]| {
+        let mut link = s.job(job);
+        let root = src.to_str().unwrap().to_string();
+        async move {
+            let q = JobOpen {
+                job_id: job,
+                kind: gen::JOB_DOWNLOAD,
+                root,
+                credit: Some(4 << 20),
+                ..Default::default()
+            };
+            link.control.send(&q).await.unwrap();
+            let end = next_control_of(&mut link, ManifestEnd::TYPE).await;
+            (end.decode::<ManifestEnd>().unwrap().manifest_hash, link)
+        }
+    };
+    // (what happens, the listing is used again)
+    let cases = [
+        ("cut", true),
+        ("cut, long ago", false),
+        ("done", false),
+        ("cancelled", false),
+        ("everything is there for good, then cut", false),
+        ("the session goes on", false),
+        ("another job", false),
+        ("everything arrived, then cut", true),
+        ("everything arrived, then cut, a while ago", false),
+        ("cut, a while ago", true),
+    ];
+    for (k, (what, again)) in cases.into_iter().enumerate() {
+        let job = [0x80 + k as u8; 16];
+        let s = connect(&srv.addr(), me.clone(), mine.clone(), "rust", calm())
+            .await
+            .unwrap();
+        let takes_all = matches!(k, 4 | 7 | 8);
+        if takes_all {
+            let link = s.job(job);
+            link.opener().unwrap().open().await.unwrap();
+        }
+        let (before, mut link) = open(&s, job).await;
+        let map = JobMap {
+            job_id: job,
+            last: 1,
+            ..Default::default()
+        };
+        match k {
+            2 => {
+                let done = JobDone {
+                    job_id: job,
+                    ..Default::default()
+                };
+                link.control.send(&done).await.unwrap();
+            }
+            3 => {
+                let c = JobCancel {
+                    job_id: job,
+                    reason: gen::ERR_CANCELLED,
+                };
+                link.control.send(&c).await.unwrap();
+            }
+            _ if takes_all => {
+                link.control.send(&map).await.unwrap();
+                let end = tokio::time::Instant::now() + Duration::from_millis(1000);
+                while let Ok(Some(f)) = tokio::time::timeout_at(end, link.rx.recv()).await {
+                    if let Inbound::Lane { lane, frame } = f {
+                        let r = Received {
+                            job_id: job,
+                            lane,
+                            seq: frame.channel,
+                        };
+                        link.control.send(&r).await.unwrap();
+                    }
+                }
+                if k == 4 {
+                    let all = Durable {
+                        job_id: job,
+                        files: vec![gen::FileRun {
+                            first: 0,
+                            count: 10_000,
+                        }],
+                        ..Default::default()
+                    };
+                    link.control.send(&all).await.unwrap();
+                }
+            }
+            _ => {}
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(link);
+        let mut held = Some(s);
+        if k != 5 {
+            held.take().unwrap().close().await;
+        }
+        tokio::time::sleep(Duration::from_millis(match k {
+            1 => 4600,
+            8 | 9 => 2600,
+            _ => 200,
+        }))
+        .await;
+        std::fs::write(src.join(format!("new{k}")), b"new").unwrap();
+        // (A new session of the device would end the old one.)
+        let s2 = match held {
+            Some(s) => s,
+            None => connect(&srv.addr(), me.clone(), mine.clone(), "rust", calm())
+                .await
+                .unwrap(),
+        };
+        let (now, _link) = open(&s2, if k == 6 { [0x90; 16] } else { job }).await;
+        assert_eq!(now == before, again, "{what}");
+        s2.close().await;
     }
 }

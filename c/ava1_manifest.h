@@ -35,6 +35,8 @@ int ava1_path_ok(const uint8_t *p, size_t n);
 int ava1_mstore_reserve(ava1_mstore_t *m, uint32_t n);
 int ava1_mstore_add(ava1_mstore_t *m, const ava1_manifest_entry_t *e);
 int ava1_mstore_add_page(ava1_mstore_t *m, const ava1_manifest_page_t *p);
+/* A copy of a walked store (one without roots). 0, or -1 when there is no memory. */
+int ava1_mstore_copy(ava1_mstore_t *to, const ava1_mstore_t *from);
 void ava1_mstore_hash(const ava1_mstore_t *m, uint8_t out[32]);
 /* NULL when id >= n. */
 const char *ava1_mstore_path(const ava1_mstore_t *m, uint32_t id);

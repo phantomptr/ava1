@@ -406,6 +406,23 @@ int ava1_mstore_single(ava1_mstore_t *m, const char *file) {
     return ava1_mstore_add(m, &w);
 }
 
+int ava1_mstore_copy(ava1_mstore_t *to, const ava1_mstore_t *from) {
+    memset(to, 0, sizeof *to);
+    to->e = malloc((size_t)(from->n ? from->n : 1) * sizeof *to->e);
+    to->arena = malloc(from->arena_len ? from->arena_len : 1);
+    if (!to->e || !to->arena || from->nroots) {
+        ava1_mstore_free(to);
+        return -1;
+    }
+    if (from->n) memcpy(to->e, from->e, (size_t)from->n * sizeof *to->e);
+    if (from->arena_len) memcpy(to->arena, from->arena, from->arena_len);
+    to->n = to->cap = from->n;
+    to->arena_len = to->arena_cap = from->arena_len;
+    to->files = from->files;
+    to->bytes = from->bytes;
+    return 0;
+}
+
 void ava1_mstore_free(ava1_mstore_t *m) {
     free(m->e);
     free(m->roots);

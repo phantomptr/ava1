@@ -3,6 +3,22 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## 1.0.35
+
+Downloads over a connection that keeps breaking, second part. The wire format and the journal are unchanged. The first
+three points are the console's side (C), the last one is the computer's (Rust).
+
+- Downloading a folder with thousands of files from a console over a connection that keeps breaking: to list the folder
+  takes the console several seconds, and every new connection began that again, so the download could never start. Now
+  the listing goes on without a connection, and the next one uses it. It serves only to go on after a lost connection:
+  a new run of the same download always sees what is new in the folder.
+- Thousands of tiny files from a slow drive over such a connection: the console sent the first of them only when it had
+  read about 1 MB, which can take seconds. Now what it has goes out after a quarter of a second at the latest.
+- A new download under the id of one whose connection has just ended is no longer refused as "still closing" while the
+  console reads the old one's folder.
+- A download stood still when its data connections broke while the console was still listing the folder and the control
+  connection lived on. It now opens new ones.
+
 ## 1.0.34
 
 A transfer over a connection that breaks again and again now gets on every time. The wire format and the journal are

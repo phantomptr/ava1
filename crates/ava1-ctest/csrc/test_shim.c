@@ -2325,6 +2325,9 @@ int ava1_test_server_start_data(const uint8_t secret[32], const char *peers_path
     __atomic_store_n(&ava1_send_test_fail_writer_starts, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&ava1_send_test_retry_gap_ms, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&ava1_send_test_walk_gap_ms, 0, __ATOMIC_SEQ_CST);
+    ava1_send_walk_slow_ms = 1000;
+    ava1_send_walk_keep_ms = 60000;
+    ava1_send_walk_again_ms = 10000;
     __atomic_store_n(&ava1_send_test_read_gap_ms, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&ava1_send_test_small_reads, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_fault_id, UINT32_MAX - 1, __ATOMIC_SEQ_CST);
@@ -2669,6 +2672,10 @@ int ava1_test_data_knob(const char *name, uint32_t v) {
     else if (!strcmp(name, "send_chunk")) __atomic_store_n(&c->send_chunk, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "ended_ms")) __atomic_store_n(&c->ended_ms, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "retry_gap_ms")) __atomic_store_n(&ava1_send_test_retry_gap_ms, v, __ATOMIC_SEQ_CST);
+    else if (!strcmp(name, "walk_slow_ms")) ava1_send_walk_slow_ms = v; /* these three before a job is opened */
+    else if (!strcmp(name, "walk_again_ms")) ava1_send_walk_again_ms = v;
+    else if (!strcmp(name, "walk_keep_ms")) ava1_send_walk_keep_ms = v;
+    else if (!strcmp(name, "walks")) __atomic_store_n(&ava1_send_test_walks, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "walk_gap_ms")) __atomic_store_n(&ava1_send_test_walk_gap_ms, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "read_gap_ms")) __atomic_store_n(&ava1_send_test_read_gap_ms, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "send_fail")) __atomic_store_n(&ava1_send_test_fail_sends, v, __ATOMIC_SEQ_CST);
@@ -2730,6 +2737,7 @@ uint32_t ava1_test_fd_peak(int which) {
 
 /* Chunk bytes the download sender has queued since the counter was last set (knob
  * "chunk_bytes"). */
+uint32_t ava1_test_send_walks(void) { return __atomic_load_n(&ava1_send_test_walks, __ATOMIC_SEQ_CST); }
 uint64_t ava1_test_send_read_bytes(void) { return __atomic_load_n(&ava1_send_test_read_bytes, __ATOMIC_SEQ_CST); }
 uint64_t ava1_test_send_chunk_bytes(void) { return __atomic_load_n(&ava1_send_test_chunk_bytes, __ATOMIC_SEQ_CST); }
 

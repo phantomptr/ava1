@@ -133,6 +133,7 @@ static void *house_main(void *arg) {
     while (D.running) {
         __atomic_add_fetch(&ava1_house_ticks, 1, __ATOMIC_RELAXED);
         ava1_job_reap(ava1_mono_ms());
+        ava1_send_forget_walks(0);
         ava1_platform_sleep_ms(100);
     }
     return NULL;
@@ -442,6 +443,7 @@ void ava1_data_stop(void) {
     pthread_join(D.recover, NULL);
     ava1_job_free_all();
     ava1_send_forget_hashes();
+    ava1_send_forget_walks(1);
     ava1_apply_rb_keep_clear(); /* a restart reads everything back again */
 }
 
