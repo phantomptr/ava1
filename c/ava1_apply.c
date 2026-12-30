@@ -1718,6 +1718,24 @@ static void pend_gate_idle(void *a) {
     }
 }
 
+/* A copy's file is about to get its final name. In a new folder that name is not final yet, and a game's param files
+ * are put in place at the very end: finish() asks for those (copy_may_land). 0 when the copy was cancelled. */
+static int name_taken(ava1_job_t *j) {
+    int ok;
+    if (j->kind != AVA1_JOB_COPY || j->staged) return 1;
+    pthread_mutex_lock(&j->mu);
+    ok = !j->stopping;
+    if (ok && ++j->names_n + j->files_done >= j->m.files && !has_held(j)) j->copy_late = 1;
+    pthread_mutex_unlock(&j->mu);
+    return ok;
+}
+
+/* Counted in files_done now, or (`lost`) not in its place after all. Caller holds j->mu. */
+static void name_settled_locked(ava1_job_t *j, int lost) {
+    if (j->names_n) j->names_n--;
+    if (lost) j->copy_late = 0;
+}
+
 /* Small files wait here (holding their fd) until a sync batch covers them. */
 static void pend_add(ava1_job_t *j, uint32_t id, int fd, const uint8_t root[32], const ava1_ploc_t *loc) {
     pthread_mutex_lock(&j->mu);
@@ -1756,11 +1774,14 @@ static void pend_add(ava1_job_t *j, uint32_t id, int fd, const uint8_t root[32],
         else memset(&j->pend_loc[j->pend_n], 0, sizeof j->pend_loc[0]);
         j->pend_fd[j->pend_n++] = fd;
         if (fd >= 0) j->pend_n_fd++;
-    } else if (fd >= 0) {
-        close(fd); /* out of memory: the file will be in no batch and is sent again on resume */
-        ava1_pend_release(1);
-    } else if (loc) {
-        pack_unref_locked(j, loc->seg, loc->len);
+    } else { /* out of memory: the file will be in no batch and is sent again on resume */
+        name_settled_locked(j, 1);
+        if (fd >= 0) {
+            close(fd);
+            ava1_pend_release(1);
+        } else if (loc) {
+            pack_unref_locked(j, loc->seg, loc->len);
+        }
     }
     pthread_mutex_unlock(&j->mu);
 }
@@ -1792,6 +1813,7 @@ static int apply_record_logged(ava1_job_t *j, const ava1_bundle_record_t *r, con
         if (sweep_step(j, 1) <= 0) pend_gate_idle(j);
     }
     if ((rc = pack_append(j, r, &loc)) != 0) return rc;
+    if (!name_taken(j)) goto fail; /* rc is 0: cancelled */
     fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (fd < 0 && errno == ENOENT && mkparents(path) == 0) fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (fd < 0) {
@@ -1903,6 +1925,10 @@ static int apply_claimed(ava1_job_t *j, const ava1_bundle_record_t *r, const ava
     ava1_apply_path(j, r->file_id, 0, path, sizeof path);
     if (j->log_small) return apply_record_logged(j, r, e, path, root);
     if (!ava1_pend_reserve(pend_gate_stopping, pend_gate_idle, j)) return 0; /* stopping */
+    if (!name_taken(j)) {
+        ava1_pend_release(1);
+        return 0;
+    }
     fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (fd < 0 && errno == ENOENT && mkparents(path) == 0) fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (fd < 0) {
@@ -3159,6 +3185,7 @@ static void sync_batch(ava1_job_t *j) {
         if (!ava1_bits_get(&j->done, ids[i])) {
             ava1_bits_set(&j->done, ids[i]);
             j->files_done++;
+            name_settled_locked(j, 0);
             j->bytes_durable += j->m.e[ids[i]].size;
         }
         if (logmode) { /* done, but only durable through the log until the sweep reaches it */
@@ -4732,6 +4759,7 @@ static void commit_large(ava1_job_t *j, uint32_t id) {
                 return;
             }
         }
+        if (!name_taken(j)) return; /* cancelled: its part file goes */
         if ((err = ava1_apply_fault ? ava1_apply_fault(j, AVA1_HOOK_RENAMED, id) : 0) != 0 || rename(part, fin) != 0) {
             int e = err ? err : errno;
             if (in_the_way(e)) commit_fail(j, AVA1_ERR_EXISTS, "something is already where the file goes", e, 1);
@@ -4781,6 +4809,7 @@ static void commit_large(ava1_job_t *j, uint32_t id) {
         pthread_mutex_lock(&j->mu);
         ava1_bits_set(&j->done, id);
         j->files_done++;
+        name_settled_locked(j, 0);
         pthread_mutex_unlock(&j->mu);
         emit_durable(j, &r, 1, NULL, 0);
     }
@@ -4796,6 +4825,22 @@ static void run_commit(ava1_job_t *j, uint32_t id) {
     j->commits_inflight--;
     pthread_cond_broadcast(&j->cv);
     pthread_mutex_unlock(&j->mu);
+}
+
+int ava1_apply_too_late(const ava1_job_t *j) {
+    return j->kind == AVA1_JOB_COPY && j->final_status == AVA1_STATUS_OK && (j->copy_late || j->finished);
+}
+
+/* Asked right before a copy puts the last of its work in place. 0 when it was cancelled before: nothing is put
+ * there. Else no cancel stops it any more. Other jobs: always 1. */
+static int copy_may_land(ava1_job_t *j) {
+    int ok = 1;
+    if (j->kind != AVA1_JOB_COPY) return 1;
+    pthread_mutex_lock(&j->mu);
+    if (j->stopping && !j->copy_late) ok = 0;
+    else j->copy_late = 1;
+    pthread_mutex_unlock(&j->mu);
+    return ok;
 }
 
 /* commit_large on a worker: queued here, run by run_work. The queue item names the file;
@@ -4953,6 +4998,7 @@ static void finish(ava1_job_t *j) {
                 return;
             }
         }
+        if (!copy_may_land(j)) return; /* cancelled: the job's end clears it */
         if (rename(j->base, j->root) != 0) {
             e = errno;
             if (in_the_way(e))
@@ -4984,6 +5030,7 @@ static void finish(ava1_job_t *j) {
             return;
         }
     }
+    if (!copy_may_land(j)) return;
     /* The sweep knows a held file by its .ava-hold name: a merge that has one settles before the rename, or
      * the sweep would make the file again under that name and never sync the one in place. */
     if (!j->staged && has_held(j) && (e = ava1_pack_drain(j)) != 0) {
@@ -5003,6 +5050,7 @@ void ava1_apply_finish_landed(ava1_job_t *j) {
     char parent[PATH_CAP];
     int err;
     j->landed = 1;
+    (void)copy_may_land(j);
     parent_of(j->root, parent, sizeof parent);
     err = release_held(j, j->root); /* stopped after the staging rename, before the release */
     if (err) {

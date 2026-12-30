@@ -162,7 +162,8 @@ static void clear_parts(ava1_job_t *j) {
     uint32_t i;
     for (i = 0; i < j->m.n; i++) {
         ava1_lfile_t *lf = j->lf ? j->lf[i] : NULL;
-        if (!lf || lf->committed || ava1_bits_get(&j->done, i)) continue;
+        /* `committed` does not say that the part file has its final name: a cancel or a failure can come between. */
+        if (!lf || ava1_bits_get(&j->done, i)) continue;
         ava1_apply_path(j, i, 0, fin, sizeof fin);
         shut(&lf->fd); /* or the space stays taken while the job is listed */
         shut(&lf->ob_fd);

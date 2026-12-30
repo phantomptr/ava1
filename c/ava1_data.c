@@ -1760,7 +1760,7 @@ static int route(const uint8_t sid[16], const uint8_t peer[32], uint8_t type, co
             if (ava1_job_cancel_decode(body, len, &c) == 0 && c.reason == AVA1_ERR_VERIFY)
                 ava1_log_job_event("damaged-gave-up", j, AVA1_ERR_VERIFY);
         }
-        if (!other) j->stopping = 1; /* now, not on the thread: a JobOpen right behind this must not take the job up */
+        if (!other && j->kind != AVA1_JOB_COPY) j->stopping = 1; /* now, not on the thread: a JobOpen right behind this must not take the job up */
         if (!other && ava1_data_spawn(cancel_main, j) == 0) return 0; /* the thread has our reference */
         break;
     }

@@ -104,6 +104,9 @@ void ava1_apply_done_again(ava1_job_t *j);
 /* The staged tree was renamed before a crash or sync failure: sync its parent and
  * journal a fresh Done before a resumed move can remove its source. */
 void ava1_apply_finish_landed(ava1_job_t *j);
+/* A cancel of this copy comes too late: what it made is in its place, or is just being put there, and nothing has
+ * failed. Caller holds j->mu. */
+int ava1_apply_too_late(const ava1_job_t *j);
 /* Finished file `i` is in `tree`, whatever it holds. */
 int ava1_apply_file_there(const ava1_job_t *j, const char *tree, uint32_t i);
 /* Sets in `lost` (made by the caller, one bit per entry) every finished file that is not in `tree`, the job's

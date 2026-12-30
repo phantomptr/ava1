@@ -300,6 +300,35 @@ static int running_now(const uint8_t id[16]) {
     return r;
 }
 
+/* The same item from the job table, for an upload of the caller's whose journal cannot be read now: it is open for
+ * its job, and a Switch opens no file that is open for writing. `root` holds AVA1_MAX_PATH + 1 bytes. 1, or 0 when it
+ * is not listed, not the caller's, or not unfinished. */
+static int from_table(const uint8_t id[16], const uint8_t peer[32], char *root, ava1_parked_job_t *e) {
+    ava1_job_t *j = ava1_job_find(id);
+    int ok;
+    if (!j) return 0;
+    pthread_mutex_lock(&j->mu);
+    ok = j->kind == AVA1_JOB_UPLOAD && j->has_jnl_owner && memcmp(j->jnl_owner, peer, 32) == 0 && j->have_manifest &&
+         !(j->finished && final_status(j->final_status));
+    if (ok) {
+        memset(e, 0, sizeof *e);
+        memcpy(e->job_id, id, 16);
+        e->flags = j->flags;
+        e->staged = (uint8_t)((j->staged ? 1 : 0) | (j->dest_held ? AVA1_STAGED_HELD : 0));
+        snprintf(root, AVA1_MAX_PATH + 1, "%s", j->root);
+        e->root = (const uint8_t *)root;
+        e->root_len = (uint16_t)strlen(root);
+        e->files_total = j->m.files;
+        e->bytes_total = j->m.bytes;
+        e->files_done = j->files_done;
+        e->bytes_done = j->bytes_durable < j->m.bytes ? j->bytes_durable : j->m.bytes;
+        shape_of(&j->m, e->shape);
+    }
+    pthread_mutex_unlock(&j->mu);
+    ava1_job_put(j);
+    return ok;
+}
+
 int ava1_parked_list(const uint8_t peer[32], const uint8_t *body, uint32_t len, uint8_t *out, size_t cap,
                      size_t *out_len) {
     const ava1_data_cfg_t *cfg = ava1_data_cfg();
@@ -329,14 +358,20 @@ int ava1_parked_list(const uint8_t peer[32], const uint8_t *body, uint32_t len, 
         uint8_t *jb;
         size_t jn = 0;
         end_t e;
+        int mine;
         if (parse_id(de->d_name, id) != 0) continue;
         snprintf(dir, DIR_CAP, "%s/%s", cfg->jobs_dir, de->d_name);
-        if (peek_mine(dir, peer, ob, AVA1_MAX_PATH + 256, &o) != 1) continue;
-        if (!(jb = read_journal(dir, &jn))) continue;
-        memset(&e, 0, sizeof e);
-        each_record(jb, jn, end_visit, &e);
-        free(jb);
-        if (e.done) continue; /* finished, or ended for good: nothing to take up */
+        mine = peek_mine(dir, peer, ob, AVA1_MAX_PATH + 256, &o);
+        if (mine == AVA1_JNL_LATER) {
+            ava1_parked_job_t pj;
+            if (!from_table(id, peer, (char *)ob, &pj)) continue;
+        } else {
+            if (mine != 1 || !(jb = read_journal(dir, &jn))) continue;
+            memset(&e, 0, sizeof e);
+            each_record(jb, jn, end_visit, &e);
+            free(jb);
+            if (e.done) continue; /* finished, or ended for good: nothing to take up */
+        }
         if (nc == ccap) {
             ccap = ccap ? 2 * ccap : 32;
             if (!(grown = realloc(c, ccap * sizeof *c))) {
@@ -364,18 +399,24 @@ int ava1_parked_list(const uint8_t peer[32], const uint8_t *body, uint32_t len, 
         ava1_jnl_open_t o;
         uint8_t *jb;
         size_t jn = 0;
+        int mine;
         ava1_job_dir(cfg->jobs_dir, c[k].id, dir, DIR_CAP);
         /* Read again: the directory may have gone or changed since the walk. */
-        if (peek_mine(dir, peer, ob, AVA1_MAX_PATH + 256, &o) != 1 || !(jb = read_journal(dir, &jn))) continue;
-        memset(&pj, 0, sizeof pj);
-        memcpy(pj.job_id, c[k].id, 16);
-        pj.flags = o.flags;
-        pj.staged = o.staged;
+        mine = peek_mine(dir, peer, ob, AVA1_MAX_PATH + 256, &o);
+        if (mine == AVA1_JNL_LATER) {
+            if (!from_table(c[k].id, peer, (char *)ob, &pj)) continue;
+        } else {
+            if (mine != 1 || !(jb = read_journal(dir, &jn))) continue;
+            memset(&pj, 0, sizeof pj);
+            memcpy(pj.job_id, c[k].id, 16);
+            pj.flags = o.flags;
+            pj.staged = o.staged;
+            pj.root = o.root;
+            pj.root_len = o.root_len;
+            summarize(dir, jb, jn, o.manifest_hash, &pj);
+            free(jb);
+        }
         pj.mtime = c[k].mtime;
-        pj.root = o.root;
-        pj.root_len = o.root_len;
-        summarize(dir, jb, jn, o.manifest_hash, &pj);
-        free(jb);
         pj.running = (uint8_t)running_now(c[k].id);
         if (ava1_parked_job_append(&iw, &pj) != 0) break;
         res.jobs_count++;
@@ -453,7 +494,10 @@ int ava1_parked_discard(const uint8_t peer[32], const uint8_t *body, uint32_t le
     mine = peek_mine(dir, peer, ob, AVA1_MAX_PATH + 256, &o);
     if (mine == AVA1_JNL_LATER && (j = ava1_job_find(r.job_id)) != NULL) {
         /* Parked in the table, its journal may be open: this caller's own is closed first, then read. */
-        if (memcmp(j->owner, peer, 32) != 0) ava1_job_put(j);
+        if (memcmp(j->owner, peer, 32) != 0) {
+            ava1_job_put(j);
+            mine = 0; /* somebody else's */
+        }
         else if (ava1_job_retire_parked(j) == 0) mine = peek_mine(dir, peer, ob, AVA1_MAX_PATH + 256, &o);
     }
     if (mine != 1) {
@@ -478,6 +522,10 @@ int ava1_parked_discard(const uint8_t peer[32], const uint8_t *body, uint32_t le
         rc = AVA1_ERR_BUSY;
         goto out;
     }
+    /* So is its destination, until its files are gone: a new upload there would lose its own empty <root> to the
+     * rmdir below. The root first: others look at it only once the kind is set. */
+    memcpy(hold->root, root, (size_t)o.root_len + 1);
+    hold->kind = AVA1_JOB_UPLOAD;
     {
         uint32_t ms = __atomic_load_n(&ava1_parked_test_discard_delay_ms, __ATOMIC_RELAXED);
         if (ms) ava1_platform_sleep_ms(ms);

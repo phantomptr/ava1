@@ -30,6 +30,7 @@
 #include "ava1_job.h"
 #include "ava1_pairlimit.h"
 #include "ava1_journal.h"
+#include "ava1_parked.h"
 #include "ava1_manifest.h"
 #include "ava1_ranges.h"
 #include "ava1_send.h"
@@ -1265,6 +1266,8 @@ static uint32_t g_remake_fault = UINT32_MAX - 1;    /* a file whose remake after
 static uint32_t g_reopen_touch = UINT32_MAX - 1;    /* a file whose times change between that close and open */
 static int g_hold_synced;                           /* batches wait at BATCH_SYNCED (data fsynced, nothing recorded yet) while set */
 static uint32_t g_synced_held;                      /* batches waiting there now */
+/* A slow drive: this long after a file (or a new folder) got its final name, and before a large file gets it. */
+static uint32_t g_renamed_ms, g_verified_ms;
 static void t_hook(ava1_job_t *j, int point, uint32_t id) {
     if (point == __atomic_load_n(&g_arm_point, __ATOMIC_SEQ_CST)) { /* fsync fault, armed for this point */
         ava1_fsync_test_errno = g_arm_errno;
@@ -1291,6 +1294,10 @@ static void t_hook(ava1_job_t *j, int point, uint32_t id) {
                 free(w);
             }
         }
+    }
+    if (point == AVA1_HOOK_COMMIT_VERIFIED || point == AVA1_HOOK_RENAMED) {
+        uint32_t ms = __atomic_load_n(point == AVA1_HOOK_RENAMED ? &g_renamed_ms : &g_verified_ms, __ATOMIC_SEQ_CST);
+        if (ms) ava1_platform_sleep_ms(ms);
     }
     if (point == AVA1_HOOK_BATCH_SYNCED && __atomic_load_n(&g_hold_synced, __ATOMIC_SEQ_CST)) {
         __atomic_add_fetch(&g_synced_held, 1, __ATOMIC_SEQ_CST);
@@ -2355,6 +2362,7 @@ int ava1_test_server_start_data(const uint8_t secret[32], const char *peers_path
 void ava1_test_server_stop_data(void) {
     ava1_server_stop();
     ava1_data_stop();
+    ava1_apply_hook = NULL;
 }
 
 
@@ -2641,6 +2649,15 @@ int ava1_test_data_knob(const char *name, uint32_t v) {
     }
     else if (!strcmp(name, "copy_walk_delay_ms")) __atomic_store_n(&ava1_copy_test_walk_delay_ms, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "journal_open_mode")) __atomic_store_n(&ava1_jnl_test_open_mode, (int)v, __ATOMIC_SEQ_CST);
+    else if (!strcmp(name, "discard_delay_ms")) __atomic_store_n(&ava1_parked_test_discard_delay_ms, v, __ATOMIC_SEQ_CST);
+    else if (!strcmp(name, "renamed_delay_ms")) {
+        __atomic_store_n(&g_renamed_ms, v, __ATOMIC_SEQ_CST);
+        if (v) ava1_apply_hook = t_hook; /* before the job starts; off again when the server stops */
+    }
+    else if (!strcmp(name, "verified_delay_ms")) {
+        __atomic_store_n(&g_verified_ms, v, __ATOMIC_SEQ_CST);
+        if (v) ava1_apply_hook = t_hook; /* before the job starts; off again when the server stops */
+    }
     else if (!strcmp(name, "copy_delete_delay_ms")) __atomic_store_n(&ava1_copy_test_delete_delay_ms, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "copy_crash_before_delete"))
         __atomic_store_n(&ava1_copy_test_crash_before_delete, (int)v, __ATOMIC_SEQ_CST);
