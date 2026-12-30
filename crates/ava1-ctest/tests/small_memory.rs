@@ -138,11 +138,12 @@ async fn a_download_keeps_to_its_memory_settings() {
     assert!(all > bytes.len(), "by default all of it: {all}");
     assert!(largest > chunk && largest < 5 << 20, "{largest}");
 
-    srv.knob("send_window", 5 * MIB);
+    // Room for the 8 small chunks a session begins with (SPEC.md §12.10) and one of the size asked for.
+    srv.knob("send_window", 12 * MIB);
     srv.knob("send_ahead", MIB);
     srv.knob("send_chunk", 2 * MIB + 7); // whole MiB
     let (all, largest) = sent_without_credit(&s, [0x72; 16], &src).await;
-    assert!(all > chunk && all <= 5 << 20, "{all}");
+    assert!(all > 8 << 20 && all <= 12 << 20, "{all}");
     // Its message (34 bytes) and what its two blocks hash to (SPEC.md §13.6).
     assert_eq!(largest, chunk + 34 + 10 + 2 * 32);
 

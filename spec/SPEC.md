@@ -944,6 +944,13 @@ folder). A `FileRetry` or a new start of the file voids it. It is best effort: a
 an unknown data-plane type. The Rust side lists the files in `Progress::changed_files`; the C sender also logs them
 (`source-changed`), for its on-device copies too.
 
+12.10 A link that is cut all the time (informative; nothing on the wire). A session must get something new through,
+however short it is, or a transfer starts the same work over and over. A sender therefore begins every session with
+a few chunks of one group (8 in both implementations), and it does not read again for a file's root what an earlier
+session has read: it keeps the hashes of the groups, in a file (`SendOptions::persist`) or in memory (at most 8 files
+and 8 MiB of hashes), and uses them as long as the file has the same size and time of last write. A wrong one is
+found by the receiver, which compares the root (§13.4) and asks for the file again.
+
 ## 13. Verification
 
 13.1 A file's root is its standard BLAKE3 hash. Files are hashed in groups of 1 MiB
@@ -969,7 +976,9 @@ of each partial file that its last durable batch covers and compares them with t
 mismatch drops those ranges from the map. The C node re-hashes only that batch and trusts older
 durable groups to the journal — version 1 never requires re-verifying every durable group of a
 partial file. A receiver may check more: the Rust receiver re-hashes every durable group of
-every partial file and resets a file on any mismatch. The verify policy re-hashes whole files.
+every partial file and resets a file on any mismatch, except those that the same run of the program has written or
+checked before, as long as nobody else has written to the file since (its times and size are those of the run's own
+last write; on a drive with coarse times, up to 2 s on exFAT, a change right after it is not seen): read again at every reconnect, a large file would never get on (§12.10). The verify policy re-hashes whole files.
 A finished file whose path no longer exists (someone deleted it since) is not in the map either, also when
 the job had ended: the receiver looks for each one, and the sender sends the missing ones again. A path that
 exists counts whatever it holds, since a finished file is its owner's to change. (A staged tree is the job's alone

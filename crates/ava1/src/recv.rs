@@ -6,7 +6,7 @@
 //! the peer while the batch's fsyncs run — the same journal (SPEC.md §14)
 //! and outboards, the same on-disk layout. (The formats are shared, the journals are not:
 //! each side resumes only the jobs it journaled itself; see `run_loop`.)
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,6 +99,16 @@ pub trait Sink: Send + Sync {
     }
     /// The resume check's read (SPEC.md §13.4).
     fn read_at(&self, id: u32, off: u64, buf: &mut [u8]) -> io::Result<usize>;
+    /// Whether the unfinished file `id` was last written to by this run of the program, through a sink of this
+    /// kind. Then a resume does not read again what this run has already checked of it. The default says no: all
+    /// of it is read, which on a large file takes minutes at every reconnect. A sink that passes its calls on to a
+    /// [`LocalSink`] should pass this one on too.
+    ///
+    /// [`LocalSink`] goes by the file's times of last write and last change, its size and which file it is. A drive
+    /// with coarse times (exFAT: up to 2 s) hides a change of the same size made right after this run's last write.
+    fn untouched(&self, _id: u32) -> bool {
+        false
+    }
     /// A relay keeps no durable bytes. Its need hint comes from the destination
     /// receiver, which verifies the complete file; this receiver only forwards.
     fn transient_relay(&self) -> bool {
@@ -235,6 +245,99 @@ struct LocalState {
     /// Final paths whose commit (fsync + rename) is running with the lock released: a second
     /// commit of the same path is refused instead of racing the first.
     committing: BTreeSet<PathBuf>,
+}
+
+/// An unfinished file this run of the program has written to ([`Sink::untouched`]).
+struct Written {
+    part: PathBuf,
+    /// Which file has that name: its inode number, elsewhere the time it was made.
+    is: Option<u128>,
+    /// This run's last write. `None`: another file took the name in between, so what was written before is not in it.
+    last: Option<PartState>,
+}
+
+/// The time of last write, of last change (Unix; it moves also when somebody sets the first one back), and the size.
+/// Of one file that is only written to, a later state is the greater one.
+type PartState = (std::time::SystemTime, (i64, i64), u64);
+
+fn part_state(m: &std::fs::Metadata) -> Option<PartState> {
+    #[cfg(unix)]
+    let changed = {
+        use std::os::unix::fs::MetadataExt;
+        (m.ctime(), m.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let changed = (0, 0);
+    Some((m.modified().ok()?, changed, m.len()))
+}
+
+/// The latest last.
+static WRITTEN: Mutex<VecDeque<Written>> = Mutex::new(VecDeque::new());
+/// Ranges of unfinished files that this run has checked, written or read back, by job directory and file id.
+static CHECKED: Mutex<VecDeque<(PathBuf, u32, RangeSet)>> = Mutex::new(VecDeque::new());
+/// So many files of each are remembered, and none smaller than this many groups: it is read soon enough.
+const REMEMBERED: usize = 64;
+const REMEMBERED_GROUPS_MIN: u64 = 8;
+
+fn which_file(m: &std::fs::Metadata) -> Option<u128> {
+    #[cfg(unix)]
+    return Some(u128::from(std::os::unix::fs::MetadataExt::ino(m)));
+    #[cfg(not(unix))]
+    m.created()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos())
+}
+
+/// This run has just written to the file at `p`. Of two writes at the same time the later counts.
+fn note_written(p: &Path, f: &std::fs::File) {
+    let Ok(m) = f.metadata() else {
+        return;
+    };
+    let mut new = Written {
+        part: p.into(),
+        is: which_file(&m),
+        last: part_state(&m),
+    };
+    let mut w = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(old) = w.iter().position(|e| e.part == p).and_then(|i| w.remove(i)) {
+        new.last = match (old.last, new.last) {
+            (Some(a), Some(b)) if old.is == new.is => Some(a.max(b)),
+            _ => None,
+        };
+    }
+    w.push_back(new);
+    while w.len() > REMEMBERED {
+        w.pop_front();
+    }
+}
+
+/// What is in `r` of file `id` has been checked by this run.
+fn note_checked(dir: &Path, id: u32, r: impl IntoIterator<Item = (u64, u64)>) {
+    let mut c = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut set = match c.iter().position(|(d, i, _)| d == dir && *i == id) {
+        Some(i) => c.remove(i).map(|(_, _, s)| s).unwrap_or_default(),
+        None => RangeSet::new(),
+    };
+    for (s, e) in r {
+        set.insert(s, e);
+    }
+    c.push_back((dir.into(), id, set));
+    while c.len() > REMEMBERED {
+        c.pop_front();
+    }
+}
+
+/// What a resume need not read again of file `id`: checked by this run, and nobody else has written to it since.
+fn checked_before(sink: &dyn Sink, dir: &Path, id: u32) -> RangeSet {
+    if !sink.untouched(id) {
+        return RangeSet::new();
+    }
+    let c = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+    c.iter()
+        .find(|(d, i, _)| d == dir && *i == id)
+        .map_or_else(RangeSet::new, |(_, _, s)| s.clone())
 }
 
 /// Frees a path of `LocalState::committing` when its commit ends, however it ends.
@@ -780,7 +883,34 @@ impl Sink for LocalSink {
 
     fn write_at(&self, id: u32, off: u64, data: &[u8]) -> io::Result<()> {
         let f = self.file(id, true, false)?;
-        verify::write_all_at(&f, data, off)
+        verify::write_all_at(&f, data, off)?;
+        let part = {
+            let st = self.st.lock().unwrap();
+            let size =
+                st.m.as_ref()
+                    .and_then(|m| m.entry(id))
+                    .map_or(0, |e| e.size);
+            (size >= REMEMBERED_GROUPS_MIN * GROUP).then(|| self.path(&st, id, true))
+        };
+        if let Some(p) = part {
+            note_written(&p, &f);
+        }
+        Ok(())
+    }
+
+    fn untouched(&self, id: u32) -> bool {
+        let p = {
+            let st = self.st.lock().unwrap();
+            self.path(&st, id, true)
+        };
+        let Ok(m) = std::fs::symlink_metadata(&p) else {
+            return false;
+        };
+        let (is, now) = (which_file(&m), part_state(&m));
+        let w = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        m.is_file()
+            && w.iter()
+                .any(|e| e.part == p && e.is == is && e.last.is_some() && e.last == now)
     }
 
     fn write_whole(&self, id: u32, data: &[u8]) -> io::Result<()> {
@@ -2109,13 +2239,15 @@ async fn append_blocking(
 
 /// The §13.4 re-check of one partial file: the groups of `ranges` whose bytes the sink still
 /// holds and whose CV matches the outboard (a file of one group has no outboard: what reads
-/// back counts). The groups are split among a few threads, each with one buffer of its own.
+/// back counts). The groups are split among a few threads, each with one buffer of its own. Those in `before`
+/// are not read: this run of the program has checked them already ([`checked_before`]).
 fn recheck(
     sink: &dyn Sink,
     ob: Option<&Outboard>,
     id: u32,
     size: u64,
     ranges: &RangeSet,
+    before: &RangeSet,
 ) -> RangeSet {
     let groups: Vec<u64> = ranges
         .iter()
@@ -2132,6 +2264,11 @@ fn recheck(
             .copied()
             .filter(|&g| {
                 let len = (size - g * GROUP).min(GROUP) as usize;
+                if before.covers(g * GROUP, g * GROUP + len as u64)
+                    && ob.is_some_and(|o| o.get(g).is_some())
+                {
+                    return true;
+                }
                 let b = &mut buf[..len];
                 sink.read_at(id, g * GROUP, b).is_ok()
                     && (verify::groups(size) < 2
@@ -2366,17 +2503,24 @@ async fn run_loop(
             )));
         };
         let size = e.size;
-        let (s2, path, relay) = (
+        let (s2, path, relay, jobdir) = (
             sink.clone(),
             dir.join(format!("{id}.ob")),
             sink.transient_relay(),
+            dir.clone(),
         );
         let (ob, good) = blocking(dir_lock, move || {
             let ob = open_outboard(&path, verify::groups(size))?;
             let good = if relay {
                 r.clone()
             } else {
-                recheck(&*s2, ob.as_ref(), id, size, &r)
+                let before = checked_before(&*s2, &jobdir, id);
+                let good = recheck(&*s2, ob.as_ref(), id, size, &r, &before);
+                // Kept also when the session ends meanwhile: the next one goes on from here.
+                if verify::groups(size) >= REMEMBERED_GROUPS_MIN {
+                    note_checked(&jobdir, id, good.iter());
+                }
+                good
             };
             if good.covered() == r.covered() {
                 return Ok::<_, SendError>((ob, Some(good)));
@@ -3616,6 +3760,9 @@ async fn batch_task(job: BatchJob) -> Result<BatchDone, SendError> {
     r?;
     for rec in &recs {
         st.apply(rec);
+    }
+    for r in &ranges {
+        note_checked(jnl.dir(), r.file_id, [(r.offset, r.offset + r.len)]);
     }
     sink.batch_journaled(&groups);
     for r in &ranges {

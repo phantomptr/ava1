@@ -25,6 +25,7 @@
 #define WINDOW_MAX (64ull << 20)
 #define CHUNK_MAX (4u << 20)
 #define BUNDLE (1u << 20)
+#define SMALL_FIRST 8u /* chunks of one group at the start of a session */
 
 /* The settings of ava1_data_cfg_t, 0 = the default. */
 static uint32_t cfg_chunk(void) {
@@ -205,24 +206,115 @@ static void root_of(uint8_t (*cvs)[32], uint64_t n, uint8_t root[32]) {
     else memcpy(root, cvs[0], 32);
 }
 
+/* ---- hashes kept between sessions (SPEC.md §12.10) ----
+ * A file's root needs the hash of every group, also of those an earlier session has sent. Read again on every
+ * reconnect, a link that is cut more often than that takes would never send another byte. So the hashes of the
+ * files read last are kept, each with the version of the file it was read of: what a file is, is told by its path
+ * and stamp. A wrong one costs one more sending of the file, never a wrong file: the receiver compares the root. */
+#define KEEP_FILES 8u
+#define KEEP_BYTES (8u << 20) /* 32 bytes for each MiB of a file: 256 GiB of files */
+#define KEEP_GROUPS_MIN 8u    /* a smaller file is read again sooner than looked up */
+
+static struct {
+    pthread_mutex_t mu;
+    uint64_t clock;
+    struct {
+        char *path; /* NULL: free */
+        stamp_t was;
+        uint64_t n, used;
+        uint8_t (*cvs)[32]; /* all zero: not known */
+    } e[KEEP_FILES];
+} K = { .mu = PTHREAD_MUTEX_INITIALIZER };
+
+uint64_t ava1_send_test_read_bytes;
+
+static void keep_drop_locked(uint32_t i) {
+    free(K.e[i].path);
+    free(K.e[i].cvs);
+    memset(&K.e[i], 0, sizeof K.e[i]);
+}
+
+void ava1_send_forget_hashes(void) {
+    uint32_t i;
+    pthread_mutex_lock(&K.mu);
+    for (i = 0; i < KEEP_FILES; i++) keep_drop_locked(i);
+    pthread_mutex_unlock(&K.mu);
+}
+
+static void hashes_save(const char *path, const stamp_t *was, uint8_t (*cvs)[32], uint64_t n) {
+    uint32_t i, at = 0;
+    uint64_t sum;
+    char *p;
+    uint8_t(*c)[32];
+    if (n < KEEP_GROUPS_MIN || n > KEEP_BYTES / 32u) return;
+    p = strdup(path);
+    c = malloc((size_t)n * 32u);
+    if (!p || !c) {
+        free(p);
+        free(c);
+        return;
+    }
+    memcpy(c, cvs, (size_t)n * 32u);
+    pthread_mutex_lock(&K.mu);
+    for (i = 0; i < KEEP_FILES; i++)
+        if (K.e[i].path && strcmp(K.e[i].path, path) == 0) keep_drop_locked(i);
+    for (;;) { /* the one used longest ago goes while there is no room */
+        for (i = 0, at = 0, sum = 0; i < KEEP_FILES; i++) {
+            sum += K.e[i].n * 32u;
+            if (!K.e[i].path) continue;
+            if (!K.e[at].path || K.e[i].used < K.e[at].used) at = i;
+        }
+        for (i = 0; i < KEEP_FILES && K.e[i].path; i++) {}
+        if (i < KEEP_FILES && sum + n * 32u <= KEEP_BYTES) break;
+        keep_drop_locked(at);
+    }
+    K.e[i].path = p;
+    K.e[i].was = *was;
+    K.e[i].n = n;
+    K.e[i].cvs = c;
+    K.e[i].used = ++K.clock;
+    pthread_mutex_unlock(&K.mu);
+}
+
+/* Fills `cvs` with what is known of this version of the file. */
+static void hashes_load(const char *path, const stamp_t *is, uint8_t (*cvs)[32], uint64_t n) {
+    uint32_t i;
+    pthread_mutex_lock(&K.mu);
+    for (i = 0; i < KEEP_FILES; i++)
+        if (K.e[i].path && K.e[i].n == n && K.e[i].was.size == is->size && K.e[i].was.sec == is->sec &&
+            K.e[i].was.nsec == is->nsec && strcmp(K.e[i].path, path) == 0) {
+            memcpy(cvs, K.e[i].cvs, (size_t)n * 32u);
+            K.e[i].used = ++K.clock;
+        }
+    pthread_mutex_unlock(&K.mu);
+}
+
 /* Where a pass over a large file stands: pieces of groups with the same "send" state (a durable range is not
  * sent again, but every group's CV is still computed so the root can be produced even for durable-only runs),
- * at most one chunk long each. */
+ * at most one chunk long each. What the receiver has and `had` marks is not read at all. */
 typedef struct {
     const ava1_rset_t *dur;
+    const uint8_t *had; /* per group: its hash is known; or NULL */
+    uint32_t small;     /* so many more pieces to send have one group */
     uint64_t size, n, g; /* the file's bytes and groups; the next group */
     uint32_t chunk;
 } plan_t;
 
 /* The next piece: 1 with *off, *len and whether it is to be sent, 0 at the file's end. */
 static int plan_next(plan_t *p, uint64_t *off, size_t *len, int *send) {
-    uint64_t at = p->g * AVA1_GROUP_LEN, l = 0;
+    uint64_t at, l = 0, most = p->chunk;
+    while (p->g < p->n && p->had && p->had[p->g]) p->g++;
+    at = p->g * AVA1_GROUP_LEN;
     if (p->g >= p->n) return 0;
     *send = !(p->dur && ava1_rset_covers(p->dur, at, at + (p->size - at < AVA1_GROUP_LEN ? p->size - at : AVA1_GROUP_LEN)));
-    while (p->g < p->n && l < p->chunk) {
+    if (*send && p->small) {
+        p->small--;
+        most = AVA1_GROUP_LEN;
+    }
+    while (p->g < p->n && l < most) {
         uint64_t gs = p->g * AVA1_GROUP_LEN, gl = p->size - gs < AVA1_GROUP_LEN ? p->size - gs : AVA1_GROUP_LEN;
         int have = p->dur && ava1_rset_covers(p->dur, gs, gs + gl);
-        if (have == *send) break; /* another state: the next piece's */
+        if (have == *send || (p->had && p->had[p->g])) break; /* another state: the next piece's */
         l += gl;
         p->g++;
     }
@@ -362,18 +454,31 @@ static int start_is_older(const ava1_reader_t *r, uint32_t id, const char *path)
 
 /* Reads a large file: every group's CV, the pieces the receiver lacks sent, then the root. `changed`: it is
  * known to have changed already. */
-static int read_large(ava1_reader_t *r, uint32_t id, int fd, uint8_t *buf, int changed) {
+static int read_large(ava1_reader_t *r, uint32_t id, int fd, const char *path, uint8_t *buf, int changed) {
     uint64_t size = r->j->m.e[id].size, n = (size + AVA1_GROUP_LEN - 1) / AVA1_GROUP_LEN, off;
     plan_t plan = { .dur = r->durable ? r->durable[id] : NULL, .size = size, .n = n, .g = 0, .chunk = r->chunk };
     uint8_t (*cvs)[32] = calloc((size_t)(n ? n : 1), 32u); /* all zero: not read yet */
-    uint8_t root[32];
+    uint8_t root[32], *had = NULL;
     ahead_t *a;
     stamp_t was = { 0, 0, 0 };
-    uint64_t seen = 0;
+    uint64_t seen = 0; /* bytes whose hash is known */
     size_t len;
     int rc = 0, send, known = stamp_of(fd, &was) == 0;
     if (!cvs) return -ENOMEM;
     if (size == 0) ava1_b3_hash(buf, 0, cvs[0]);
+    if (r->keep && known && plan.dur && plan.dur->n && (had = calloc((size_t)(n ? n : 1), 1)) != NULL) {
+        static const uint8_t none[32];
+        uint64_t g;
+        hashes_load(path, &was, cvs, n);
+        for (g = 0; g < n; g++) {
+            uint64_t at = g * AVA1_GROUP_LEN, l = size - at < AVA1_GROUP_LEN ? size - at : AVA1_GROUP_LEN;
+            had[g] = memcmp(cvs[g], none, 32) != 0 && ava1_rset_covers(plan.dur, at, at + l);
+            if (had[g]) seen += l;
+        }
+        if (seen && r->skipped) r->skipped(r->ctx, seen);
+        plan.had = had;
+    }
+    plan.small = r->small_first;
     a = ahead_start(r, fd, &plan);
     r->cur = id;
     r->cur_fd = fd;
@@ -394,6 +499,8 @@ static int read_large(ava1_reader_t *r, uint32_t id, int fd, uint8_t *buf, int c
             if ((rc = pread_all(fd, buf, len, off)) != 0) break;
         }
         hash_groups(size, off, d, len, cvs + off / AVA1_GROUP_LEN);
+        if (r->keep) __atomic_add_fetch(&ava1_send_test_read_bytes, len, __ATOMIC_RELAXED);
+        if (send && r->small_first) r->small_first--;
         if (send) rc = send_chunk(r, id, off, d, len, cvs[off / AVA1_GROUP_LEN]);
         else if (r->skipped) r->skipped(r->ctx, len);
         seen += len;
@@ -401,8 +508,10 @@ static int read_large(ava1_reader_t *r, uint32_t id, int fd, uint8_t *buf, int c
         test_read_gap();
     }
     ahead_end(a);
+    free(had);
     r->cur_cvs = NULL;
     if (known && !changed) changed = !stamp_same(fd, &was);
+    if (r->keep && known && !changed) hashes_save(path, &was, cvs, n);
     if (rc == 0 && !*r->stop) {
         if (seen != size) rc = -EIO; /* never a root over CVs that were not computed */
         else {
@@ -461,7 +570,7 @@ int ava1_read_files(ava1_reader_t *r, const uint32_t *ids, uint32_t count) {
             }
         } else {
             rc = flush_bundle(r, &recs); /* keep file order for ordered receivers */
-            if (rc == 0) rc = read_large(r, id, fd, buf, r->changed && start_is_older(r, id, path));
+            if (rc == 0) rc = read_large(r, id, fd, path, buf, r->changed && start_is_older(r, id, path));
         }
         close(fd);
     }
@@ -852,6 +961,7 @@ static void *reader_main(void *arg) {
     r.single = s->single;
     r.cutoff = cfg->cutoff ? cfg->cutoff : (256u << 10); /* JobOpen carries no cutoff (C6) */
     r.chunk = cfg_chunk();
+    r.small_first = SMALL_FIRST;
     r.bundle = BUNDLE;
     r.skip = &s->skip;
     r.durable = s->durable;

@@ -123,6 +123,13 @@ pub struct Journal {
     len: u64,
 }
 
+impl Journal {
+    /// The job directory it is in.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     File::open(dir)?.sync_all()?;

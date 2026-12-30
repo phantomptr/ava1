@@ -409,6 +409,36 @@ pub fn pieces(
     out
 }
 
+/// The plan with its first pieces to send cut down to one group each, `left` of them.
+fn small_first(plan: Vec<Piece>, left: &AtomicU32) -> Vec<Piece> {
+    let mut out = Vec::with_capacity(plan.len());
+    for mut p in plan {
+        while p.send {
+            // (One reader at a time; two at once would only cut a few pieces more.)
+            let n = left.load(Ordering::Relaxed);
+            if n == 0 {
+                break;
+            }
+            left.store(n - 1, Ordering::Relaxed);
+            let len = p.len.min(GROUP);
+            out.push(Piece {
+                offset: p.offset,
+                len,
+                send: true,
+            });
+            p.offset += len;
+            p.len -= len;
+            if p.len == 0 {
+                break;
+            }
+        }
+        if p.len > 0 {
+            out.push(p);
+        }
+    }
+    out
+}
+
 /// The file root (`ext root`) the outboard `<id>.ob` was made for, kept beside it. An outboard is only as good
 /// as the source it was hashed from: with hashes of an older source of the same size, the root sent for a
 /// file would match what the receiver kept of that one, and a mix of the two would pass its check.
@@ -766,6 +796,63 @@ struct Shared {
     /// re-check that finds the smallest queued frame fits the window again.
     stall: Mutex<Option<Stall>>,
     again: Mutex<Again>,
+    /// Whose files these are, for the hashes kept between sessions ([`KEPT`]).
+    job: [u8; 16],
+    /// So many chunks of one group go out before the first larger one (SPEC.md §12.10).
+    small_first: AtomicU32,
+}
+
+/// Chunks of one group at the start of a session: a link that is cut every few seconds must get something
+/// through each time.
+const SMALL_FIRST: u32 = 8;
+
+/// The hashes of large files between sessions, for a sender without a folder for them
+/// ([`SendOptions::persist`]). Without them every session reads again all that the ones before it have sent, for the
+/// file's root, and on a link that is cut more often than that takes nothing new is ever sent (SPEC.md §12.10). A
+/// wrong one costs one more sending of the file, never a wrong file: the receiver compares the root.
+static KEPT: Mutex<VecDeque<Kept>> = Mutex::new(VecDeque::new());
+const KEPT_FILES: usize = 8;
+/// A smaller file is read again sooner than looked up.
+const KEPT_GROUPS_MIN: usize = 8;
+/// 32 bytes for each MiB of a file: 256 GiB of files.
+const KEPT_GROUPS: usize = 8 * 1024 * 1024 / 32;
+
+struct Kept {
+    job: [u8; 16],
+    path: String,
+    stamp: FileStamp,
+    cvs: Vec<Option<[u8; 32]>>,
+}
+
+fn kept_save(job: [u8; 16], path: &str, stamp: FileStamp, cvs: &[Option<[u8; 32]>]) {
+    if cvs.len() < KEPT_GROUPS_MIN || cvs.len() > KEPT_GROUPS {
+        return;
+    }
+    let mut k = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    k.retain(|e| e.job != job || e.path != path);
+    k.push_back(Kept {
+        job,
+        path: path.into(),
+        stamp,
+        cvs: cvs.to_vec(),
+    });
+    while k.len() > KEPT_FILES || k.iter().map(|e| e.cvs.len()).sum::<usize>() > KEPT_GROUPS {
+        k.pop_front();
+    }
+}
+
+fn kept_load(job: [u8; 16], path: &str, stamp: FileStamp, hasher: &mut FileHasher) {
+    let k = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(e) = k
+        .iter()
+        .find(|e| e.job == job && e.path == path && e.stamp == stamp)
+    {
+        for (g, cv) in e.cvs.iter().enumerate() {
+            if let Some(cv) = cv {
+                hasher.set_cv(g as u64, *cv);
+            }
+        }
+    }
 }
 
 /// Ranges of large files the receiver found damaged (SPEC.md §13.6). Locked after the large files' queue
@@ -1356,6 +1443,9 @@ impl LargeReader {
             }
         }
         let mut was = o.f.stamp();
+        if let (None, Some(s), true) = (&o.ob, was, durable.covered() > 0) {
+            kept_load(self.sh.job, &e.path, s, &mut o.hasher);
+        }
         // Part of it is an earlier attempt's, read when the file was as the manifest has it.
         let mut changed = durable.covered() > 0
             && e.mtime != 0
@@ -1370,10 +1460,48 @@ impl LargeReader {
             GROUP
         };
         let plan = pieces(e.size, durable, &|g| o.hasher.cv(g).is_some(), chunk);
+        let plan = small_first(plan, &self.sh.small_first);
         let last_piece = plan.len().saturating_sub(1);
+        let whole = self.read_pieces(&mut o, &e, plan, last_piece);
+        // Kept however it ended: the next session goes on from here.
+        if let (None, Some(before)) = (&o.ob, was) {
+            if !changed && o.f.stamp().is_some_and(|now| now == before) {
+                kept_save(self.sh.job, &e.path, before, o.hasher.cvs());
+            }
+        }
+        if !whole {
+            return false;
+        }
+        if let (false, Some(before)) = (changed, was) {
+            changed = o.f.stamp().is_some_and(|now| now != before);
+        }
+        if changed {
+            let _ = self.tx.send(Read::Changed { file_id: id });
+            was = o.f.stamp();
+        }
+        let Some(root) = o.hasher.root() else {
+            return true;
+        };
+        // Kept before the root goes: a range asked for from here on is read by `read_again(None)`.
+        if self.cvs {
+            let mut a = self.sh.again.lock().unwrap();
+            a.hashers.insert(id, (o.hasher, was));
+        }
+        let _ = self.tx.send(Read::Root { file_id: id, root });
+        true
+    }
+
+    /// Reads, hashes and sends what the plan says. `false`: the job ended first.
+    fn read_pieces(
+        &self,
+        o: &mut OpenFile,
+        e: &crate::manifest::Entry,
+        plan: Vec<Piece>,
+        last_piece: usize,
+    ) -> bool {
         let mut ob_synced = Instant::now();
         for (pi, p) in plan.into_iter().enumerate() {
-            if self.stopped() || !self.read_again(Some(&mut o)) {
+            if self.stopped() || !self.read_again(Some(o)) {
                 return false;
             }
             // The permit is acquired before the read and rides with the frame: only the
@@ -1387,7 +1515,7 @@ impl LargeReader {
             } else {
                 None
             };
-            let data = match self.read(o.f.as_mut(), id, p.offset, p.len) {
+            let data = match self.read(o.f.as_mut(), o.id, p.offset, p.len) {
                 Ok(d) => d,
                 Err(err) => return self.fail(err),
             };
@@ -1410,25 +1538,9 @@ impl LargeReader {
                 ob_synced = Instant::now();
             }
             if let Some(budget) = budget {
-                self.send(id, p.offset, data, hashes, budget, false);
+                self.send(o.id, p.offset, data, hashes, budget, false);
             }
         }
-        if let (false, Some(before)) = (changed, was) {
-            changed = o.f.stamp().is_some_and(|now| now != before);
-        }
-        if changed {
-            let _ = self.tx.send(Read::Changed { file_id: id });
-            was = o.f.stamp();
-        }
-        let Some(root) = o.hasher.root() else {
-            return true;
-        };
-        // Kept before the root goes: a range asked for from here on is read by `read_again(None)`.
-        if self.cvs {
-            let mut a = self.sh.again.lock().unwrap();
-            a.hashers.insert(id, (o.hasher, was));
-        }
-        let _ = self.tx.send(Read::Root { file_id: id, root });
         true
     }
 
@@ -2130,6 +2242,8 @@ pub async fn run_upload(
         .store(durable_files.len() as u64, Ordering::Relaxed);
 
     let sh = Arc::new(Shared {
+        job: job_id,
+        small_first: AtomicU32::new(SMALL_FIRST),
         sched: Mutex::new(Sched {
             floor: 4,
             ..Default::default()
@@ -3819,6 +3933,8 @@ mod tests {
 
     fn test_shared(chunk: u32, budget_kib: usize) -> Arc<Shared> {
         Arc::new(Shared {
+            job: [0; 16],
+            small_first: AtomicU32::new(0),
             sched: Mutex::new(Sched {
                 floor: 4,
                 ..Default::default()
@@ -4116,7 +4232,7 @@ mod tests {
     /// `c`hunk, r`o`ot), and a record's first byte.
     async fn read_one(
         m: Manifest,
-        src: RestlessSource,
+        src: impl Source + 'static,
         have: RangeSet,
         large: bool,
     ) -> (String, Option<u8>) {
@@ -4157,6 +4273,92 @@ mod tests {
             h.await.unwrap();
         }
         (got, first)
+    }
+
+    /// Counts the bytes read of a file, whose version is `.1`.
+    struct CountedSource(u64, u64, Arc<AtomicU64>);
+    struct Counted(u64, u64, Arc<AtomicU64>);
+    impl crate::source::ReadAt for Counted {
+        fn read_at(&mut self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+            let n = (buf.len() as u64).min(self.0 - off) as usize;
+            buf[..n].fill((off / G) as u8);
+            self.2.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+        fn stamp(&mut self) -> Option<FileStamp> {
+            Some(FileStamp {
+                size: self.0,
+                mtime: self.1,
+                nanos: 77,
+            })
+        }
+    }
+    impl Source for CountedSource {
+        fn open(&self, _rel: &str) -> io::Result<Box<dyn crate::source::ReadAt>> {
+            Ok(Box::new(Counted(self.0, self.1, self.2.clone())))
+        }
+        fn list(&self, _rel: &str) -> io::Result<Vec<(String, SourceMeta)>> {
+            Ok(Vec::new())
+        }
+        fn stat(&self, _rel: &str) -> io::Result<SourceMeta> {
+            Ok(SourceMeta::default())
+        }
+    }
+
+    /// SPEC.md §12.10: what an earlier session read of a file is not read again for its root, as long as the
+    /// file is the same version.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_taken_up_again_is_read_only_where_something_is_missing() {
+        let size = 20 * G + 5;
+        let session = |version, have: RangeSet| async move {
+            let read = Arc::new(AtomicU64::new(0));
+            let src = CountedSource(size, version, read.clone());
+            let mut m = mf(&[size]);
+            m.entries[0].path = "taken-up-again".into();
+            let got = read_one(m, src, have, true).await.0;
+            (read.load(Ordering::Relaxed), got)
+        };
+        let most = || {
+            let mut r = RangeSet::new();
+            r.insert(0, 18 * G);
+            r
+        };
+        // Nothing is known of the file yet: all of it is read, the part the receiver has as well.
+        assert_eq!(session(1, most()).await, (size, "ccco".into()));
+        assert_eq!(session(1, most()).await, (2 * G + 5, "ccco".into()));
+        // Another version of it.
+        assert_eq!(session(2, most()).await.0, size);
+        // The receiver has nothing: what is known does not save sending it.
+        assert_eq!(session(2, RangeSet::new()).await.0, size);
+    }
+
+    #[test]
+    fn the_first_pieces_of_a_session_are_small() {
+        let left = AtomicU32::new(3);
+        let whole = |size, have: &RangeSet| pieces(size, have, &|_| false, 4 * G);
+        let lens = |p: Vec<Piece>| {
+            p.iter()
+                .map(|p| (p.offset / G, p.len / G))
+                .collect::<Vec<_>>()
+        };
+        let none = RangeSet::new();
+        assert_eq!(
+            lens(small_first(whole(10 * G, &none), &left)),
+            [(0, 1), (1, 1), (2, 1), (3, 1), (4, 4), (8, 2)]
+        );
+        assert_eq!(left.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            lens(small_first(whole(5 * G, &none), &left)),
+            [(0, 4), (4, 1)]
+        );
+        // What is only read is not cut.
+        let left = AtomicU32::new(1);
+        let mut have = RangeSet::new();
+        have.insert(0, 4 * G);
+        assert_eq!(
+            lens(small_first(whole(8 * G, &have), &left)),
+            [(0, 4), (4, 1), (5, 3)]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4359,6 +4561,8 @@ mod tests {
             while peer.recv().await.is_ok() {}
         });
         let sh = Arc::new(Shared {
+            job: [0; 16],
+            small_first: AtomicU32::new(0),
             sched: Mutex::new(Sched {
                 floor: 4,
                 ..Default::default()
@@ -4536,6 +4740,8 @@ mod tests {
         let router = Arc::new(Router::default());
         router.lane_up(1, outbox);
         let sh = Arc::new(Shared {
+            job: [0; 16],
+            small_first: AtomicU32::new(0),
             sched: Mutex::new(Sched {
                 floor: 4,
                 decision: Some(governor::Decision {

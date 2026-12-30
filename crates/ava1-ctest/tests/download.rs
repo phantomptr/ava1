@@ -1228,3 +1228,130 @@ async fn a_download_or_c2c_source_with_a_dotdot_or_relative_path_is_refused() {
         assert_eq!(r.status, gen::ERR_PATH, "c2c {src}");
     }
 }
+
+/// SPEC.md §12.10: the link is cut every 700 ms, and to read the file once takes the console twice as long. What a
+/// session has sent is not read again by the next one, so each gets on, and the download ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_over_a_link_that_is_cut_all_the_time_ends() {
+    ava1_ctest::c_set_read_allowed(true);
+    let d = dir("dl-cut");
+    let f = d.join("console/big.bin");
+    std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+    let size = (96usize << 20) + 7;
+    let data: Vec<u8> = (0..size).map(|i| ((i >> 20) ^ i) as u8).collect();
+    std::fs::write(&f, &data).unwrap();
+    let (me, mine) = paired_client(&d.join("peers"));
+    let (p, j) = (d.join("peers"), d.join("jobs"));
+    let srv = CServer::start_data(SECRET, &p, &j, 200, 2000, 2000, 0);
+    // Under a sanitizer everything takes longer; the session stays half of what reading the file takes.
+    let slow = if cfg!(ava1_ctest_sanitize) { 5 } else { 1 };
+    srv.knob("read_gap_ms", 60 * slow); // after every piece the reader reads
+    srv.knob("read_bytes", 0);
+    let (mut sessions, mut before) = (0, 0);
+    let report = loop {
+        sessions += 1;
+        assert!(sessions <= 100, "no end: {before} bytes after 100 sessions");
+        let s = connect(&srv.addr(), me.clone(), mine.clone(), "rust", calm())
+            .await
+            .unwrap();
+        let mut link = s.job([0x71; 16]);
+        let o = ro(&d.join("ejobs"), false);
+        let pg = o.progress.clone();
+        let sink = Arc::new(LocalSink::new(d.join("big.bin"), true));
+        let one = download_job(&mut link, f.to_str().unwrap(), 0, sink, o);
+        match tokio::time::timeout(Duration::from_millis(700 * u64::from(slow)), one).await {
+            Ok(Ok(r)) => break r,
+            Ok(Err(e)) => eprintln!("session {sessions}: {e}"), // the one before is still closing
+            Err(_) => {}
+        }
+        let now = pg.bytes_durable.load(Ordering::Relaxed);
+        eprintln!(
+            "session {sessions}: durable {} MiB, sent so far {} KiB, read {} MiB",
+            now >> 20,
+            srv.sent_chunk_bytes() >> 10,
+            srv.sent_read_bytes() >> 20
+        );
+        before = before.max(now);
+        s.close().await;
+    };
+    let read = srv.sent_read_bytes();
+    srv.knob("read_gap_ms", 0);
+    eprintln!("{sessions} sessions, {} MiB read", read >> 20);
+    assert_eq!(report.files, 1);
+    assert_eq!(std::fs::read(d.join("big.bin")).unwrap(), data);
+}
+
+/// The same file, taken up once: only what is missing is read. With nothing kept (the console was restarted) all of
+/// it is. When somebody wrote to the unfinished file, or put another one in its place, that is found and it is sent
+/// again: what this run remembers of it counts only for a file nobody else touched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_taken_up_again_reads_only_what_is_missing() {
+    ava1_ctest::c_set_read_allowed(true);
+    for tag in ["kept", "forgotten", "edited", "replaced"] {
+        let forget = tag == "forgotten";
+        let d = dir(&format!("dl-again-{tag}"));
+        let f = d.join("console/big.bin");
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        let size = 128usize << 20;
+        let data: Vec<u8> = (0..size).map(|i| ((i >> 19) ^ i) as u8).collect();
+        std::fs::write(&f, &data).unwrap();
+        let (me, mine) = paired_client(&d.join("peers"));
+        let (p, j) = (d.join("peers"), d.join("jobs"));
+        let srv = CServer::start_data(SECRET, &p, &j, 200, 2000, 2000, 0);
+        srv.knob("read_gap_ms", 25);
+        {
+            let s = connect(&srv.addr(), me.clone(), mine.clone(), "rust", calm())
+                .await
+                .unwrap();
+            let mut link = s.job([0x72; 16]);
+            let o = ro(&d.join("ejobs"), false);
+            let (pg, cancel) = (o.progress.clone(), o.cancel.clone());
+            let stop = tokio::spawn(async move {
+                while pg.bytes_durable.load(Ordering::Relaxed) < 64 << 20 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                cancel.store(true, Ordering::Relaxed);
+            });
+            let sink = Arc::new(LocalSink::new(d.join("big.bin"), true));
+            let r = download(&mut link, f.to_str().unwrap(), 0, sink, o).await;
+            assert!(r.is_err(), "it ended before it was stopped");
+            stop.await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await; // its reader has ended
+        srv.knob("read_gap_ms", 0);
+        if forget {
+            srv.knob("forget_hashes", 1);
+        }
+        let part = d.join("big.bin.ava-part");
+        let mut held = std::fs::read(&part).unwrap();
+        if tag == "edited" {
+            use std::os::unix::fs::FileExt;
+            let w = std::fs::OpenOptions::new().write(true).open(&part).unwrap();
+            let was = w.metadata().unwrap().modified().unwrap();
+            w.write_all_at(&[!held[5 << 20]], 5 << 20).unwrap();
+            w.set_modified(was).unwrap(); // the time of last change still tells
+        } else if tag == "replaced" {
+            held[7 << 20] ^= 0xff;
+            std::fs::remove_file(&part).unwrap();
+            std::fs::write(&part, &held).unwrap();
+        }
+        drop(held);
+        srv.knob("read_bytes", 0);
+        let s = connect(&srv.addr(), me, mine, "rust", calm())
+            .await
+            .unwrap();
+        let mut link = s.job([0x72; 16]);
+        let sink = Arc::new(LocalSink::new(d.join("big.bin"), true));
+        let o = ro(&d.join("ejobs"), false);
+        download(&mut link, f.to_str().unwrap(), 0, sink, o)
+            .await
+            .unwrap();
+        let read = srv.sent_read_bytes();
+        assert_eq!(std::fs::read(d.join("big.bin")).unwrap(), data);
+        if tag != "kept" {
+            assert_eq!(read, size as u64, "{tag}: all of it is needed");
+        } else {
+            assert!(read <= 64 << 20, "{read} bytes read, at most 64 MiB missed");
+        }
+    }
+}

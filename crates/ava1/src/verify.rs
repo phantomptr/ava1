@@ -128,6 +128,11 @@ impl FileHasher {
         self.cvs.get(index as usize).copied().flatten()
     }
 
+    /// Every group's chaining value, `None` where it is not known; empty for a file of fewer than two groups.
+    pub(crate) fn cvs(&self) -> &[Option<[u8; 32]>] {
+        &self.cvs
+    }
+
     /// The group indices still needed before [`root`](Self::root) can answer; `[0]` for
     /// an unhashed file of one group.
     pub fn missing(&self) -> Vec<u64> {
