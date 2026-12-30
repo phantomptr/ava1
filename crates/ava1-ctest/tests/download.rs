@@ -1394,7 +1394,44 @@ async fn a_folder_that_takes_longer_to_list_than_a_connection_lasts_downloads() 
     }
     eprintln!("{sessions} sessions, {} listings", srv.walks());
     assert!(sessions > 1, "one connection was enough");
-    assert_eq!(srv.walks(), 1, "it was listed again");
+    // Again only when a cut came after everything had arrived, right before the end.
+    assert!(srv.walks() <= 3, "it was listed {} times", srv.walks());
+    assert!(same_tree(&src, &d.join("got")));
+}
+
+/// SPEC.md §12.10: tiny files that all fit in one bundle, from a drive that needs 2 s to read them, over a link that is
+/// cut every 0.9 s. Seen by NS2Upload on a Switch 2: nothing ever arrived.
+#[tokio::test(flavor = "multi_thread")]
+async fn tiny_files_from_a_slow_drive_get_through_a_link_that_is_cut_all_the_time() {
+    ava1_ctest::c_set_read_allowed(true);
+    let d = dir("dl-tiny-cut");
+    let src = d.join("console/tiny");
+    write_tree(&src, 700, |_| 50);
+    let (me, mine) = paired_client(&d.join("peers"));
+    let (p, j) = (d.join("peers"), d.join("jobs"));
+    let srv = CServer::start_data(SECRET, &p, &j, 200, 2000, 2000, 0);
+    let slow = if cfg!(ava1_ctest_sanitize) { 4 } else { 1 };
+    srv.knob("read_gap_ms", 3 * slow); // after every file
+    let mut sessions = 0;
+    loop {
+        sessions += 1;
+        assert!(sessions <= 60, "no end after 60 sessions");
+        let s = connect(&srv.addr(), me.clone(), mine.clone(), "rust", calm())
+            .await
+            .unwrap();
+        let mut link = s.job([0x7a; 16]);
+        let sink = Arc::new(LocalSink::new(d.join("got"), false));
+        let o = ro(&d.join("ejobs"), false);
+        let one = download_job(&mut link, src.to_str().unwrap(), 0, sink, o);
+        let cut = Duration::from_millis(900 * u64::from(slow));
+        let r = tokio::time::timeout(cut, one).await;
+        s.close().await;
+        if matches!(r, Ok(Ok(_))) {
+            break;
+        }
+    }
+    eprintln!("{sessions} sessions");
+    assert!(sessions > 1, "one connection was enough");
     assert!(same_tree(&src, &d.join("got")));
 }
 

@@ -26,6 +26,7 @@
 #define CHUNK_MAX (4u << 20)
 #define BUNDLE (1u << 20)
 #define SMALL_FIRST 8u /* chunks of one group at the start of a session */
+#define BUNDLE_WAIT_US 250000u /* a bundle that is not full goes out when its first file has waited this long */
 
 /* The settings of ava1_data_cfg_t, 0 = the default. */
 static uint32_t cfg_chunk(void) {
@@ -533,6 +534,7 @@ int ava1_read_files(ava1_reader_t *r, const uint32_t *ids, uint32_t count) {
     uint8_t *buf = malloc(r->chunk > r->cutoff ? r->chunk : r->cutoff), *bundle = malloc(bcap);
     ava1_w_t recs;
     char path[AVA1_MAX_PATH + 600];
+    uint64_t first_us = 0; /* when the first file of the bundle being built was read */
     int rc = 0;
     if (!buf || !bundle) {
         free(buf);
@@ -544,6 +546,9 @@ int ava1_read_files(ava1_reader_t *r, const uint32_t *ids, uint32_t count) {
         uint32_t id = ids ? ids[i] : i;
         const ava1_ment_t *e = &r->j->m.e[id];
         int fd;
+        /* A slow drive takes seconds to fill a bundle with tiny files: on a link that is cut sooner none would ever
+         * go out (SPEC.md §12.10). (Only over the wire: a local copy has no link.) */
+        if (r->again && recs.len && now_us() - first_us >= BUNDLE_WAIT_US && (rc = flush_bundle(r, &recs)) != 0) break;
         if (r->again && (rc = r->again(r)) != 0) break;
         if (e->kind != AVA1_ENTRY_FILE || (r->skip && ava1_bits_get(r->skip, id))) continue;
         if (src_path(r, id, path, sizeof path) != 0) {
@@ -566,6 +571,7 @@ int ava1_read_files(ava1_reader_t *r, const uint32_t *ids, uint32_t count) {
                 br.data = buf;
                 br.data_len = (uint32_t)e->size;
                 if (recs.len + e->size + 64 > r->bundle) rc = flush_bundle(r, &recs);
+                if (rc == 0 && recs.len == 0) first_us = now_us();
                 if (rc == 0) rc = ava1_bundle_record_append(&recs, &br);
             }
         } else {
