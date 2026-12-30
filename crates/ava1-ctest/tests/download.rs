@@ -1230,7 +1230,9 @@ async fn a_download_or_c2c_source_with_a_dotdot_or_relative_path_is_refused() {
 }
 
 /// SPEC.md §12.10: the link is cut every 700 ms, and to read the file once takes the console twice as long. What a
-/// session has sent is not read again by the next one, so each gets on, and the download ends.
+/// session has sent is not read again by the next one, so each gets on, and the download ends. Also when the console
+/// forgets all of it on the way (it was restarted): then the sessions share the reading, each goes on where the last
+/// one stopped.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_download_over_a_link_that_is_cut_all_the_time_ends() {
     ava1_ctest::c_set_read_allowed(true);
@@ -1247,7 +1249,7 @@ async fn a_download_over_a_link_that_is_cut_all_the_time_ends() {
     let slow = if cfg!(ava1_ctest_sanitize) { 5 } else { 1 };
     srv.knob("read_gap_ms", 60 * slow); // after every piece the reader reads
     srv.knob("read_bytes", 0);
-    let (mut sessions, mut before) = (0, 0);
+    let (mut sessions, mut before, mut forgotten) = (0, 0, false);
     let report = loop {
         sessions += 1;
         assert!(sessions <= 100, "no end: {before} bytes after 100 sessions");
@@ -1273,10 +1275,17 @@ async fn a_download_over_a_link_that_is_cut_all_the_time_ends() {
         );
         before = before.max(now);
         s.close().await;
+        if !forgotten && now >= 64 << 20 {
+            // To read this much again takes longer than a session lasts.
+            tokio::time::sleep(Duration::from_millis(500)).await; // its reader has ended
+            srv.knob("forget_hashes", 1);
+            forgotten = true;
+        }
     };
     let read = srv.sent_read_bytes();
     srv.knob("read_gap_ms", 0);
     eprintln!("{sessions} sessions, {} MiB read", read >> 20);
+    assert!(forgotten);
     assert_eq!(report.files, 1);
     assert_eq!(std::fs::read(d.join("big.bin")).unwrap(), data);
 }
