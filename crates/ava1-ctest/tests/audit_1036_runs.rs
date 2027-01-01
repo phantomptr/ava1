@@ -415,6 +415,48 @@ async fn a_run_after_a_failed_one_sees_what_is_new() {
     assert_eq!(files_listed(&c.session().await, job, &src).await, 302);
 }
 
+/// The receiving program is killed and started again at once. For the node that looked like a broken link: it gave the new run the
+/// list of the one before, and what was new in the folder was missing in a download that said "done".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_was_started_again_sees_what_is_new() {
+    let c = Console::start("runs-killed");
+    let src = c.d.join("console");
+    numbered(&src, 300, 10);
+    c.srv.knob("walk_gap_ms", 120); // the folder takes 0.6 s to list: long enough to be kept for the next session
+    c.srv.knob("walk_slow_ms", 100);
+    let job = [0x34; 16];
+    // (its run, whether it gets the list before its connection is gone, the files in that)
+    for (n, (run, whole, files)) in [
+        (0x0001_0000, true, 301),
+        (0x0001_0001, true, 301), // the same program after a broken link goes on with the list it had
+        (0x0002_0000, true, 303),
+        (0x0003_0000, false, 0), // killed while the folder is listed
+        (0x0004_0000, true, 305),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        std::fs::write(src.join(format!("a-new-{n}")), b"new").unwrap();
+        let proxy = c.proxy(ChaosConfig::default()).await;
+        let s = c.session_at(&proxy.addr.to_string()).await;
+        let mut link = s.job(job);
+        let open = JobOpen {
+            run: Some(run),
+            ..open_of(job, &src)
+        };
+        link.control.send(&open).await.unwrap();
+        if whole {
+            let end = control_of(&mut link, ManifestEnd::TYPE).await;
+            let end: ManifestEnd = end.decode().unwrap();
+            assert_eq!(end.files, files, "run {run:#x}");
+        } else {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        proxy.kill_all();
+        tokio::time::sleep(Duration::from_millis(200)).await; // the node has noticed
+    }
+}
+
 /// The node's answer to a `JobOpen` may be late (it writes a line to its log first, on a drive that may be busy). The file
 /// list overtook it; the receiver takes a list before the answer for an earlier run's, threw it away and waited for ever.
 #[tokio::test(flavor = "multi_thread")]

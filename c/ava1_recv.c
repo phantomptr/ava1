@@ -627,7 +627,11 @@ static int recover_one(const uint8_t id[16], const char *dir) {
     ava1_jnl_open_t o;
     char root[AVA1_MAX_PATH + 1];
     ava1_place_t at;
-    ava1_job_t *j;
+    ava1_job_t *j = ava1_job_find(id);
+    if (j) { /* listed: a real session owns it, and may be writing that journal */
+        ava1_job_put_nowait(j);
+        return -1;
+    }
     if (ava1_jnl_peek_open(dir, buf, sizeof buf, &o) != 0 || o.kind != AVA1_JOB_UPLOAD || o.root_len >= AVA1_MAX_PATH) {
         fprintf(stderr, "[ava1] recovery: %s holds a log but no journal that can be read now; skipped\n", dir);
         return -1;

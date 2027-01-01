@@ -677,7 +677,8 @@ written to one file. Only the drive knows, so it is asked: names that could be o
 - `JOB_COPY` runs on one node (`job.copy` RPC, §7).
 `JobOpen.run` (ext) is a number the opener gives this attempt, and the `JobOpenAck` repeats it: a job that was
 stopped and is opened again at once may still get the answer to its first open, which its opener can then tell from the
-one it waits for. An answer without it comes from a peer that predates it and counts as it is.
+one it waits for. An answer without it comes from a peer that predates it and counts as it is. Its upper 16 bits are the same for
+all attempts of one start of the opener's program and random otherwise (§12.10; 0 up to 1.0.36).
 Entries are numbered 0.. in manifest order (`file_id`); directories are entries with
 `kind = ENTRY_DIR`. `manifest_hash` = BLAKE3 over, for every entry in order,
 `u32le(len) ‖ encoding of the entry without its ext`.
@@ -997,7 +998,8 @@ that took 1 s or more is kept for 60 s, but only to go on after a lost connectio
 must see what is new. So it is forgotten when the job is done, cancelled (`JobCancel{ERR_CANCELLED}`; another reason is
 a lost connection, §11.7) or fails, and when the receiver has every file
 for good (the last JobDone may be what got lost); and it is not used while the job's last session still lives, nor by a
-session that comes more than 10 s after that one ended, or 2 s when every file had been received. Another job always lists the folder itself.
+session that comes more than 10 s after that one ended, or 2 s when every file had been received, nor by an open
+whose `run` has other upper 16 bits: the program was started again, and may have missed what is new. Another job always lists the folder itself.
 
 ## 13. Verification
 
