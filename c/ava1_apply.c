@@ -75,25 +75,6 @@ static int in_the_way(int e) { return e == EEXIST || e == ENOTEMPTY || e == ENOT
 #define groups_of ava1_groups_of
 #define sync_dir ava1_sync_dir
 #define parent_of ava1_parent_of
-#define mkparents ava1_mkparents
-
-/* A game's metadata (sce_sys/param.json, a PS4 game's sce_sys/param.sfo) is what makes a folder a
- * game to ShadowMount+ and the other scanners, which register it as soon as sce_sys has sat still
- * for a few seconds. Arriving first (it is small) it let them register a folder whose eboot.bin
- * was still on its way: the mount failed, and ShadowMount+ gives up on a title after two failures,
- * so the finished game never showed up. These files are written as <name>.ava-hold and renamed
- * into place by release_held() once everything else in the job is. */
-int ava1_apply_held_rel(const char *rel) {
-    static const char *const names[] = {"sce_sys/param.json", "sce_sys/param.sfo"};
-    size_t n, k, i;
-    if (!rel) return 0;
-    n = strlen(rel);
-    for (i = 0; i < sizeof names / sizeof names[0]; i++) {
-        k = strlen(names[i]);
-        if (n >= k && strcmp(rel + n - k, names[i]) == 0 && (n == k || rel[n - k - 1] == '/')) return 1;
-    }
-    return 0;
-}
 
 /* A path that does not fit comes back empty (open() then fails) rather than truncated
  * (which would name some other file). The "final" path of a held file is its .ava-hold name. */
@@ -102,7 +83,7 @@ void ava1_apply_path(const ava1_job_t *j, uint32_t id, int part, char *out, size
     int n;
     if (j->flags & AVA1_JF_SINGLE_FILE) n = snprintf(out, cap, "%s%s", j->root, part ? ".ava-part" : "");
     else if (rel)
-        n = snprintf(out, cap, "%s/%s%s%s", j->base, rel, ava1_apply_held_rel(rel) ? ".ava-hold" : "",
+        n = snprintf(out, cap, "%s/%s%s%s", j->base, rel, ava1_mstore_held(&j->m, rel) ? ".ava-hold" : "",
                      part && !j->staged ? ".ava-part" : "");
     else n = -1;
     if (cap && (n < 0 || (size_t)n >= cap)) out[0] = 0;
@@ -112,7 +93,7 @@ static int has_held(const ava1_job_t *j) {
     uint32_t i;
     if (j->flags & AVA1_JF_SINGLE_FILE) return 0;
     for (i = 0; i < j->m.n; i++)
-        if (j->m.e[i].kind == AVA1_ENTRY_FILE && ava1_apply_held_rel(ava1_mstore_path(&j->m, i))) return 1;
+        if (j->m.e[i].kind == AVA1_ENTRY_FILE && ava1_mstore_held(&j->m, ava1_mstore_path(&j->m, i))) return 1;
     return 0;
 }
 
@@ -126,11 +107,15 @@ static int release_held(ava1_job_t *j, const char *tree) {
     if (j->flags & AVA1_JF_SINGLE_FILE) return 0;
     for (i = 0; i < j->m.n; i++) {
         const char *rel = ava1_mstore_path(&j->m, i);
-        if (j->m.e[i].kind != AVA1_ENTRY_FILE || !ava1_apply_held_rel(rel)) continue;
+        if (j->m.e[i].kind != AVA1_ENTRY_FILE || !ava1_mstore_held(&j->m, rel)) continue;
         if (snprintf(fin, sizeof fin, "%s/%s", tree, rel) >= (int)sizeof fin ||
             snprintf(hold, sizeof hold, "%s.ava-hold", fin) >= (int)sizeof hold)
             return ENAMETOOLONG;
-        if (lstat(hold, &st) != 0) continue;
+        if (lstat(hold, &st) != 0) {
+            if (errno != ENOENT && errno != ENOTDIR) return errno;
+            if (ava1_bits_get(&j->done, i) && !j->staged && !ava1_apply_file_there(j, tree, i)) return ENOENT; /* somebody took it: the old one is there */
+            continue; /* released before */
+        }
         if (rename(hold, fin) != 0) return errno;
         parent_of(fin, parent, sizeof parent);
         if ((e = sync_dir(parent)) != 0) return e;
@@ -177,6 +162,90 @@ static int mkdirs_to(const char *path, int self, int sync) {
  * parents exist (prepare made the manifest's directories). */
 int ava1_mkparents(const char *path) { return mkdirs_to(path, 0, 1); }
 int ava1_mkdirs(const char *path, int sync) { return mkdirs_to(path, 1, sync); }
+
+/* The folder the job writes into: its base, or for a single file the folder around it. */
+static void into_folder(const ava1_job_t *j, char *out, size_t cap) {
+    if (j->flags & AVA1_JF_SINGLE_FILE) parent_of(j->root, out, cap);
+    else snprintf(out, cap, "%s", j->staged && j->landed ? j->root : j->base);
+}
+
+void ava1_apply_settled_in(ava1_job_t *j) {
+    char dir[PATH_CAP];
+    struct stat st;
+    into_folder(j, dir, sizeof dir);
+    if (stat(dir, &st) == 0) {
+        j->into_dev = st.st_dev; /* first: a JobOpen that finds the job in memory looks at both */
+        j->into_there = 1;
+    } else {
+        j->into_there = 0;
+    }
+}
+
+/* The folder the job began in is there no more, or is another one: its drive was pulled out. That leaves an empty mount
+ * point behind, and the rest of the job would fill the console's own drive below it. */
+int ava1_apply_drive_gone(const ava1_job_t *j) {
+    char dir[PATH_CAP];
+    struct stat st;
+    if (!j->into_there) return 0;
+    into_folder(j, dir, sizeof dir);
+    return stat(dir, &st) != 0 || st.st_dev != j->into_dev;
+}
+
+/* A file that was just opened to write it is on the job's drive, or on one mounted below. Else it goes again, and its
+ * descriptor is closed: the job's folder was the mount point itself. 0, or -1 with errno set. */
+static int on_its_drive(const ava1_job_t *j, int fd, const char *path) {
+    struct stat st;
+    if (!j->into_there || fstat(fd, &st) != 0 || st.st_dev == j->into_dev || !ava1_apply_drive_gone(j)) return 0;
+    if (st.st_size == 0) (void)unlink(path);
+    close(fd);
+    errno = ENODEV;
+    return -1;
+}
+
+/* A folder of the tree is missing where a file is to go: it is made again, in the folder the job began in. 0, or -1 with
+ * errno set. */
+static int parents_again(const ava1_job_t *j, const char *path) {
+    int rc;
+    if (ava1_apply_drive_gone(j)) {
+        errno = ENODEV;
+        return -1;
+    }
+    rc = ava1_mkparents(path);
+    if (rc != 0) errno = -rc;
+    return rc ? -1 : 0;
+}
+
+int ava1_times_kept(const char *dir, const uint8_t job_id[16]) {
+    const uint64_t odd = 1700000001u;
+    char p[PATH_CAP], name[48];
+    struct stat got;
+    int fd, steps = 1; /* when it cannot be asked */
+    (void)ava1_small_name(name, sizeof name, job_id, UINT32_MAX);
+    if (snprintf(p, sizeof p, "%s/%s", dir, name) >= (int)sizeof p) return steps;
+    (void)unlink(p); /* one that a stop has left: the name is this job's own */
+    if ((fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)) < 0) return steps;
+    ava1_platform_set_mtime(fd, p, odd);
+    close(fd);
+    if (lstat(p, &got) == 0 && (uint64_t)got.st_mtime != odd)
+        steps = (uint64_t)got.st_mtime + 1 == odd || (uint64_t)got.st_mtime == odd + 1 ? 2 : 0;
+    (void)unlink(p);
+    return steps;
+}
+
+int ava1_has_time(ava1_job_t *j, const struct stat *st, uint64_t mtime) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    const uint64_t is = (uint64_t)st->st_mtime;
+    char p[PATH_CAP];
+    if (is == mtime) return 1;
+    if (is + 1 != mtime && is != mtime + 1) return 0;
+    pthread_mutex_lock(&mu); /* the drive is asked once for a job: does it keep an odd second? */
+    if (!j->time_steps) {
+        into_folder(j, p, sizeof p);
+        j->time_steps = ava1_times_kept(p, j->id) == 2 ? 2 : 1;
+    }
+    pthread_mutex_unlock(&mu);
+    return j->time_steps == 2;
+}
 
 /* ---- the large-file index (see ava1_job.h: lfl) ----------------------------------- */
 
@@ -363,17 +432,6 @@ static int pwrite_all(int fd, const uint8_t *p, size_t n, uint64_t off) {
 
 /* ---- messages -------------------------------------------------------------------- */
 
-static void emit_credit(ava1_job_t *j, uint64_t n) {
-    ava1_credit_t c;
-    uint8_t b[64];
-    ava1_w_t w;
-    memset(&c, 0, sizeof c);
-    memcpy(c.job_id, j->id, 16);
-    c.bytes = n;
-    ava1_w_init(&w, b, sizeof b);
-    if (ava1_credit_encode(&c, &w) == 0) ava1_job_emit(j, AVA1_TYPE_CREDIT, 0, b, w.len);
-}
-
 static void emit_retry(ava1_job_t *j, uint32_t id, uint16_t reason) {
     ava1_file_retry_t r;
     uint8_t b[64];
@@ -456,7 +514,10 @@ static void emit_durable(ava1_job_t *j, const ava1_file_run_t *runs, uint32_t nr
                          uint32_t ng) {
     uint8_t *fb = malloc(48u * MAX_ITEMS), *rb = malloc(48u * MAX_ITEMS), *out = malloc(64u * 1024u);
     uint32_t i = 0, k = 0;
-    if (!fb || !rb || !out) goto done;
+    if (!fb || !rb || !out) {
+        ava1_data_untold(j);
+        goto done;
+    }
     while (i < nr || k < ng || (nr == 0 && ng == 0 && i == 0 && k == 0)) {
         ava1_w_t fw, rw, w;
         ava1_durable_t d;
@@ -483,16 +544,15 @@ done:
 
 static uint64_t rb_bytes_left(const ava1_job_t *j);
 
-void ava1_apply_status(ava1_job_t *j) {
+/* Caller holds j->mu. The length, 0 when it does not fit. */
+static size_t status_body(ava1_job_t *j, uint8_t *out, size_t cap) {
     ava1_status_t st;
     char sm[96];
-    uint8_t b[256];
     ava1_w_t w;
     uint8_t bn;
     const ava1_data_cfg_t *cfg = ava1_data_cfg();
     memset(&st, 0, sizeof st);
     memcpy(st.job_id, j->id, 16);
-    pthread_mutex_lock(&j->mu);
     if (j->ticks && j->q_busy_ticks * 2 >= j->ticks)
         bn = (j->want_workers >= cfg->workers_max || j->tune.hold) ? AVA1_BN_DISK : AVA1_BN_WORKERS;
     else bn = AVA1_BN_NETWORK;
@@ -521,9 +581,25 @@ void ava1_apply_status(ava1_job_t *j) {
         st.current = (const uint8_t *)sm;
         st.current_len = (uint16_t)strlen(sm);
     }
+    ava1_w_init(&w, out, cap);
+    return ava1_status_encode(&st, &w) == 0 ? w.len : 0;
+}
+
+void ava1_apply_status(ava1_job_t *j) {
+    uint8_t b[256];
+    size_t n;
+    pthread_mutex_lock(&j->mu);
+    n = status_body(j, b, sizeof b);
     pthread_mutex_unlock(&j->mu);
-    ava1_w_init(&w, b, sizeof b);
-    if (ava1_status_encode(&st, &w) == 0) ava1_job_emit(j, AVA1_TYPE_STATUS, AVA1_FLAG_IGNORABLE, b, w.len);
+    if (n) ava1_job_emit(j, AVA1_TYPE_STATUS, AVA1_FLAG_IGNORABLE, b, n);
+}
+
+size_t ava1_apply_status_try(ava1_job_t *j, uint8_t *out, size_t cap) {
+    size_t n;
+    if (pthread_mutex_trylock(&j->mu) != 0) return 0;
+    n = status_body(j, out, cap);
+    pthread_mutex_unlock(&j->mu);
+    return n;
 }
 
 size_t ava1_apply_summary(const ava1_job_t *j, char *out, size_t cap) {
@@ -604,6 +680,8 @@ void ava1_apply_fail(ava1_job_t *j, uint16_t status, const char *what, int err, 
         /* before `finished`, which some read without the lock */
         j->final_status = status;
         if (status == AVA1_STATUS_OK) j->landed = 1;
+        /* Its age in the table counts from its end. The reaper reads both without this lock: the stamp goes first. */
+        if (j->kind == AVA1_JOB_COPY) j->parked_at_ms = ava1_mono_ms();
         j->finished = 1;
         snprintf(j->message, sizeof j->message, "%s%s%s", what, err ? ": " : "", err ? strerror(err) : "");
         /* An ended job takes no more frames (reserve now fails): its credit goes back to
@@ -619,6 +697,7 @@ void ava1_apply_fail(ava1_job_t *j, uint16_t status, const char *what, int err, 
     while (first && j->commits_inflight && !j->stopping) pthread_cond_wait(&j->cv, &j->mu);
     pthread_mutex_unlock(&j->mu);
     if (!first) return;
+    if (j->kind == AVA1_JOB_DOWNLOAD) ava1_send_over(j->id); /* the next one is a new run: it lists its folder itself */
     if (!j->replay_done) /* else it ended before, and was logged then */
         ava1_log_job_event(status == AVA1_STATUS_OK ? "done" : "fail", j, status);
     if (j->start_us) { /* the apply engine ran: where its time went (a download or a move has none) */
@@ -678,6 +757,10 @@ static void worker_fail_file(ava1_job_t *j, uint16_t status, const char *what, i
     const char *rel = file_id < j->m.n ? ava1_mstore_path(&j->m, file_id) : NULL;
     char shown[72];
     size_t l;
+    if (err == ENODEV) { /* parents_again */
+        worker_fail(j, status, "the destination folder is gone; was its drive removed?", 0);
+        return;
+    }
     if (!rel || !rel[0]) {
         worker_fail(j, status, what, err);
         return;
@@ -721,16 +804,13 @@ void ava1_apply_unreserve(ava1_job_t *j, size_t n) {
 }
 
 static void give_back(ava1_job_t *j, size_t n) {
-    uint64_t flush = 0;
+    int flush;
     pthread_mutex_lock(&j->mu);
     j->outstanding -= n;
     j->credit_back += n;
-    if (j->credit_back >= CREDIT_FLUSH && !j->rb_pacing) { /* paced: the job thread returns it later */
-        flush = j->credit_back;
-        j->credit_back = 0;
-    }
+    flush = j->credit_back >= CREDIT_FLUSH;
     pthread_mutex_unlock(&j->mu);
-    if (flush) emit_credit(j, flush);
+    if (flush) ava1_data_give_credit(j, CREDIT_FLUSH); /* less than that: the job thread, at its next tick */
 }
 
 /* ---- the queue --------------------------------------------------------------------- */
@@ -878,6 +958,22 @@ int ava1_apply_root(ava1_job_t *j, uint32_t file_id, const uint8_t root[32]) {
     }
     pthread_mutex_unlock(&j->mu);
     return rc;
+}
+
+/* Caller holds j->mu, a worker that has to wait. The job thread's batch has its stripes at the head of the queue, and if
+ * every worker waited nobody would run them: this one does. 1 when it ran one (j->mu was released meanwhile). */
+static int run_call_locked(ava1_job_t *j) {
+    ava1_work_t *w = j->q_head;
+    if (!w || w->kind != AVA1_W_CALL) return 0;
+    j->q_head = w->next;
+    if (!j->q_head) j->q_tail = NULL;
+    j->q_len--;
+    pthread_mutex_unlock(&j->mu);
+    w->fn(j, w->arg, w->i);
+    pthread_mutex_lock(&j->mu);
+    if (--j->calls_left == 0) pthread_cond_broadcast(&j->cv);
+    free(w);
+    return 1;
 }
 
 int ava1_apply_parallel(ava1_job_t *j, void (*fn)(ava1_job_t *, void *, uint32_t), void *arg, uint32_t n) {
@@ -1093,7 +1189,7 @@ fail_open:
  * descriptors under j->mu. create == 0 (the commit's reopen): a missing part file or outboard
  * is ENOENT, never a new empty file — an empty part would hash to nothing and be renamed over
  * the real file. 0, or an errno with both descriptors closed. */
-static int lfile_open_fds(ava1_job_t *j, uint32_t id, int create, int *fdp, int *obp) {
+static int lfile_open_fds(ava1_job_t *j, uint32_t id, int create, uint64_t held_to, int *fdp, int *obp) {
     const ava1_ment_t *e = &j->m.e[id];
     char path[PATH_CAP];
     struct stat st;
@@ -1102,8 +1198,13 @@ static int lfile_open_fds(ava1_job_t *j, uint32_t id, int create, int *fdp, int 
     ava1_apply_path(j, id, 1, path, sizeof path);
     if (!path[0]) return ENAMETOOLONG;
     fd = open(path, O_RDWR | (create ? O_CREAT : 0) | O_NOFOLLOW, 0600);
-    if (fd < 0 && create && errno == ENOENT && mkparents(path) == 0) fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+    if (fd < 0 && create && errno == ENOENT && parents_again(j, path) == 0) fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
     if (fd < 0) return errno;
+    if (create && on_its_drive(j, fd, path) != 0) return errno;
+    if (held_to && (fstat(fd, &st) != 0 || (uint64_t)st.st_size < held_to)) { /* emptied or cut since */
+        close(fd);
+        return ENOENT;
+    }
     if (fstat(fd, &st) == 0 && st.st_size == 0 && e->size > 0) {
         /* the old protocol preallocated for the same reason (runtime.c, "a sparse file on PS5 UFS collapses
          * from 60 to 2-3 MiB/s under dirty-buffer throttling"): keep it, and keep ENOSPC first. */
@@ -1155,7 +1256,7 @@ static int lfile_open_fds(ava1_job_t *j, uint32_t id, int create, int *fdp, int 
             if (fd >= 0) close(fd);
             /* Issue #1178 (ps5upload): nothing was written to it, and left at full size it would fail the
              * next try's space check. Best effort. */
-            if (reopened == -1) (void)unlink(path); /* only our own part file; never one that took its name */
+            if (reopened == -1 || rc == ENOSPC) (void)unlink(path); /* only our own part file; never one that took its name */
             return rc == ENOSPC ? ENOSPC : err;
         }
     }
@@ -1205,7 +1306,7 @@ static int lf_evict_one(ava1_job_t *j) {
     for (k = 0; k < j->lfo_n; k++) {
         uint32_t id = j->lfo[k];
         ava1_lfile_t *lf = j->lf[id];
-        if (!lf || lf->fd < 0 || lf->opening || lf->committing || lf->committed || lf->writers || lf->written.n) continue;
+        if (!lf || lf->fd < 0 || lf->opening || lf->committing || lf->committed || lf->writers || lf->written.n || lf->batching.n) continue;
         /* Has its root AND every byte durable: its commit is about to run and needs them open. A root
          * alone does not mean that: it comes on the control connection and can arrive before the file's
          * last chunks are applied. Those chunks sit in the queue behind the workers waiting here, so such
@@ -1281,12 +1382,14 @@ static ava1_lfile_t *lfile_open(ava1_job_t *j, uint32_t id, int *err, int create
     ava1_lfile_t *lf = ava1_lfile_get(j, id);
     int fd, ob, rc;
     uint32_t need;
+    uint64_t held_to; /* the end of what it holds durable; 0: nothing */
     *err = 0;
     if (!lf) {
         *err = ENOMEM;
         return NULL;
     }
-    while (lf->opening && !j->stopping) pthread_cond_wait(&j->cv, &j->mu);
+    while (lf->opening && !j->stopping) /* minutes, when a slow drive preallocates a big file */
+        if (!create || !run_call_locked(j)) pthread_cond_wait(&j->cv, &j->mu);
     if (lf->fd >= 0) return lf;
     if (lf->opening) { /* stopping while another thread still opens it */
         *err = EINTR;
@@ -1301,8 +1404,10 @@ static ava1_lfile_t *lfile_open(ava1_job_t *j, uint32_t id, int *err, int create
         *err = rc;
         return NULL;
     }
+    held_to = lf->durable.n ? lf->durable.v[2 * lf->durable.n - 1] : 0;
     pthread_mutex_unlock(&j->mu);
-    rc = lfile_open_fds(j, id, create, &fd, &ob);
+    /* What it holds durable is in the part file that was there: gone, it is not made anew under those ranges. */
+    rc = lfile_open_fds(j, id, create && !held_to, held_to, &fd, &ob);
     pthread_mutex_lock(&j->mu);
     lf->opening = 0;
     pthread_cond_broadcast(&j->cv);
@@ -1359,14 +1464,35 @@ static int chunk_sync(ava1_job_t *j, int fd, const uint8_t *d, size_t len, uint6
 /* `cvs`: what each group of `d` hashes to, computed here from these bytes; NULL: not yet. */
 static int write_groups(ava1_job_t *j, uint32_t id, uint64_t off, const uint8_t *d, size_t len, const uint8_t *cvs) {
     ava1_lfile_t *lf;
-    int err, fd, ob;
+    int err, fd, ob, gone = 0;
     uint64_t size = j->m.e[id].size, g;
     pthread_mutex_lock(&j->mu);
     if (ava1_bits_get(&j->done, id) || (j->lf[id] && (j->lf[id]->committed || j->lf[id]->committing))) {
         pthread_mutex_unlock(&j->mu);
         return 0; /* a late duplicate */
     }
-    lf = lfile_open(j, id, &err, 1);
+    while (!(lf = lfile_open(j, id, &err, 1)) && err == ENOENT && (lf = j->lf[id]) != NULL) {
+        if (lf->committing) { /* another worker is starting it over: all of it is asked for again */
+            pthread_mutex_unlock(&j->mu);
+            return 0;
+        }
+        if (ava1_apply_drive_gone(j)) { /* nothing is gone but the drive: the journal stays as it is */
+            err = ENODEV;
+            lf = NULL;
+            break;
+        }
+        if (lf->durable.n) { /* somebody deleted its part file: what it held is gone, so it starts over */
+            lf->committing = 1;
+            pthread_mutex_unlock(&j->mu);
+            ava1_apply_log_file(j, id, "part-file-gone", "it starts over");
+            ava1_apply_reset(j, id, AVA1_RETRY_IO);
+            return 0;
+        }
+        if (++gone > 2) { /* not that: the folder cannot be made, for one */
+            lf = NULL;
+            break;
+        }
+    }
     if (lf && (lf->committed || lf->committing || ava1_bits_get(&j->done, id))) { /* committed while we opened it */
         pthread_mutex_unlock(&j->mu);
         return 0;
@@ -1420,7 +1546,10 @@ static int write_groups(ava1_job_t *j, uint32_t id, uint64_t off, const uint8_t 
         pthread_mutex_unlock(&j->mu);
         return err;
     }
-    if (!lf->committed) (void)ava1_rset_add(&lf->written, off, off + len); /* else: a late duplicate */
+    if (!lf->committed && ava1_rset_add(&lf->written, off, off + len) != 0) { /* committed: a late duplicate */
+        pthread_mutex_unlock(&j->mu);
+        return -ENOMEM; /* unrecorded, nobody would ever ask for it again */
+    }
     if (j->bad_blocks.n) ava1_tally_drop(&j->bad_blocks, id, off / AVA1_GROUP_LEN, (off + len + AVA1_GROUP_LEN - 1) / AVA1_GROUP_LEN);
     j->unsynced_bytes += len;
     j->bytes_received += len;
@@ -1445,7 +1574,8 @@ static int groups_damaged(ava1_job_t *j, uint32_t id, uint64_t off, size_t len) 
     }
     for (g = off / AVA1_GROUP_LEN; !wanted && g < g1; g++) {
         uint64_t a = g * AVA1_GROUP_LEN, b = size - a < AVA1_GROUP_LEN ? size : a + AVA1_GROUP_LEN;
-        wanted = !lf || !(ava1_rset_covers(&lf->durable, a, b) || ava1_rset_covers(&lf->written, a, b));
+        wanted = !lf || !(ava1_rset_covers(&lf->durable, a, b) || ava1_rset_covers(&lf->written, a, b) ||
+                          ava1_rset_covers(&lf->batching, a, b));
     }
     if (!wanted) {
         pthread_mutex_unlock(&j->mu);
@@ -1685,6 +1815,14 @@ out:
 
 static int sweep_step(ava1_job_t *j, int force);
 
+static int sweep_due(ava1_job_t *j) { /* not inside the backoff of a sweep that failed */
+    int due;
+    pthread_mutex_lock(&j->mu);
+    due = ava1_mono_ms() >= j->sweep_retry_ms;
+    pthread_mutex_unlock(&j->mu);
+    return due;
+}
+
 /* The open-file budget (ava1_data.h): a slot is taken before a small file is opened and given
  * back once its fd is closed. While the share is used up, a worker runs queued sync stripes
  * (the batch that frees slots needs workers) or waits; the job thread syncs early (pend_full). */
@@ -1699,18 +1837,8 @@ static int pend_gate_stopping(void *a) {
 
 static void pend_gate_idle(void *a) {
     ava1_job_t *j = a;
-    ava1_work_t *w;
     pthread_mutex_lock(&j->mu);
-    w = j->q_head;
-    if (w && w->kind == AVA1_W_CALL) {
-        j->q_head = w->next;
-        if (!j->q_head) j->q_tail = NULL;
-        j->q_len--;
-        pthread_mutex_unlock(&j->mu);
-        w->fn(j, w->arg, w->i);
-        pthread_mutex_lock(&j->mu);
-        if (--j->calls_left == 0) pthread_cond_broadcast(&j->cv);
-        free(w);
+    if (run_call_locked(j)) {
         pthread_mutex_unlock(&j->mu);
     } else {
         pthread_mutex_unlock(&j->mu);
@@ -1740,20 +1868,7 @@ static void name_settled_locked(ava1_job_t *j, int lost) {
 static void pend_add(ava1_job_t *j, uint32_t id, int fd, const uint8_t root[32], const ava1_ploc_t *loc) {
     pthread_mutex_lock(&j->mu);
     while (j->pend_n >= AVA1_PEND_MAX && !j->stopping && !j->finished && !j->final_status) {
-        /* Run sync stripes ourselves: if every worker waited here, nobody would. */
-        ava1_work_t *w = j->q_head;
-        if (w && w->kind == AVA1_W_CALL) {
-            j->q_head = w->next;
-            if (!j->q_head) j->q_tail = NULL;
-            j->q_len--;
-            pthread_mutex_unlock(&j->mu);
-            w->fn(j, w->arg, w->i);
-            pthread_mutex_lock(&j->mu);
-            if (--j->calls_left == 0) pthread_cond_broadcast(&j->cv);
-            free(w);
-        } else {
-            pthread_cond_wait(&j->cv, &j->mu);
-        }
+        if (!run_call_locked(j)) pthread_cond_wait(&j->cv, &j->mu);
     }
     if (j->pend_n == j->pend_cap) {
         uint32_t c = j->pend_cap ? j->pend_cap * 2 : 256;
@@ -1782,8 +1897,76 @@ static void pend_add(ava1_job_t *j, uint32_t id, int fd, const uint8_t root[32],
         } else if (loc) {
             pack_unref_locked(j, loc->seg, loc->len);
         }
+        if (!j->finished && !j->final_status) {
+            j->final_status = AVA1_ERR_IO;
+            snprintf(j->message, sizeof j->message, "out of memory");
+        }
     }
     pthread_mutex_unlock(&j->mu);
+}
+
+/* No room for the log: it is in the jobs folder, on the console's own drive, whatever drive the files go to. */
+#define LOG_FULL (-100000)
+static int log_elsewhere(const ava1_job_t *j) {
+    struct stat st;
+    return j->into_there && stat(j->dir, &st) == 0 && st.st_dev != j->into_dev;
+}
+
+/* Opens a small file to write it, its folder made again when it is missing. O_NONBLOCK does nothing to a file; a fifo of
+ * that name has nobody who reads it, and the open would wait for one for ever (ENXIO instead). `excl`: O_EXCL, or 0. */
+static int open_small(ava1_job_t *j, const char *path, int excl) {
+    const int how = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK | excl;
+    int fd = open(path, how, 0600);
+    if (fd < 0 && errno == ENOENT && parents_again(j, path) == 0) fd = open(path, how, 0600);
+    return fd >= 0 && on_its_drive(j, fd, path) != 0 ? -1 : fd;
+}
+
+int ava1_small_name(char *out, size_t cap, const uint8_t job_id[16], uint32_t file_id) {
+    return snprintf(out, cap, ".ava1-%02x%02x%02x%02x-%u", job_id[0], job_id[1], job_id[2], job_id[3], (unsigned)file_id);
+}
+
+/* The path of that name beside `path`. 0, or -1 with errno set. */
+static int small_beside(const ava1_job_t *j, uint32_t id, const char *path, char *out, size_t cap) {
+    const char *s = strrchr(path, '/');
+    const size_t dir = s ? (size_t)(s - path) + 1 : 0;
+    if (dir < cap) {
+        memcpy(out, path, dir);
+        if ((size_t)ava1_small_name(out + dir, cap - dir, j->id, id) < cap - dir) return 0;
+    }
+    errno = ENAMETOOLONG;
+    return -1;
+}
+
+/* Writes the small file `id` whole. In a folder that was there its name may be somebody's file, which stays until the new one
+ * can take its place in one step: a drive that gets full, or a stop, leaves the old file or the new one. And one that could not be
+ * finished is not left under a name it does not deserve. `*fd`: the file, still open. 0 or -errno. */
+static int put_small(ava1_job_t *j, uint32_t id, const char *path, const ava1_bundle_record_t *r, uint64_t mtime, int *fd) {
+    char tmp[PATH_CAP];
+    const char *at = path;
+    struct stat st;
+    int rc;
+    *fd = open_small(j, path, ava1_own_tree(j) ? 0 : O_EXCL);
+    if (*fd < 0 && errno == EEXIST && !ava1_own_tree(j)) {
+        if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) *fd = open_small(j, path, 0); /* says what is in the way */
+        else if (small_beside(j, id, path, tmp, sizeof tmp) == 0) *fd = open_small(j, at = tmp, 0);
+    }
+    if (*fd < 0) return -errno;
+    if ((rc = write_all(*fd, r->data, r->data_len)) != 0) {
+        close(*fd);
+        (void)unlink(at);
+        return rc;
+    }
+    (void)fchmod(*fd, AVA1_CONSOLE_FILE_MODE);
+    ava1_platform_set_mtime(*fd, at, mtime);
+    if (at == path) return 0;
+    close(*fd); /* not every system renames a file that is open */
+    *fd = -1;
+    if (rename(at, path) != 0) {
+        rc = -errno;
+        (void)unlink(at);
+        return rc;
+    }
+    return (*fd = open(path, O_RDONLY | O_NOFOLLOW)) < 0 ? -errno : 0;
 }
 
 /* The durable-by-log path (SPEC.md §15.7): the record goes to the pack log, the file is written with no
@@ -1793,6 +1976,8 @@ static int apply_record_logged(ava1_job_t *j, const ava1_bundle_record_t *r, con
                                const uint8_t root[32]) {
     const ava1_data_cfg_t *cfg = ava1_data_cfg();
     ava1_ploc_t loc;
+    struct stat fst;
+    uint64_t t0;
     int fd, rc;
     /* Backpressure (§3.4): past the unswept cap this worker sweeps (or runs queued sync stripes the
      * batch that would free room needs) instead of writing, so disk use stays bounded. */
@@ -1810,24 +1995,27 @@ static int apply_record_logged(ava1_job_t *j, const ava1_bundle_record_t *r, con
             uint64_t need = r->data_len + 128u, floor = cfg->unswept_total / 2 < (4ull << 20) ? cfg->unswept_total / 2 : (4ull << 20);
             if (b + need <= cfg->unswept_max && (b < floor || ava1_unswept_total() + need <= cfg->unswept_total)) break;
         }
-        if (sweep_step(j, 1) <= 0) pend_gate_idle(j);
+        if (!sweep_due(j) || sweep_step(j, 1) <= 0) pend_gate_idle(j);
     }
-    if ((rc = pack_append(j, r, &loc)) != 0) return rc;
+    memset(&loc, 0, sizeof loc);
+    t0 = ava1_mono_ms();
+    if ((rc = pack_append(j, r, &loc)) != 0) return rc == -ENOSPC ? LOG_FULL : rc;
     if (!name_taken(j)) goto fail; /* rc is 0: cancelled */
-    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
-    if (fd < 0 && errno == ENOENT && mkparents(path) == 0) fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
-    if (fd < 0) {
-        rc = -errno;
-        goto fail;
+    if ((rc = put_small(j, r->file_id, path, r, e->mtime, &fd)) != 0) goto fail;
+    if (fstat(fd, &fst) == 0) {
+        loc.ino = (uint64_t)fst.st_ino;
+        loc.ct_s = (int64_t)ST_CTIME(&fst).tv_sec;
+        loc.ct_ns = (int64_t)ST_CTIME(&fst).tv_nsec;
+        loc.mt_s = (int64_t)fst.st_mtime;
     }
-    if ((rc = write_all(fd, r->data, r->data_len)) != 0) {
-        close(fd);
-        goto fail;
-    }
-    (void)fchmod(fd, AVA1_CONSOLE_FILE_MODE);
-    ava1_platform_set_mtime(fd, path, e->mtime);
     close(fd);
     pthread_mutex_lock(&j->mu);
+    /* changed_since_logged takes a file that is newer than its log for somebody else's. A drive that kept this one
+     * waiting would make it look like that: the log's time moves on with it (its first bytes are written once more: not every
+     * console has a call for the time). */
+    if (ava1_mono_ms() - t0 > 1000 && loc.seg < j->npsegs && j->psegs[loc.seg].fd >= 0 &&
+        pwrite_all(j->psegs[loc.seg].fd, (const uint8_t *)PACK_MAGIC, PACK_HDR, 0) == 0)
+        j->psegs[loc.seg].dirty = 1; /* the batch syncs it */
     j->bytes_received += r->data_len;
     j->applied_since_tune++;
     pthread_mutex_unlock(&j->mu);
@@ -1886,6 +2074,13 @@ static int small_mismatch(ava1_job_t *j, uint32_t id) {
     return 0;
 }
 
+/* Caller holds j->mu. The bytes of file `id` have the hash `root`: is it the one its list says? (See j->proven.) */
+static void mark_proven(ava1_job_t *j, uint32_t id, const uint8_t root[32]) {
+    const uint8_t *want = ava1_mstore_root(&j->m, id);
+    if (want && memcmp(want, root, 32) == 0) ava1_bits_set(&j->proven, id);
+    else ava1_bits_clear(&j->proven, id);
+}
+
 static int apply_record(ava1_job_t *j, const ava1_bundle_record_t *r) {
     const ava1_ment_t *e;
     uint8_t root[32];
@@ -1910,6 +2105,7 @@ static int apply_record(ava1_job_t *j, const ava1_bundle_record_t *r) {
     me.id = r->file_id;
     me.next = j->claims;
     j->claims = &me;
+    mark_proven(j, r->file_id, root);
     pthread_mutex_unlock(&j->mu);
     rc = apply_claimed(j, r, e, root);
     pthread_mutex_lock(&j->mu);
@@ -1929,20 +2125,10 @@ static int apply_claimed(ava1_job_t *j, const ava1_bundle_record_t *r, const ava
         ava1_pend_release(1);
         return 0;
     }
-    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
-    if (fd < 0 && errno == ENOENT && mkparents(path) == 0) fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
-    if (fd < 0) {
-        rc = -errno;
+    if ((rc = put_small(j, r->file_id, path, r, e->mtime, &fd)) != 0) {
         ava1_pend_release(1);
         return rc;
     }
-    if ((rc = write_all(fd, r->data, r->data_len)) != 0) {
-        close(fd);
-        ava1_pend_release(1);
-        return rc;
-    }
-    (void)fchmod(fd, AVA1_CONSOLE_FILE_MODE);
-    ava1_platform_set_mtime(fd, path, e->mtime);
     pthread_mutex_lock(&j->mu);
     j->bytes_received += r->data_len;
     j->applied_since_tune++;
@@ -1962,7 +2148,7 @@ static void run_sweep(ava1_job_t *j) {
         n = sweep_step(j, force);
     } while (n > 0 && ++rounds < 16 && !is_stopping(j));
     pthread_mutex_lock(&j->mu);
-    j->sweep_queued = 0;
+    j->sweep_queued--;
     pthread_cond_broadcast(&j->cv);
     pthread_mutex_unlock(&j->mu);
 }
@@ -1991,6 +2177,7 @@ static void run_work(ava1_job_t *j, ava1_work_t *w) {
         }
     }
     if (rc == -ENOSPC) worker_fail(j, AVA1_ERR_NO_SPACE, "the destination drive is full", ENOSPC);
+    else if (rc == LOG_FULL) worker_fail(j, AVA1_ERR_NO_SPACE, log_elsewhere(j) ? "the console's own drive is full (this transfer's log is there)" : "the destination drive is full", ENOSPC);
     else if (rc == BAD_RECORD) worker_fail(j, AVA1_ERR_PROTOCOL, "a bundle record names no file", 0);
     else if (rc < 0) worker_fail_file(j, AVA1_ERR_IO, "write failed:", -rc, failed_id);
     release_owned(w->owned, w->owned_cap);
@@ -2005,7 +2192,8 @@ static void *worker_main(void *arg) {
     pthread_mutex_lock(&j->mu);
     for (;;) {
         ava1_work_t *w;
-        while (!j->stopping && (!j->q_head || idx >= j->want_workers)) pthread_cond_wait(&j->cv, &j->mu);
+        /* a worker that reads a file back does not count against those wanted: it may do so for minutes */
+        while (!j->stopping && (!j->q_head || idx >= j->want_workers + j->commits_reading)) pthread_cond_wait(&j->cv, &j->mu);
         if (j->stopping) break;
         w = j->q_head;
         j->q_head = w->next;
@@ -2095,6 +2283,17 @@ static int reread_small(ava1_job_t *j, uint32_t id, const uint8_t root[32]) {
     close(fd);
     free(buf);
     return rc;
+}
+
+/* The hashes of a part file are not to look older than it is: then all of it is read at the next resume, as something else may have
+ * written to it (ava1_recv.c, resume_check). Some systems date a file when it is synced, and a slow drive may have taken longer over the
+ * part than the console's own over its hashes. */
+static void date_hashes(const ava1_job_t *j, const chk_t *c) {
+    struct stat part, ob;
+    char p[PATH_CAP];
+    if (c->ob_fd < 0 || fstat(c->fd, &part) != 0 || fstat(c->ob_fd, &ob) != 0 || part.st_mtime <= ob.st_mtime) return;
+    ob_path(j, c->id, p, sizeof p);
+    ava1_platform_set_mtime(c->ob_fd, p, (uint64_t)part.st_mtime);
 }
 
 static void sync_stripe(ava1_job_t *j, void *arg, uint32_t i) {
@@ -2210,6 +2409,7 @@ static void dir_stripe(ava1_job_t *j, void *arg, uint32_t i) {
             __atomic_store_n(&l->err, e, __ATOMIC_RELAXED);
             return;
         }
+        ava1_job_worked(j);
         if (l->hook) HOOK(j, l->hook, l->d[k].id);
         if (l->crash) { /* tests: the power goes after one directory of the batch */
             __atomic_store_n(&l->cut, 1, __ATOMIC_RELAXED);
@@ -2294,22 +2494,30 @@ static int pack_read(ava1_job_t *j, uint32_t seg, uint64_t off, uint32_t len, ui
     return 0;
 }
 
-/* Writes a small file from its log record (the part a crash or a lost page cache left out). */
+/* Writes a small file from its log record (the part a crash or a lost page cache left out). Beside its place first, and
+ * then there in one step: cut off half way (a full drive, the power), what is there would be newer than the log and pass
+ * for a file somebody changed since, and the log, its only copy, would go. */
 static int write_small(ava1_job_t *j, const ava1_ment_t *e, uint32_t id, const ava1_bundle_record_t *r) {
-    char path[PATH_CAP];
+    char path[PATH_CAP], tmp[PATH_CAP];
+    struct stat st;
     int fd, rc;
     ava1_apply_path(j, id, 0, path, sizeof path);
     if (!path[0]) return ENAMETOOLONG;
-    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
-    if (fd < 0 && errno == ENOENT && mkparents(path) == 0) fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
-    if (fd < 0) return errno;
+    if (lstat(path, &st) == 0 && !S_ISREG(st.st_mode)) return S_ISDIR(st.st_mode) ? EISDIR : ELOOP; /* somebody put it there */
+    if (small_beside(j, id, path, tmp, sizeof tmp) != 0 || (fd = open_small(j, tmp, 0)) < 0) return errno;
     if ((rc = write_all(fd, r->data, r->data_len)) != 0) {
         close(fd);
+        (void)unlink(tmp);
         return -rc;
     }
     (void)fchmod(fd, AVA1_CONSOLE_FILE_MODE);
-    ava1_platform_set_mtime(fd, path, e->mtime);
+    ava1_platform_set_mtime(fd, tmp, e->mtime);
     close(fd);
+    if (rename(tmp, path) != 0) {
+        rc = errno;
+        (void)unlink(tmp);
+        return rc;
+    }
     return 0;
 }
 
@@ -2354,10 +2562,17 @@ static int changed_since_logged(ava1_job_t *j, uint32_t seg, const struct stat *
     return ok && st->st_mtime != (time_t)mtime && t > ss.st_mtime + 2; /* exFAT counts in steps of 2 s */
 }
 
+/* The same for a file this process wrote itself and remembers: no time need have passed. */
+static int near_to(int64_t a, int64_t b) { return a - b <= 2 && b - a <= 2; } /* exFAT: steps of 2 s, and other times after a close */
+static int changed_since_written(const ava1_usw_t *u, const struct stat *st, uint64_t mtime) {
+    return u->ct_s && !near_to((int64_t)st->st_mtime, (int64_t)mtime) && !near_to((int64_t)st->st_mtime, u->mt_s) &&
+           ((uint64_t)st->st_ino != u->ino || (int64_t)ST_CTIME(st).tv_sec != u->ct_s || (int64_t)ST_CTIME(st).tv_nsec != u->ct_ns);
+}
+
 /* Makes one logged file durable in place: opens it (re-making it from its record when it is missing
  * or the wrong size), fsyncs it. A retried fsync may have lost pages, so the file is re-made and
  * synced again. 0, or an errno. */
-static int sweep_one(ava1_job_t *j, const ava1_usw_t *u) {
+static int sweep_one(ava1_job_t *j, ava1_usw_t *u) {
     const ava1_ment_t *e = &j->m.e[u->id];
     char path[PATH_CAP];
     struct stat st;
@@ -2365,6 +2580,7 @@ static int sweep_one(ava1_job_t *j, const ava1_usw_t *u) {
     ava1_apply_path(j, u->id, 0, path, sizeof path);
     if (!path[0]) return ENAMETOOLONG;
     if (ava1_apply_fault && (rc = ava1_apply_fault(j, AVA1_HOOK_SWEEP_FILE, u->id)) != 0) return rc; /* tests */
+    if (lstat(path, &st) == 0 && !S_ISREG(st.st_mode)) return 0; /* a folder or a link is there now: theirs, as a changed file */
     for (again = 0; again < 2; again++) {
         int bad;
         fd = open(path, O_RDONLY | O_NOFOLLOW);
@@ -2383,12 +2599,14 @@ static int sweep_one(ava1_job_t *j, const ava1_usw_t *u) {
         if (bad) {
             ava1_bundle_record_t r;
             uint8_t *buf = NULL;
-            if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && changed_since_logged(j, u->seg, &st, e->mtime)) {
+            if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                (changed_since_written(u, &st, e->mtime) || changed_since_logged(j, u->seg, &st, e->mtime))) {
                 rc = ava1_fsync_retry(fd, stopping_cb, j, &retried); /* not ours to write over any more */
                 close(fd);
                 return rc;
             }
             if (fd >= 0) close(fd);
+            u->ct_s = 0; /* what is there from now on is not what was remembered */
             if ((rc = pack_read(j, u->seg, u->off, u->len, &buf, &r, NULL)) != 0) return rc;
             if (r.file_id != u->id) rc = EIO;
             else rc = write_small(j, e, u->id, &r);
@@ -2533,8 +2751,10 @@ static int sweep_step(ava1_job_t *j, int force) {
          * after a backoff. After SWEEP_FAIL_MAX in a row the error is sticky (Status reports it) and a job
          * that is still running fails; an ended job keeps retrying. */
         usw_push_front_locked(j, take, k);
-        j->sweep_fail_n++;
-        j->sweep_retry_ms = ava1_mono_ms() + (100u << (j->sweep_fail_n < 6 ? j->sweep_fail_n - 1 : 5));
+        if (ava1_mono_ms() >= j->sweep_retry_ms) { /* else another thread's sweep has just met the same */
+            j->sweep_fail_n++;
+            j->sweep_retry_ms = ava1_mono_ms() + (100u << (j->sweep_fail_n < 6 ? j->sweep_fail_n - 1 : 5));
+        }
         if (j->sweep_fail_n >= SWEEP_FAIL_MAX && rc > 0) {
             int first = !j->sweep_err;
             j->sweep_err = rc;
@@ -2551,6 +2771,29 @@ static int sweep_step(ava1_job_t *j, int force) {
     return rc ? -(rc > 0 ? rc : EINTR) : (int)k;
 }
 
+static void sweep_stripe(ava1_job_t *j, void *arg, uint32_t s) {
+    int *err = arg, n = 1;
+    (void)s;
+    while (n > 0 && !is_stopping(j) && !__atomic_load_n(err, __ATOMIC_RELAXED)) {
+        if ((n = sweep_step(j, 1)) > 0) ava1_job_worked(j);
+    }
+    if (n < 0) __atomic_store_n(err, -n, __ATOMIC_RELAXED);
+}
+
+/* sweep_step for all there is, by every worker at once: a drive syncs files side by side faster than one after the other.
+ * Before the workers run (a recovery) it is a single step. */
+static int sweep_many(ava1_job_t *j) {
+    int err = 0;
+    uint32_t n;
+    pthread_mutex_lock(&j->mu);
+    n = (j->usw_n + SWEEP_BATCH - 1) / SWEEP_BATCH;
+    if (n > j->nworkers) n = j->nworkers;
+    pthread_mutex_unlock(&j->mu);
+    if (n < 2) return sweep_step(j, 1);
+    if (ava1_apply_parallel(j, sweep_stripe, &err, n) != 0) return -EINTR;
+    return err ? -err : 1;
+}
+
 /* Every logged file durable in place before this returns (0), or an errno; EINTR when the job is
  * stopping (the caller must not fail or journal anything then). A failing sweep is tried again a few
  * times, with a backoff, before it gives up. `unswept_n` is the truth: the queue can look empty while a
@@ -2559,7 +2802,7 @@ int ava1_pack_drain(ava1_job_t *j) {
     uint32_t fails = 0;
     for (;;) {
         uint32_t left, queued, inflight;
-        int n = sweep_step(j, 1);
+        int n = sweep_many(j);
         if (n < 0) {
             if (n == -EINTR || is_stopping(j)) return EINTR;
             if (++fails >= SWEEP_FAIL_MAX) return -n;
@@ -2579,6 +2822,7 @@ int ava1_pack_drain(ava1_job_t *j) {
         queued = j->usw_n;
         inflight = j->sweeps_inflight;
         pthread_mutex_unlock(&j->mu);
+        if (n > 0) ava1_job_worked(j);
         if (!left) return 0;
         if (n == 0) {
             if (!queued && !inflight) return EIO; /* counted files nobody holds: never say "settled" */
@@ -2611,25 +2855,79 @@ static void pack_forget_all(ava1_job_t *j) {
  * where the file was), so the record is of no use, or a failure that may pass (a full or read-only drive, no
  * descriptors), after which the log is still the only copy. */
 static int place_is_gone(int err) {
-    return err == ENOTDIR || err == EISDIR || err == ELOOP || err == ENAMETOOLONG || err == EEXIST;
+    return err == ENOTDIR || err == EISDIR || err == ELOOP || err == EMLINK || err == ENAMETOOLONG || err == EEXIST; /* EMLINK: a link, on FreeBSD */
 }
 
-int ava1_pack_recover(ava1_job_t *j, const ava1_bits_t *unswept, const ava1_pack_ref_t *refs, uint32_t nrefs) {
+/* Deletes the log files this job does not use: what a crashed run left holds nothing journaled. */
+static void packs_unnamed(ava1_job_t *j) {
+    DIR *dp = opendir(j->dir);
+    struct dirent *de;
+    while (dp && (de = readdir(dp)) != NULL) {
+        char p[PATH_CAP];
+        uint32_t k;
+        int ours = 0;
+        if (strncmp(de->d_name, "pack.", 5) != 0) continue;
+        snprintf(p, sizeof p, "%s/%s", j->dir, de->d_name);
+        for (k = 0; k < j->npsegs && !ours; k++) {
+            char q[PATH_CAP];
+            if (j->psegs[k].removed) continue;
+            pack_path(j, k, q, sizeof q);
+            ours = strcmp(p, q) == 0;
+        }
+        if (!ours) (void)unlink(p);
+    }
+    if (dp) closedir(dp);
+}
+
+/* The folder they were in was deleted, so nobody waits for these files: the journal says that they are settled, and the log goes.
+ * (Should the job go on, it finds them missing, and asks for them.) */
+static int all_swept(ava1_job_t *j, const ava1_bits_t *b) {
+    const size_t cap = 12u * (size_t)j->m.n + 16u;
+    uint8_t *runs = malloc(cap), *body = malloc(cap + 64u);
+    ava1_jnl_sweep_t s;
+    ava1_w_t rw, w;
+    int rc = -1;
+    memset(&s, 0, sizeof s);
+    if (runs && body) {
+        ava1_w_init(&rw, runs, cap);
+        ava1_w_init(&w, body, cap + 64u);
+        if (ava1_bits_append_runs(b, &rw) == 0) {
+            s.files = runs;
+            s.files_len = (uint32_t)rw.len;
+            if (ava1_jnl_sweep_encode(&s, &w) == 0) rc = ava1_apply_jnl_append(j, AVA1_JNL_SWEEP, body, w.len) == 0 ? 0 : -1;
+        }
+    }
+    free(runs);
+    free(body);
+    if (rc == 0) packs_unnamed(j);
+    return rc;
+}
+
+int ava1_pack_recover(ava1_job_t *j, const ava1_bits_t *unswept, const ava1_pack_ref_t *refs, uint32_t nrefs, int for_sender) {
     uint32_t i, r, nfound = 0, nlost = 0;
     ava1_bits_t found;
-    int rc = 0;
+    int rc = 0, many;
     if (!ava1_bits_count(unswept)) {
-        /* nothing unswept: a crashed run's stray segments hold nothing journaled */
-        DIR *dp = opendir(j->dir);
-        struct dirent *de;
-        while (dp && (de = readdir(dp)) != NULL)
-            if (strncmp(de->d_name, "pack.", 5) == 0) {
-                char p[PATH_CAP];
-                snprintf(p, sizeof p, "%s/%s", j->dir, de->d_name);
-                (void)unlink(p);
-            }
-        if (dp) closedir(dp);
+        packs_unnamed(j);
         return 0;
+    }
+    {
+        /* The folder of the files is not there: its drive is not plugged in (yet), or somebody deleted it. The log keeps
+         * them meanwhile. A sender that has come back with them sends them again instead: nothing is then written from
+         * the log to where the drive would be. */
+        char dir[PATH_CAP];
+        struct stat st;
+        into_folder(j, dir, sizeof dir);
+        if (stat(dir, &st) != 0) {
+            const int gone = errno == ENOENT || errno == ENOTDIR;
+            fprintf(stderr, "[ava1] job %02x%02x%02x%02x: the folder of %u logged files is not there: %s\n", j->id[0], j->id[1],
+                    j->id[2], j->id[3], (unsigned)ava1_bits_count(unswept), strerror(errno));
+            if (gone && j->tree_deleted) return all_swept(j, unswept);
+            if (!gone || !for_sender) return -1;
+            nrefs = 0;
+        } else {
+            ava1_apply_settled_in(j);
+        }
     }
     if (ava1_bits_init(&found, j->m.n) != 0) return -1;
     for (r = 0; r < nrefs && !rc; r++) {
@@ -2656,7 +2954,7 @@ int ava1_pack_recover(ava1_job_t *j, const ava1_bits_t *unswept, const ava1_pack
         }
         if (j->psegs[seg].removed) {
             j->psegs[seg].fd = fd;
-            j->psegs[seg].removed = j->psegs[seg].closed = 0;
+            j->psegs[seg].removed = 0; /* still closed: new records go to a new one, and this one goes when it is swept */
             j->psegs[seg].tail = (uint64_t)st.st_size;
             fd = -1;
         }
@@ -2672,6 +2970,10 @@ int ava1_pack_recover(ava1_job_t *j, const ava1_bits_t *unswept, const ava1_pack
             fd2 = j->psegs[seg].fd;
             pthread_mutex_unlock(&j->mu);
             if (fd2 < 0) break;
+            if (is_stopping(j)) { /* its sender has come back and takes it over (ava1_recv_open) */
+                rc = -1;
+                break;
+            }
             do got = pread(fd2, hdr, 4, (off_t)pos);
             while (got < 0 && errno == EINTR);
             if (got < 0) e = errno;
@@ -2696,12 +2998,15 @@ int ava1_pack_recover(ava1_job_t *j, const ava1_bits_t *unswept, const ava1_pack
                     char fp[PATH_CAP];
                     ava1_usw_t u;
                     ava1_apply_path(j, rec.file_id, 0, fp, sizeof fp);
-                    if (!small_matches(fp, rec.data_len, rec.root)) {
+                    /* The sender waits for its JobOpenAck: that the log has the file is enough for now. The sweep looks
+                     * at the file itself, with every worker, before the sender gets its map (ava1_recv.c, answer). */
+                    if (!for_sender && !small_matches(fp, rec.data_len, rec.root)) {
                         struct stat fs;
+                        int seen = lstat(fp, &fs) == 0;
                         /* changed by someone else since: theirs stays (the sweep syncs it as it is) */
-                        int theirs = lstat(fp, &fs) == 0 && S_ISREG(fs.st_mode) &&
-                                     changed_since_logged(j, seg, &fs, j->m.e[rec.file_id].mtime);
-                        e = theirs ? 0 : write_small(j, &j->m.e[rec.file_id], rec.file_id, &rec);
+                        if (!seen && ava1_try_later(errno)) e = errno; /* not to be written over unseen */
+                        else if (seen && S_ISREG(fs.st_mode) && changed_since_logged(j, seg, &fs, j->m.e[rec.file_id].mtime)) e = 0;
+                        else e = write_small(j, &j->m.e[rec.file_id], rec.file_id, &rec);
                         if (e != 0) {
                             free(buf);
                             pos += 8u + body;
@@ -2719,6 +3024,8 @@ int ava1_pack_recover(ava1_job_t *j, const ava1_bits_t *unswept, const ava1_pack
                     u.off = pos;
                     u.len = body + 8u;
                     u.t_ms = 0;
+                    u.ino = 0;
+                    u.ct_s = u.ct_ns = u.mt_s = 0;
                     pthread_mutex_lock(&j->mu);
                     if (usw_reserve_locked(j, 1) == 0) {
                         j->usw[j->usw_head + j->usw_n++] = u;
@@ -2735,41 +3042,33 @@ int ava1_pack_recover(ava1_job_t *j, const ava1_bits_t *unswept, const ava1_pack
             pos += 8u + body;
         }
     }
-    /* A file whose record cannot be found or read is not done: forget it, it is sent again. */
+    /* A file whose record cannot be found or read is not done: forget it, it is sent again. Many at once in a new journal, as a
+     * record each would be synced each. */
+    many = ava1_bits_count(unswept) - nfound > 16u;
     for (i = 0; i < j->m.n && !rc; i++) {
+        ava1_jnl_reset_t x;
+        uint8_t b[16];
+        ava1_w_t w;
         if (!ava1_bits_get(unswept, i) || ava1_bits_get(&found, i)) continue;
-        {
-            ava1_jnl_reset_t x;
-            uint8_t b[16];
-            ava1_w_t w;
-            x.file_id = i;
-            ava1_w_init(&w, b, sizeof b);
-            if (ava1_jnl_reset_encode(&x, &w) != 0 || ava1_apply_jnl_append(j, AVA1_JNL_RESET, b, w.len) != 0) rc = -1;
-            else {
-                ava1_bits_clear(&j->done, i);
-                nlost++;
-            }
+        x.file_id = i;
+        ava1_w_init(&w, b, sizeof b);
+        if (!many && (ava1_jnl_reset_encode(&x, &w) != 0 || ava1_apply_jnl_append(j, AVA1_JNL_RESET, b, w.len) != 0)) {
+            rc = -1;
+        } else {
+            ava1_bits_clear(&j->done, i);
+            nlost++;
         }
     }
+    if (many && !rc && ava1_apply_compact(j) != 0) rc = -1;
     ava1_bits_free(&found);
     if (nlost) j->replay_done = 0; /* a journaled Done(OK) no longer holds: these files are asked for again */
-    if (!rc && ava1_pack_drain(j) != 0) rc = -1;
+    if (!rc && !for_sender && ava1_pack_drain(j) != 0) rc = -1;
     if (!rc) {
-        pack_forget_all(j);
-        {
-            DIR *dp = opendir(j->dir);
-            struct dirent *de;
-            while (dp && (de = readdir(dp)) != NULL)
-                if (strncmp(de->d_name, "pack.", 5) == 0) {
-                    char p[PATH_CAP];
-                    snprintf(p, sizeof p, "%s/%s", j->dir, de->d_name);
-                    (void)unlink(p);
-                }
-            if (dp) closedir(dp);
-        }
+        if (!for_sender) pack_forget_all(j);
+        packs_unnamed(j);
     }
-    fprintf(stderr, "[ava1] job %02x%02x%02x%02x: recovered %u logged files, %u lost (resent)%s\n", j->id[0], j->id[1],
-            j->id[2], j->id[3], nfound, nlost, rc ? "; recovery failed" : "");
+    fprintf(stderr, "[ava1] job %02x%02x%02x%02x: %s %u logged files, %u lost (resent)%s\n", j->id[0], j->id[1], j->id[2],
+            j->id[3], for_sender ? "took up" : "recovered", nfound, nlost, rc ? "; recovery failed" : "");
     return rc;
 }
 
@@ -2878,12 +3177,12 @@ static int append_batch(ava1_job_t *j, const ava1_file_run_t *runs, uint32_t nr,
         b.pack_len = pack_len;
     }
     ava1_w_init(&w, body, cap);
-    rc = ava1_jnl_batch_encode(&b, &w) == 0 ? ava1_apply_jnl_append(j, AVA1_JNL_BATCH, body, w.len) : -1;
+    rc = ava1_jnl_batch_encode(&b, &w) == 0 ? ava1_apply_jnl_append(j, AVA1_JNL_BATCH, body, w.len) : -EIO;
     free(fb);
     free(rb);
     free(ob);
     free(body);
-    return rc ? EIO : 0;
+    return -rc;
 }
 
 typedef struct {
@@ -2915,7 +3214,7 @@ static void sync_batch(ava1_job_t *j) {
     ava1_file_range_t *rg = NULL;
     ava1_root_item_t *roots = NULL;
     fdlist_t l;
-    uint64_t t0 = ava1_mono_ms(), new_bytes = 0, bytes_in = 0;
+    uint64_t t0 = ava1_mono_ms(), bytes_in = 0;
     ava1_ploc_t *ploc = NULL;       /* durable-by-log: where each pending small file's record is */
     uint32_t *fids = NULL, nfd = 0, npk = 0, pk_first = 0, ndirty, held;
     uint8_t (*froots)[32] = NULL;   /* the pending files that hold a descriptor (the per-file fsync path) */
@@ -3008,10 +3307,10 @@ static void sync_batch(ava1_job_t *j) {
                 rg[ng].file_id = i;
                 rg[ng].offset = lf->written.v[2 * r];
                 rg[ng].len = lf->written.v[2 * r + 1] - lf->written.v[2 * r];
-                new_bytes += rg[ng].len;
                 ng++;
             }
-            ava1_rset_clear(&lf->written);
+            lf->batching = lf->written; /* moved: a damaged duplicate must still find them (groups_damaged) */
+            memset(&lf->written, 0, sizeof lf->written);
             l.fds[l.n++] = lf->fd;
             if (lf->ob_fd >= 0) l.fds[l.n++] = lf->ob_fd;
             if (!lf->dir_synced) newlf[nnew++] = i;
@@ -3049,6 +3348,7 @@ static void sync_batch(ava1_job_t *j) {
         ava1_apply_fail(j, AVA1_ERR_IO, "fsync failed", l.err, 0);
         goto out;
     }
+    for (k = 0; k < nchk; k++) date_hashes(j, &chk[k]);
     pthread_mutex_lock(&j->mu);
     j->syncing = 0; /* the descriptors are not needed any more: idle files may be closed again */
     pthread_cond_broadcast(&j->cv);
@@ -3108,8 +3408,8 @@ static void sync_batch(ava1_job_t *j) {
         }
     }
     if (!logmode) {
-        if (append_batch(j, runs, nr, rg, ng, roots, nroots, 0, 0, 0) != 0) {
-            ava1_apply_fail(j, AVA1_ERR_IO, "journal append failed", EIO, 0);
+        if ((rc = append_batch(j, runs, nr, rg, ng, roots, nroots, 0, 0, 0)) != 0) {
+            ava1_apply_fail(j, AVA1_ERR_IO, "journal append failed", rc, 0);
             goto out;
         }
     } else {
@@ -3165,7 +3465,7 @@ static void sync_batch(ava1_job_t *j) {
             if (e != 0) {
                 free(gr);
                 free(gids);
-                ava1_apply_fail(j, AVA1_ERR_IO, "journal append failed", EIO, 0);
+                ava1_apply_fail(j, AVA1_ERR_IO, "journal append failed", e, 0);
                 goto out;
             }
             g0 = g1;
@@ -3194,6 +3494,10 @@ static void sync_batch(ava1_job_t *j) {
             u.seg = ploc[i].seg;
             u.off = ploc[i].off;
             u.len = ploc[i].len;
+            u.ino = ploc[i].ino;
+            u.ct_s = ploc[i].ct_s;
+            u.ct_ns = ploc[i].ct_ns;
+            u.mt_s = ploc[i].mt_s;
             u.t_ms = ava1_mono_ms();
             j->usw[j->usw_head + j->usw_n++] = u; /* its room was reserved before the journal */
             j->unswept_n++;
@@ -3210,7 +3514,12 @@ static void sync_batch(ava1_job_t *j) {
             if (ava1_rset_remove(&lf->rb_done, rg[i].offset, rg[i].offset + rg[i].len) < 0) ava1_rset_clear(&lf->rb_done);
             lf->rb_gen++;
         }
-        (void)ava1_rset_add(&lf->durable, rg[i].offset, rg[i].offset + rg[i].len);
+        j->bytes_durable -= ava1_rset_covered(&lf->durable); /* a duplicate's bytes are counted already */
+        if (ava1_rset_add(&lf->durable, rg[i].offset, rg[i].offset + rg[i].len) != 0 && !j->finished && !j->final_status) {
+            j->final_status = AVA1_ERR_IO; /* the journal has it: a resume goes on from there */
+            snprintf(j->message, sizeof j->message, "out of memory");
+        }
+        j->bytes_durable += ava1_rset_covered(&lf->durable);
         /* JF_READBACK: durable now, so the live read-back may take them (out of memory: the commit does). */
         if (j->readback && groups_of(j->m.e[rg[i].file_id].size) >= 2 && !lf->committed && !lf->committing &&
             ava1_rset_add(&lf->rb_todo, rg[i].offset, rg[i].offset + rg[i].len) == 0)
@@ -3219,7 +3528,6 @@ static void sync_batch(ava1_job_t *j) {
     for (i = 0; i < nroots; i++)
         if (j->lf[roots[i].file_id] && memcmp(j->lf[roots[i].file_id]->root, roots[i].root, 32) == 0)
             j->lf[roots[i].file_id]->root_journaled = 1;
-    j->bytes_durable += new_bytes;
     pthread_mutex_unlock(&j->mu);
     for (i = 0; i < n_small; i++)
         if (sfds[i] >= 0) close(sfds[i]);
@@ -3243,14 +3551,15 @@ static void sync_batch(ava1_job_t *j) {
         j->tot_dirs_us += u3 - u2;
         j->tot_jnl_us += u4 - u3;
     }
-    if (ava1_jnl_len(&j->jnl) > AVA1_JNL_COMPACT_AT) {
+    if (ava1_jnl_len(&j->jnl) > ava1_jnl_limit(&j->jnl)) {
         uint64_t c0 = mono_us();
-        /* A compaction waits for commits in flight and is retried each batch; a job that always has
-         * one would never compact. Past twice the limit, drain them first (new commits are queued
-         * only by this thread, so the wait ends). */
-        if (ava1_jnl_len(&j->jnl) > 2ull * AVA1_JNL_COMPACT_AT) {
+        /* It is not made while a sweep runs, and tried again after the next batch. Past twice the limit it waits for
+         * them: they are running, all of them. Never for commits, which may still be in the queue behind files that
+         * wait for this thread's next batch, or read a file back for minutes: with the many files that make a journal
+         * that long, the job stood still for good. */
+        if (ava1_jnl_len(&j->jnl) > 2u * ava1_jnl_limit(&j->jnl)) {
             pthread_mutex_lock(&j->mu);
-            while ((j->commits_inflight || j->sweeps_inflight) && !j->stopping) pthread_cond_wait(&j->cv, &j->mu);
+            while (j->sweeps_inflight && !j->stopping) pthread_cond_wait(&j->cv, &j->mu);
             pthread_mutex_unlock(&j->mu);
         }
         (void)ava1_apply_compact(j);
@@ -3270,6 +3579,8 @@ static void sync_batch(ava1_job_t *j) {
 out:
     pthread_mutex_lock(&j->mu);
     j->syncing = 0;
+    for (k = 0; k < nchk; k++)
+        if (j->lf[chk[k].id]) ava1_rset_clear(&j->lf[chk[k].id]->batching);
     free(j->batch_ids); /* done by now, or the job ended or is stopping */
     j->batch_ids = NULL;
     j->batch_n = 0;
@@ -3328,8 +3639,8 @@ int ava1_apply_compact(ava1_job_t *j) {
     if (ava1_jnl_open_encode(&o, &ow) != 0) return -1;
     pthread_mutex_lock(&j->jnl_mu); /* no append races the rewrite; lock order jnl_mu, mu */
     pthread_mutex_lock(&j->mu);
-    if (j->commits_inflight || j->sweeps_inflight) { /* a commit between its rename and its journal record would be
-                                * dropped from the snapshot: try again after the batch */
+    if (j->sweeps_inflight) { /* the files a sweep took are in no list: try again after the batch. (A commit's or a
+                               * reset's record and the state it stands for are one step under jnl_mu.) */
         pthread_mutex_unlock(&j->mu);
         pthread_mutex_unlock(&j->jnl_mu);
         return -1;
@@ -3472,7 +3783,8 @@ void ava1_apply_reset(ava1_job_t *j, uint32_t id, uint16_t reason) {
     int ob;
     r.file_id = id;
     ava1_w_init(&w, b, sizeof b);
-    if (ava1_jnl_reset_encode(&r, &w) == 0) (void)ava1_apply_jnl_append(j, AVA1_JNL_RESET, b, w.len);
+    pthread_mutex_lock(&j->jnl_mu); /* one step for a compaction, as a commit's record */
+    if (ava1_jnl_reset_encode(&r, &w) == 0) (void)ava1_jnl_append(&j->jnl, AVA1_JNL_RESET, b, w.len);
     pthread_mutex_lock(&j->mu);
     j->bytes_durable -= ava1_rset_covered(&lf->durable);
     ava1_rset_clear(&lf->written);
@@ -3484,6 +3796,7 @@ void ava1_apply_reset(ava1_job_t *j, uint32_t id, uint16_t reason) {
     lf->rb_found_g = 0;
     lf->rb_gen++; /* a live read-back of the old bytes in flight counts for nothing */
     lf->has_root = lf->root_journaled = 0;
+    lf->dir_synced = 0; /* its part file may be a new one from here on */
     lf->asked = 0;
     lf->root_wait_ms = 0;
     ava1_tally_drop(&j->bad_blocks, id, 0, UINT64_MAX);
@@ -3492,6 +3805,7 @@ void ava1_apply_reset(ava1_job_t *j, uint32_t id, uint16_t reason) {
      * may close its descriptors and reuse the number for another file's part file. */
     ob = lf->ob_fd >= 0 ? dup(lf->ob_fd) : -1;
     pthread_mutex_unlock(&j->mu);
+    pthread_mutex_unlock(&j->jnl_mu);
     if (ob >= 0) {
         uint64_t n = groups_of(j->m.e[id].size) * 32u;
         /* Best effort: the outboard is rewritten with the file's next bytes either way. */
@@ -4240,6 +4554,8 @@ void ava1_apply_rb_keep_save(ava1_job_t *j) {
         ava1_lfile_t *lf = j->lf[id];
         rb_keep_t e;
         uint32_t k;
+        /* Found wrong, and no commit came to act on it: the journal must not call it durable. */
+        if (lf && lf->rb_found && !lf->committed && !ava1_bits_get(&j->done, id)) ava1_apply_reset(j, id, 0);
         if (!lf || !lf->rb_done.n || lf->committed || lf->rb_bad || lf->rb_found || ava1_bits_get(&j->done, id) ||
             groups_of(j->m.e[id].size) < 2)
             continue;
@@ -4422,6 +4738,7 @@ typedef struct {
     int *quit;           /* shared: set when a stripe has the answer (a mismatch or an error) */
     uint64_t *count;     /* shared: bytes read and found right (the file's rb_cread) */
     uint64_t bad;
+    uint8_t *buf;
     int rc;
 } rb_stripe_t;
 
@@ -4445,14 +4762,13 @@ static int readback_share(rb_stripe_t *s, uint64_t from, uint64_t to, uint8_t *b
 /* One reader: windows in turn from the shared cursor until none is left. The readers' reads so stay within
  * readers x window of each other, which a drive serves several times faster than far-apart ones. */
 static int readback_stripe(rb_stripe_t *s) {
-    uint8_t *buf = rb_buf_alloc();
-    int rc = buf ? 0 : -ENOMEM;
+    uint8_t *buf = s->buf;
+    int rc = 0;
     while (!rc) {
         uint64_t from = __atomic_fetch_add(s->next, s->window, __ATOMIC_RELAXED);
         if (from >= s->total) break;
         rc = readback_share(s, from, s->total - from < s->window ? s->total : from + s->window, buf);
     }
-    free(buf);
     if (rc && rc != -EINTR) __atomic_store_n(s->quit, 1, __ATOMIC_RELAXED);
     return rc;
 }
@@ -4492,6 +4808,14 @@ static int readback_large(ava1_job_t *j, uint32_t id, int fd, int rfd, int ob_fd
     if (n > READBACK_STRIPES - j->rb_bufs) n = READBACK_STRIPES - j->rb_bufs;
     j->rb_bufs += n;
     pthread_mutex_unlock(&j->mu);
+    for (k = 0; k < n && (s[k].buf = rb_buf_alloc()) != NULL; k++) {}
+    if (k < n) { /* fewer readers than wanted are no failure */
+        pthread_mutex_lock(&j->mu);
+        j->rb_bufs -= n - k;
+        pthread_cond_broadcast(&j->cv);
+        pthread_mutex_unlock(&j->mu);
+        if (!(n = k)) return -ENOMEM;
+    }
     if (!j->disk.rb_readers) window = (total + n - 1) / n; /* a share each */
     for (k = 0; k < n; k++) {
         s[k].j = j;
@@ -4516,6 +4840,7 @@ static int readback_large(ava1_job_t *j, uint32_t id, int fd, int rfd, int ob_fd
         if (started[k]) pthread_join(th[k], NULL);
         else s[k].rc = readback_stripe(&s[k]); /* no thread: this worker reads that stripe too */
     }
+    for (k = 0; k < n; k++) free(s[k].buf);
     pthread_mutex_lock(&j->mu);
     j->rb_bufs -= n;
     pthread_cond_broadcast(&j->cv);
@@ -4597,6 +4922,7 @@ static void commit_large(ava1_job_t *j, uint32_t id) {
     }
     if (lf->fd < 0 && !lfile_open(j, id, &err, 0)) {
         pthread_mutex_unlock(&j->mu);
+        if (err == ENOENT && ava1_apply_drive_gone(j)) err = ENODEV;
         if (err == ENOENT) { /* its bytes are gone: start the file over */
             ava1_apply_log_file(j, id, "part-file-gone", "it starts over");
             ava1_apply_reset(j, id, AVA1_RETRY_IO);
@@ -4668,6 +4994,8 @@ static void commit_large(ava1_job_t *j, uint32_t id) {
         bad = lf->rb_found_g;
         if (j->stopping) rb = -EINTR;
         else if (!found && !(sp = rb_left(j, id, &nsp, &total, &bytes)) && nsp == UINT32_MAX) rb = -ENOMEM;
+        j->commits_reading++;
+        pthread_cond_broadcast(&j->cv);
         pthread_mutex_unlock(&j->mu);
         if (found) rb = 1;
         else if (!rb && total) {
@@ -4675,6 +5003,9 @@ static void commit_large(ava1_job_t *j, uint32_t id) {
             rb = readback_large(j, id, lf->fd, rfd >= 0 ? rfd : lf->fd, lf->ob_fd, sp, nsp, total, &lf->rb_cread, &bad);
             if (rfd >= 0) close(rfd);
         }
+        pthread_mutex_lock(&j->mu);
+        j->commits_reading--;
+        pthread_mutex_unlock(&j->mu);
         free(sp);
         __atomic_add_fetch(&j->rb_us, mono_us() - t0, __ATOMIC_RELAXED);
         if (!found && (rb == 0 || rb == 1)) __atomic_add_fetch(&j->rb_after_bytes, bytes, __ATOMIC_RELAXED);
@@ -4710,6 +5041,7 @@ static void commit_large(ava1_job_t *j, uint32_t id) {
             fprintf(stderr, "[ava1] %s\n", line);
             ava1_log_event(line);
             if (tries >= AVA1_READBACK_TRIES) {
+                ava1_apply_reset(j, id, 0); /* a later run must not take these bytes for good */
                 commit_fail(j, AVA1_ERR_VERIFY, "a file reads back from the drive different from what was sent, every try", 0,
                             0);
                 return;
@@ -4797,8 +5129,20 @@ static void commit_large(ava1_job_t *j, uint32_t id) {
         b.files = rb;
         b.files_len = (uint32_t)rw.len;
         ava1_w_init(&w, body, sizeof body);
-        if (ava1_jnl_batch_encode(&b, &w) != 0 || ava1_apply_jnl_append(j, AVA1_JNL_BATCH, body, w.len) != 0) {
-            commit_fail(j, AVA1_ERR_IO, "journal append failed", EIO, 0);
+        /* The record and `done` in one step: a compaction between them (it holds jnl_mu) would drop the record. */
+        pthread_mutex_lock(&j->jnl_mu);
+        err = ava1_jnl_batch_encode(&b, &w) != 0 ? -EIO : ava1_jnl_append(&j->jnl, AVA1_JNL_BATCH, body, w.len);
+        if (!err) {
+            pthread_mutex_lock(&j->mu);
+            ava1_bits_set(&j->done, id);
+            mark_proven(j, id, root);
+            j->files_done++;
+            name_settled_locked(j, 0);
+            pthread_mutex_unlock(&j->mu);
+        }
+        pthread_mutex_unlock(&j->jnl_mu);
+        if (err) {
+            commit_fail(j, AVA1_ERR_IO, "journal append failed", err < 0 && err > -200 ? -err : EIO, 0);
             return;
         }
         HOOK(j, AVA1_HOOK_JOURNALED, id);
@@ -4806,11 +5150,6 @@ static void commit_large(ava1_job_t *j, uint32_t id) {
         ob_path(j, id, ob, sizeof ob);
         (void)unlink(ob);
         HOOK(j, AVA1_HOOK_OB_UNLINKED, id);
-        pthread_mutex_lock(&j->mu);
-        ava1_bits_set(&j->done, id);
-        j->files_done++;
-        name_settled_locked(j, 0);
-        pthread_mutex_unlock(&j->mu);
         emit_durable(j, &r, 1, NULL, 0);
     }
 }
@@ -4864,6 +5203,12 @@ void ava1_apply_commit_ready(ava1_job_t *j) {
                 lf->root_journaled && !lf->written.n &&
                 !lf->writers && /* a late duplicate still being written: its batch asks again */
                 (j->m.e[i].size == 0 || ava1_rset_covers(&lf->durable, 0, j->m.e[i].size));
+        /* One worker at least does not read back: chunks, batches (the job thread waits for a worker) and with
+         * them everything else would stand still for as long as the drive takes to read those files. */
+        if (ready && j->readback && groups_of(j->m.e[i].size) >= 2 && j->commits_inflight && j->commits_inflight + 1 >= j->nworkers) {
+            j->commit_again = 1;
+            ready = 0;
+        }
         if (ready) {
             lf->committing = 1;
             j->commits_inflight++;
@@ -4886,15 +5231,23 @@ void ava1_apply_commit_ready(ava1_job_t *j) {
 
 /* File `i` is in `tree` (the job's <root> or its .ava-part). Whatever it holds: a file that was finished is
  * its owner's to change. Only a path that does not exist is a no; any other failure to look is not. */
-int ava1_apply_file_there(const ava1_job_t *j, const char *tree, uint32_t i) {
+int ava1_apply_file_there(ava1_job_t *j, const char *tree, uint32_t i) {
     const char *rel = (j->flags & AVA1_JF_SINGLE_FILE) ? "" : ava1_mstore_path(&j->m, i);
     char p[PATH_CAP];
     struct stat st;
     int k;
     if (!rel) return 1;
-    for (k = 0; k <= ava1_apply_held_rel(rel); k++) { /* a held file: under its own name, or not yet released */
+    for (k = ava1_mstore_held(&j->m, rel); k >= 0; k--) { /* a held file: not yet released, or under its own name */
         if (snprintf(p, sizeof p, "%s%s%s%s", tree, *rel ? "/" : "", rel, k ? ".ava-hold" : "") >= (int)sizeof p) return 1;
-        if (lstat(p, &st) == 0 || (errno != ENOENT && errno != ENOTDIR)) return 1;
+        if (lstat(p, &st) != 0) {
+            if (errno != ENOENT && errno != ENOTDIR) return 1;
+            continue;
+        }
+        /* In a folder that was there, the file by its own name is the one from before, until the job's end puts the new one in
+         * its place. Unless it is the new one: an earlier run got that far. */
+        if (!k && ava1_mstore_held(&j->m, rel) && !ava1_own_tree(j) && !j->finished && !j->replay_done)
+            return (uint64_t)st.st_size == j->m.e[i].size && ava1_has_time(j, &st, j->m.e[i].mtime);
+        return 1;
     }
     return 0;
 }
@@ -4909,8 +5262,10 @@ typedef struct {
 static void missing_stripe(ava1_job_t *j, void *arg, uint32_t s) {
     missing_t *a = arg;
     uint32_t i;
-    for (i = s; i < j->m.n; i += a->stripes) {
-        if (j->m.e[i].kind != AVA1_ENTRY_FILE || !ava1_bits_get(&j->done, i) || ava1_apply_file_there(j, a->tree, i)) continue;
+    for (i = s; i < j->m.n && !j->stopping; i += a->stripes) {
+        if (j->m.e[i].kind != AVA1_ENTRY_FILE || !ava1_bits_get(&j->done, i)) continue;
+        ava1_job_worked(j);
+        if (ava1_apply_file_there(j, a->tree, i)) continue;
         pthread_mutex_lock(&a->mu);
         ava1_bits_set(a->lost, i);
         pthread_mutex_unlock(&a->mu);
@@ -4927,7 +5282,7 @@ int ava1_apply_missing(ava1_job_t *j, const char *tree, ava1_bits_t *lost) {
     pthread_mutex_init(&a.mu, NULL);
     rc = ava1_apply_parallel(j, missing_stripe, &a, a.stripes);
     pthread_mutex_destroy(&a.mu);
-    return rc;
+    return j->stopping ? -1 : rc; /* not every file was looked at */
 }
 
 /* A staged tree is whole before it takes its place (SPEC.md 15.5): a finished file that somebody deleted ends
@@ -5030,14 +5385,14 @@ static void finish(ava1_job_t *j) {
             return;
         }
     }
-    if (!copy_may_land(j)) return;
     /* The sweep knows a held file by its .ava-hold name: a merge that has one settles before the rename, or
      * the sweep would make the file again under that name and never sync the one in place. */
     if (!j->staged && has_held(j) && (e = ava1_pack_drain(j)) != 0) {
         if (e != EINTR) ava1_apply_fail(j, AVA1_ERR_IO, "making the last files durable failed", e, 1);
         return;
     }
-    /* Last, with every other file in place: the game's metadata (see ava1_apply_held_rel). A staged
+    if (!copy_may_land(j)) return;
+    /* Last, with every other file in place: the game's metadata (see ava1_mstore_held). A staged
      * tree has just been renamed to the root; a merge wrote into it all along. */
     if ((e = release_held(j, j->staged ? j->root : j->base)) != 0) {
         ava1_apply_fail(j, AVA1_ERR_IO, "placing the game's param file failed", e, 1);
@@ -5200,9 +5555,11 @@ static void maybe_sweep(ava1_job_t *j, uint64_t now) {
     pthread_mutex_lock(&j->mu);
     if (!j->stopping && j->usw_n && !j->sweep_queued && now >= j->sweep_retry_ms &&
         (j->finished || j->final_status || now - j->usw[j->usw_head].t_ms >= cfg->sweep_age_ms)) {
-        j->sweep_queued = want = 1;
+        j->sweep_queued++;
+        want = 1;
     }
-    if (j->finished && !j->usw_n && !j->unswept_n && !j->sweeps_inflight && !j->settled && j->npsegs) settle = 1;
+    /* `busy`: a worker that saw the job still running may be appending a record (pack_append); a later one sees `finished`. */
+    if (j->finished && !j->busy && !j->usw_n && !j->unswept_n && !j->sweeps_inflight && !j->settled && j->npsegs) settle = 1;
     pthread_mutex_unlock(&j->mu);
     if (settle) {
         pack_forget_all(j);
@@ -5215,13 +5572,15 @@ static void maybe_sweep(ava1_job_t *j, uint64_t now) {
     w = calloc(1, sizeof *w);
     if (!w) {
         pthread_mutex_lock(&j->mu);
-        j->sweep_queued = 0;
+        j->sweep_queued--;
         pthread_mutex_unlock(&j->mu);
         return;
     }
     w->kind = AVA1_W_SWEEP;
     enqueue(j, w, 0);
 }
+
+#define OTHERS_FRAMES 16u /* so many of other jobs in a row: two for each of eight lanes */
 
 /* Review 006 #2: 1 when a receiving job has made no progress for its deadline although its sender is
  * attached and owes bytes. A Ping is a byte, so the connection's liveness cannot see a sender whose data
@@ -5232,25 +5591,33 @@ static void maybe_sweep(ava1_job_t *j, uint64_t now) {
 static int progress_stalled(ava1_job_t *j, uint64_t now) {
     const ava1_data_cfg_t *cfg = ava1_data_cfg();
     uint64_t sig, frames, gen;
-    int owed, ready, attached;
+    int owed, ready, attached, no_list;
     pthread_mutex_lock(&j->cmu);
     frames = j->frames_in;
     ready = j->ready;
     attached = j->attached;
     gen = j->att_gen;
+    no_list = attached && j->answer_gen != gen && !j->in_head; /* it opened the job, and its file list is not all here */
     pthread_mutex_unlock(&j->cmu);
     pthread_mutex_lock(&j->mu);
     /* Once per attach, not per re-arm: a reattached job that already holds durable work is a resume. */
     if (gen != j->prog_gen) {
         j->prog_gen = gen;
+        j->prog_armed = 0; /* another session, which counts from zero */
         if (j->bytes_durable || j->files_done) j->resumed = 1;
     }
     owed = j->kind == AVA1_JOB_UPLOAD && !j->role && j->prepared && !j->finished && !j->final_status &&
            !j->stopping && j->files_done + j->pend_n < j->m.files && !j->q_len && !j->busy && !j->pend_n &&
            !j->unsynced_bytes && !j->roots_new;
     sig = frames + j->bytes_received + j->bytes_durable + j->files_done;
+    no_list = no_list && j->kind == AVA1_JOB_UPLOAD && !j->role && !j->finished && !j->final_status && !j->stopping &&
+              !j->ev_end && !j->ev_resume;
     pthread_mutex_unlock(&j->mu);
-    if (!owed || !ready || !attached) {
+    if (no_list != j->prog_list) { /* another thing is waited for now: its time begins */
+        j->prog_list = no_list;
+        j->prog_armed = 0;
+    }
+    if (!no_list && (!owed || !ready || !attached)) {
         j->prog_armed = 0;
         return 0;
     }
@@ -5259,21 +5626,48 @@ static int progress_stalled(ava1_job_t *j, uint64_t now) {
             uint32_t fresh = cfg->progress_ms ? cfg->progress_ms : AVA1_PROGRESS_MS;
             uint32_t resume = cfg->resume_progress_ms ? cfg->resume_progress_ms : AVA1_RESUME_PROGRESS_MS;
             pthread_mutex_lock(&j->mu);
-            j->prog_limit_ms = j->resumed ? resume : fresh;
+            /* The list itself is ready when the job is opened: it keeps coming, or it never will. */
+            j->prog_limit_ms = j->resumed && !no_list ? resume : fresh;
             pthread_mutex_unlock(&j->mu);
         }
         j->prog_armed = 1;
         j->prog_sig = sig;
         j->prog_at_ms = now;
+        (void)ava1_data_arriving(j, &j->prog_frames);
         return 0;
     }
+    /* On a slow link one frame can take longer to arrive than the whole limit. Whose it is shows only at its end: it may be another
+     * job's, and is no sign of life any more when one frame after the other was. */
+    if (now - j->prog_look_ms >= 500u) {
+        uint64_t frames, rx = ava1_data_arriving(j, &frames);
+        j->prog_look_ms = now;
+        if (rx != j->prog_rx) {
+            j->prog_rx = rx;
+            if (frames - j->prog_frames < OTHERS_FRAMES) j->prog_at_ms = now;
+        }
+    }
     return now - j->prog_at_ms >= j->prog_limit_ms;
+}
+
+/* Caller holds j->mu. Every byte of the job is written: the next batch has nothing more to wait for, and a job of one small file
+ * need not take a quarter of a second. (Wrong now and then, it costs a batch too many.) */
+static int all_here(const ava1_job_t *j) {
+    uint32_t k, left, whole = 0;
+    if (j->q_len || j->busy) return 0;
+    if (j->files_done + j->pend_n >= j->m.files) return 1;
+    left = j->m.files - j->files_done - j->pend_n; /* large ones: those written to their end, whose roots are here */
+    if (j->lfl_all || j->lfl_n > 16 || left > j->lfl_n) return 0;
+    for (k = 0; k < j->lfl_n; k++) {
+        const ava1_lfile_t *lf = j->lf[j->lfl[k]];
+        whole += lf && lf->has_root && !lf->writers && ava1_rset_covered(&lf->written) + ava1_rset_covered(&lf->durable) >= j->m.e[j->lfl[k]].size;
+    }
+    return whole >= left;
 }
 
 static void *job_main(void *arg) {
     ava1_job_t *j = arg;
     for (;;) {
-        uint64_t now, flush;
+        uint64_t now;
         int ev, batch, failed, again, fail_journal = 0;
         uint16_t fail_status = 0;
         char fail_msg[sizeof j->message];
@@ -5292,11 +5686,6 @@ static void *job_main(void *arg) {
         }
         ev = j->ev_end || j->ev_resume;
         rb_pace(j, now);
-        flush = 0;
-        if (!j->rb_pacing) { /* paced: the credit freed stays here until the read-back catches up */
-            flush = j->credit_back;
-            j->credit_back = 0;
-        }
         failed = !j->finished && j->final_status != 0; /* a worker's failure (worker_fail) */
         if (failed) {
             fail_status = j->final_status;
@@ -5308,19 +5697,21 @@ static void *job_main(void *arg) {
         batch = j->prepared && !j->finished && !failed && !__atomic_load_n(&ava1_apply_hold_batches, __ATOMIC_SEQ_CST) &&
                 ((j->pend_n && (j->pend_n >= j->batch_max || ava1_pend_full())) || j->unsynced_bytes >= BATCH_BYTES ||
                  (j->lf_wait && (j->unsynced_bytes || j->roots_new)) || /* workers wait for a descriptor slot */
-                 ((j->pend_n || j->unsynced_bytes || j->roots_new) && now - j->last_batch_ms >= BATCH_MS));
+                 ((j->pend_n || j->unsynced_bytes || j->roots_new) && (now - j->last_batch_ms >= BATCH_MS || all_here(j))));
         pthread_mutex_unlock(&j->mu);
         if (failed) ava1_apply_fail(j, fail_status, fail_msg, 0, fail_journal);
         else if (progress_stalled(j, now)) {
             fprintf(stderr, "[ava1] job %02x%02x%02x%02x: no progress for %u s while the sender is connected\n",
                     j->id[0], j->id[1], j->id[2], j->id[3], j->prog_limit_ms / 1000u);
             /* The journal stays open: the sender resumes it. */
-            ava1_apply_fail(j, AVA1_ERR_STALLED, "progress stalled: the sender sent no data", 0, 0);
+            ava1_apply_fail(j, AVA1_ERR_STALLED,
+                            j->prog_list ? "progress stalled: the sender's file list did not come"
+                                         : "progress stalled: the sender sent no data", 0, 0);
         }
+        ava1_data_give_credit(j, 1);
         if (ev && j->on_events) j->on_events(j);
         if (j->on_tick) j->on_tick(j);
         if (j->stopping) continue; /* it may have ended the job (a copy that failed) */
-        if (flush) emit_credit(j, flush);
         maybe_sweep(j, now);
         if (batch) {
             sync_batch(j);
@@ -5332,8 +5723,8 @@ static void *job_main(void *arg) {
         }
         if (j->timing && j->st_batches && now - j->st_log_ms >= 10000) log_stats(j, now);
         if (all_done(j)) finish(j);
-        if (now - j->status_ms >= 250) {
-            j->status_ms = now;
+        if (now - __atomic_load_n(&j->status_ms, __ATOMIC_RELAXED) >= 250) {
+            __atomic_store_n(&j->status_ms, now, __ATOMIC_RELAXED);
             /* while files settle behind JobDone the sender still reads Status (its `unswept`) */
             if (!j->finished || j->unswept_n) ava1_apply_status(j);
         }
@@ -5352,7 +5743,8 @@ int ava1_apply_start(ava1_job_t *j) {
     j->batch_max = 256;
     j->start_us = mono_us();
     j->timing = ava1_send_timing_enabled();
-    j->tune_ms = j->status_ms = j->last_batch_ms = j->last_batch_end_ms = j->prog_ms = ava1_mono_ms();
+    j->tune_ms = j->last_batch_ms = j->last_batch_end_ms = j->prog_ms = ava1_mono_ms();
+    __atomic_store_n(&j->status_ms, j->tune_ms, __ATOMIC_RELAXED); /* the heartbeat looks at it from now on */
     if (add_workers(j, cfg->workers_start) != 0 && j->nworkers == 0) return -1;
     j->want_workers = j->nworkers;
     if (ava1_thread_start(job_main, j, &j->thread) != 0) return -1;

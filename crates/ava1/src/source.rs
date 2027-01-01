@@ -17,6 +17,11 @@ pub trait ReadAt: Send {
     fn stamp(&mut self) -> Option<FileStamp> {
         None
     }
+    /// What tells this file from another one that took its place with the same size and date: numbers that no program
+    /// sets back, such as its change time, its inode and its drive. `None` (the default): this backend has none.
+    fn identity(&mut self) -> Option<[u64; 4]> {
+        None
+    }
 }
 
 /// A version of a file: a write to the file changes it (see [`ReadAt::stamp`]).
@@ -129,6 +134,19 @@ impl ReadAt for LocalFile {
             nanos: t.subsec_nanos(),
         })
     }
+
+    #[cfg(unix)]
+    fn identity(&mut self) -> Option<[u64; 4]> {
+        use std::os::unix::fs::MetadataExt;
+        let m = self.0.inner.metadata().ok()?;
+        Some([m.ctime() as u64, m.ctime_nsec() as u64, m.ino(), m.dev()])
+    }
+
+    #[cfg(windows)]
+    fn identity(&mut self) -> Option<[u64; 4]> {
+        use std::os::windows::fs::MetadataExt;
+        Some([self.0.inner.metadata().ok()?.creation_time(), 0, 0, 0])
+    }
 }
 
 /// This computer's disk under `root`.
@@ -169,6 +187,14 @@ pub(crate) fn meta_of(m: &std::fs::Metadata) -> SourceMeta {
     }
 }
 
+/// What happens to a folder while [`LocalSource`] lists it: called with the number of names it has looked at before each.
+#[cfg(test)]
+pub(crate) type Meanwhile = Box<dyn FnMut(usize) + Send>;
+/// By folder.
+#[cfg(test)]
+pub(crate) static MEANWHILE: std::sync::Mutex<Vec<(PathBuf, Meanwhile)>> =
+    std::sync::Mutex::new(Vec::new());
+
 impl Source for LocalSource {
     fn open(&self, rel: &str) -> io::Result<Box<dyn ReadAt>> {
         let f = std::fs::File::open(self.path(rel))?;
@@ -176,9 +202,20 @@ impl Source for LocalSource {
     }
 
     fn list(&self, rel: &str) -> io::Result<Vec<(String, SourceMeta)>> {
-        let mut out = Vec::new();
-        for e in std::fs::read_dir(self.path(rel))? {
+        let (mut out, mut gone) = (Vec::new(), Vec::new());
+        let here = || {
+            let at = self.path(rel);
+            let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", at.display()));
+            std::fs::read_dir(&at).map_err(named)
+        };
+        for e in here()? {
             let e = e?;
+            #[cfg(test)]
+            if let Some((_, f)) =
+                (MEANWHILE.lock().unwrap().iter_mut()).find(|(at, _)| *at == self.path(rel))
+            {
+                f(out.len() + gone.len());
+            }
             let Ok(name) = e.file_name().into_string() else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -188,10 +225,37 @@ impl Source for LocalSource {
             // Symlinks are followed (metadata, not symlink_metadata), as the older uploader did: a link
             // to a file elsewhere is read under its in-tree name, a dangling one fails the
             // walk, and a cycle fails at the OS's symlink limit (MAX_PATH at the latest).
-            let m = std::fs::metadata(e.path())?;
+            let m = match std::fs::metadata(e.path()) {
+                Ok(m) => m,
+                // Deleted since the folder named it: it is not in it any more. (A dangling link is.)
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound
+                        && std::fs::symlink_metadata(e.path())
+                            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+                {
+                    gone.push(e.path());
+                    continue;
+                }
+                Err(err) => {
+                    let p = e.path();
+                    return Err(io::Error::new(
+                        err.kind(),
+                        format!("{}: {err}", p.display()),
+                    ));
+                }
+            };
             // A pipe, socket or device is not a file to send: opening one can block for ever.
             if m.is_dir() || m.is_file() {
                 out.push((name, meta_of(&m)));
+            }
+        }
+        // A drive or a network folder that is away says the same of every file on it, and may leave an empty folder in its place.
+        if !gone.is_empty() {
+            let empty = here()?.next().is_none();
+            let back = gone.iter().find(|p| std::fs::symlink_metadata(p).is_ok());
+            if let Some(p) = back.or(gone.first().filter(|_| rel.is_empty() && empty)) {
+                let p = p.display().to_string();
+                return Err(crate::manifest::away_for_a_moment(&p));
             }
         }
         Ok(out)

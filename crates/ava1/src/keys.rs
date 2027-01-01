@@ -68,8 +68,7 @@ impl Identity {
         let bytes = zeroize::Zeroizing::new(random_bytes::<32>()?);
         let tmp = crate::fslock::TmpGuard::new(crate::fslock::unique_tmp(path));
         write_private(tmp.path(), &bytes[..])?;
-        std::fs::rename(tmp.path(), path)?;
-        tmp.disarm();
+        tmp.place(path)?;
         Ok(Self::from_secret(*bytes))
     }
 

@@ -59,6 +59,8 @@ typedef struct {
     uint32_t ip; /* source address (network order), for the per-address limit */
     int ip_held; /* under mu: still counted against ip (given back early on supersede) */
     int member;  /* under mu: the session slot this connection is listed in, or -1 */
+    uint64_t data_rx;     /* bytes of lane data frames received, those of a frame still arriving included (atomic) */
+    uint64_t data_frames; /* ... and how many have come whole (atomic) */
 } conn_t;
 
 /* Connections one session lists: its control, 8 lanes, and joins still proving
@@ -91,6 +93,7 @@ typedef struct {
     int superseded;
     uint8_t end_why; /* why it was superseded (AVA1_END_*): what its connections' records say */
     conn_t *members[MEMBERS];
+    uint64_t data_rx, data_frames; /* under mu: what the lanes that have ended counted (conn_t) */
     /* This console dialled the peer (ava1_server_dial): its lanes are ours, no Join comes in. */
     int outbound;
     /* Admitted by a console-to-console ticket (SPEC.md §18): one job into one root, as the
@@ -134,7 +137,7 @@ static struct {
     /* The notifications shown lately, so an identical request (same address, same key) is
      * not shown twice in a row; every other session shows its own code. */
     struct {
-        uint32_t ip;
+        uint32_t ip, code;
         uint8_t key[32];
         uint64_t at_ms;
         int used;
@@ -239,6 +242,9 @@ static int end_from_broke(ava1_conn_t *c, const char *what) {
         return 1;
     case AVA1_BROKE_NONCE:
         end_note(AVA1_END_INTERNAL, 0, "the nonce space is spent");
+        return 1;
+    case AVA1_BROKE_NO_MEMORY:
+        end_note(AVA1_END_NO_MEMORY, e, "no memory to send a frame");
         return 1;
     default:
         return 0;
@@ -445,8 +451,8 @@ static void member_drop(conn_t *k) {
  * after its link died must not be refused because of its own dead connections, which
  * would otherwise linger until dead_after: they are shut down now (waking their
  * threads) and their per-address counts given back at once. */
-static void supersede_locked(int keep, const uint8_t peer[32], const sess_terms_t *k) {
-    int i, m;
+static int supersede_locked(int keep, const uint8_t peer[32], const sess_terms_t *k) {
+    int i, m, n = 0;
     for (i = 0; i < MAX_SESSIONS; i++) {
         sess_t *s = &S.sessions[i];
         if (i == keep || !s->used || s->superseded || memcmp(s->peer_key, peer, 32) != 0) continue;
@@ -458,6 +464,7 @@ static void supersede_locked(int keep, const uint8_t peer[32], const sess_terms_
             !(k->restricted && s->restricted && memcmp(k->r_job, s->r_job, 16) == 0))
             continue;
         s->superseded = 1;
+        n++;
         if (!s->end_why) s->end_why = AVA1_END_SESSION_REPLACED;
         for (m = 0; m < MEMBERS; m++) {
             if (!s->members[m]) continue;
@@ -465,6 +472,7 @@ static void supersede_locked(int keep, const uint8_t peer[32], const sess_terms_
             shutdown(s->members[m]->io.fd, SHUT_RDWR);
         }
     }
+    return n;
 }
 
 /* The last reference closes the socket and frees the connection. */
@@ -632,7 +640,7 @@ static int sess_fill(int idx, conn_t *k, const uint8_t sid[16], const uint8_t c2
         if (t && t->restricted) ok = ok && ticket_stands_locked(peer, t);
         else if (paired) ok = ok && ava1_peers_contains(&S.peers, peer);
         /* another handshake of the same device may have been welcomed since the first look */
-        if (ok && t) supersede_locked(idx, peer, t);
+        if (ok && t) (void)supersede_locked(idx, peer, t);
     }
     if (!ok) {
         pthread_mutex_unlock(&mu);
@@ -729,6 +737,12 @@ static int end_from_session(int idx, const uint8_t sid[16], uint16_t lane, uint3
 
 static int is_data_type(uint8_t t) { return t >= 0x20 && t <= 0x3F; }
 
+/* Adds what the lane connection `k` has counted. */
+static void add_count(uint64_t *rx, uint64_t *frames, const conn_t *k) {
+    *rx += __atomic_load_n(&k->data_rx, __ATOMIC_RELAXED);
+    *frames += __atomic_load_n(&k->data_frames, __ATOMIC_RELAXED);
+}
+
 /* Publishes `k` as the session's connection for `lane` (taking a reference), unless a newer connection has
  * taken the lane since (`gen`; the control connection has none). 1 when it replaced another one. */
 static int conn_publish(int idx, const uint8_t sid[16], uint16_t lane, uint32_t gen, conn_t *k) {
@@ -737,6 +751,7 @@ static int conn_publish(int idx, const uint8_t sid[16], uint16_t lane, uint32_t 
     pthread_mutex_lock(&mu);
     if (sess_is_locked(idx, sid) && (!lane || S.sessions[idx].lane_gen[lane] == gen)) {
         old = S.sessions[idx].conn[lane];
+        if (old) add_count(&S.sessions[idx].data_rx, &S.sessions[idx].data_frames, old);
         S.sessions[idx].conn[lane] = k;
         k->refs++;
     }
@@ -751,6 +766,7 @@ static void conn_withdraw(int idx, const uint8_t sid[16], uint16_t lane, conn_t 
     if (lane > AVA1_MAX_LANES) return;
     pthread_mutex_lock(&mu);
     if (sess_is_locked(idx, sid) && S.sessions[idx].conn[lane] == k) {
+        add_count(&S.sessions[idx].data_rx, &S.sessions[idx].data_frames, k);
         S.sessions[idx].conn[lane] = NULL;
         mine = 1;
     }
@@ -878,9 +894,9 @@ static void nonce_add(sess_t *s, const uint8_t n[16]) {
 static int send_status(ava1_conn_t *c, uint32_t ch, uint16_t status, const uint8_t *body, size_t len) {
     ava1_rpc_response_t resp;
     ava1_w_t w;
-    uint8_t *frame = malloc(len + 64);
+    uint8_t small[256], *frame = len + 64 <= sizeof small ? small : malloc(len + 64);
     int rc;
-    if (!frame) return AVA1_E_IO;
+    if (!frame) return ava1_conn_give_up(c); /* its caller waits for it */
     memset(&resp, 0, sizeof resp);
     resp.status = status;
     resp.body = body;
@@ -888,7 +904,7 @@ static int send_status(ava1_conn_t *c, uint32_t ch, uint16_t status, const uint8
     ava1_w_init(&w, frame, len + 64);
     rc = ava1_rpc_response_encode(&resp, &w);
     if (rc == 0) rc = ava1_conn_send(c, AVA1_TYPE_RPC_RESPONSE, ch, frame, w.len);
-    free(frame);
+    if (frame != small) free(frame);
     return rc;
 }
 
@@ -1448,9 +1464,15 @@ static void serve_loop(conn_t *k, int idx, const uint8_t sid[16], uint16_t lane,
                 break;
             }
             heap = ava1_frame_alloc(blen, NULL); /* pooled: released with ava1_frame_free(heap, ava1_frame_cap(blen)) */
+            if (heap) {
+                k->io.rx_count = &k->data_rx;
+                rc = ava1_conn_recv_body(&k->io, heap, blen);
+                k->io.rx_count = NULL;
+                if (rc == 0) __atomic_add_fetch(&k->data_frames, 1, __ATOMIC_RELAXED);
+            }
             if (!heap) {
                 end_note(AVA1_END_NO_MEMORY, ENOMEM, "no memory for a %zu-byte frame", blen);
-            } else if ((rc = ava1_conn_recv_body(&k->io, heap, blen)) != 0) {
+            } else if (rc != 0) {
                 if (!end_from_session(idx, sid, lane, gen)) end_from_read(&k->io, rc, 1);
             } else if (restricted && (blen < 16 || memcmp(heap, r_job, 16) != 0)) { /* a ticket's one job only */
                 end_note(AVA1_END_AUTH, 0, "a frame for another job than the ticket's");
@@ -1510,7 +1532,7 @@ static void run_control(conn_t *k, uint8_t *buf, size_t len) {
     uint32_t ch;
     ava1_w_t w;
     sess_terms_t terms;
-    int known, open, busy = 0, notify = 0, idx = -1, filled = 0, ci_ok, ticket = -1;
+    int known, open, busy = 0, notify = 0, replaced = 0, idx = -1, filled = 0, ci_ok, ticket = -1;
     uint32_t pair_code = 0;
 
     memset(&terms, 0, sizeof terms);
@@ -1550,6 +1572,7 @@ static void run_control(conn_t *k, uint8_t *buf, size_t len) {
     /* A server without data hooks cannot serve the data plane, whatever the caller asked
      * for: the caps are what a client is entitled to rely on. */
     if (!S.cfg.data) si.caps &= ~(AVA1_CAP_DATA_PLANE | AVA1_CAP_SHARED_JOBS | AVA1_CAP_READBACK | AVA1_CAP_JOB_RECOVERY);
+    else si.caps |= AVA1_CAP_JOB_LEFT; /* the library's own doing, whatever the application offers */
     memcpy(si.session_id, sid, 16);
     /* Commit to the pairing nonce before the client has shown its own (SPEC.md 4.6). */
     ava1_pair_commit(nonce_s, si.pair_commit);
@@ -1600,11 +1623,6 @@ static void run_control(conn_t *k, uint8_t *buf, size_t len) {
     /* The session slot is taken once message 3 has proved the client's key, not at Hs1: a peer
      * that opens handshakes and never finishes them must not hold the slots paired devices
      * need (the connection limits bound it instead). */
-    if ((idx = sess_reserve()) < 0) {
-        end_note(AVA1_END_LIMIT, 0, "too many sessions (%d)", MAX_SESSIONS);
-        (void)send_error(&k->io, AVA1_ERR_BUSY, "too many sessions");
-        goto out;
-    }
     /* Another console with a ticket for one job (SPEC.md §18). Only a ticket this console holds for
      * this key counts: a token that is none is a device like any other, under the rules below (a
      * blocked device must not get past `refused` by sending one). The ticket decides even for a
@@ -1654,18 +1672,30 @@ static void run_control(conn_t *k, uint8_t *buf, size_t len) {
     }
     /* Message 3 has just proved the client holds ns.rs: any session that key still has
      * is replaced, before the limits below. */
-    if (known || open) supersede_locked(idx, ns.rs, &terms);
-    if (!known && open) {
-        if (unpaired_locked() >= cfg_or(S.cfg.max_unpaired, MAX_UNPAIRED)) busy = 1;
-        else if (!ava1_pl_welcome_allowed(&S.pl, k->ip, now_ms())) busy = 1; /* this address's share */
-        else S.sessions[idx].unpaired_hold = 1;
-    }
+    if (known || open) replaced = supersede_locked(-1, ns.rs, &terms);
     pthread_mutex_unlock(&mu);
     if (!known && !open) {
         end_note(AVA1_END_REFUSED, 0, "this device is not paired and pairing is closed");
         (void)send_error(&k->io, AVA1_ERR_PAIRING_CLOSED, "this device is not paired and pairing is closed");
         goto out;
     }
+    {
+        /* The slot of the session just replaced is free as soon as its thread has seen its socket shut. */
+        int tries;
+        for (tries = 0; (idx = sess_reserve()) < 0 && replaced && tries < 50; tries++) ava1_platform_sleep_ms(10);
+    }
+    if (idx < 0) {
+        end_note(AVA1_END_LIMIT, 0, "too many sessions (%d)", MAX_SESSIONS);
+        (void)send_error(&k->io, AVA1_ERR_BUSY, "too many sessions");
+        goto out;
+    }
+    pthread_mutex_lock(&mu);
+    if (!known) {
+        if (unpaired_locked() >= cfg_or(S.cfg.max_unpaired, MAX_UNPAIRED)) busy = 1;
+        else if (!ava1_pl_welcome_allowed(&S.pl, k->ip, now_ms())) busy = 1; /* this address's share */
+        else S.sessions[idx].unpaired_hold = 1;
+    }
+    pthread_mutex_unlock(&mu);
     if (busy) {
         end_note(AVA1_END_LIMIT, 0, "too many devices are pairing");
         (void)send_error(&k->io, AVA1_ERR_BUSY, "too many devices are pairing");
@@ -1722,8 +1752,10 @@ static void run_control(conn_t *k, uint8_t *buf, size_t len) {
         pthread_mutex_lock(&mu);
         for (i = 0; i < 8; i++) {
             if (S.shown[i].used && S.shown[i].ip == k->ip && memcmp(S.shown[i].key, ns.rs, 32) == 0 &&
-                t - S.shown[i].at_ms < cfg_or(S.cfg.notify_every_ms, NOTIFY_EVERY_MS))
+                t - S.shown[i].at_ms < cfg_or(S.cfg.notify_every_ms, NOTIFY_EVERY_MS)) {
                 dup = 1;
+                S.sessions[idx].pair_code = S.shown[i].code; /* the code on the screen is this session's too */
+            }
             if (!S.shown[i].used) slot = i;
             else if (S.shown[slot].used && S.shown[i].at_ms < S.shown[slot].at_ms) slot = i;
         }
@@ -1731,6 +1763,7 @@ static void run_control(conn_t *k, uint8_t *buf, size_t len) {
             S.shown[slot].used = 1;
             S.shown[slot].ip = k->ip;
             memcpy(S.shown[slot].key, ns.rs, 32);
+            S.shown[slot].code = pair_code;
             S.shown[slot].at_ms = t;
             /* every session shows its own code; only an identical repeat is hidden ... */
             if (notice_take_locked(t) == 0) notify = 1;
@@ -1746,6 +1779,8 @@ static void run_control(conn_t *k, uint8_t *buf, size_t len) {
                 (void)notice_take_locked(now_ms());
                 S.notice_credit_ms = 0;
                 notify = 1;
+            } else if (S.shown[slot].used && S.shown[slot].code == pair_code && memcmp(S.shown[slot].key, ns.rs, 32) == 0) {
+                S.shown[slot].used = 0; /* never shown: its next try is */
             }
             pthread_mutex_unlock(&mu);
         }
@@ -1864,6 +1899,14 @@ wipe:
     crypto_wipe(s2c, sizeof s2c);
 }
 
+/* While a connection waits in its handshake: a stop ends it, as serve_tick does later. */
+static int handshake_tick(void *arg) {
+    (void)arg;
+    if (!S.stopping) return 0;
+    end_note(AVA1_END_STOPPING, 0, "the server is stopping");
+    return 1;
+}
+
 static void *conn_main(void *arg) {
     conn_t *k = arg;
     uint8_t *buf = malloc(CTRL_MAX);
@@ -1871,6 +1914,8 @@ static void *conn_main(void *arg) {
     t_end.start_ms = now_ms();
     set_timeouts(k->io.fd, S.cfg.handshake_ms);
     k->io.deadline_ms = now_ms() + S.cfg.handshake_ms;
+    k->io.tick = handshake_tick;
+    k->io.tick_ms = 200;
     if (buf) {
         uint8_t type, flags;
         uint32_t ch;
@@ -2330,6 +2375,8 @@ static conn_t *conn_new_outbound(int fd) {
     pthread_mutex_init(&k->reply_mu, NULL);
     k->refs = 1;
     k->member = -1;
+    k->io.tick = handshake_tick; /* until serve_loop has its own: a stop does not wait for a console that does not answer */
+    k->io.tick_ms = 200;
     return k;
 }
 
@@ -2593,6 +2640,49 @@ out:
     return rc;
 }
 
+int ava1_server_dial_lanes(const uint8_t sid[16], const char *host, uint16_t port, uint16_t lanes) {
+    uint8_t c2s[32], s2c[32], *buf;
+    int idx, up = 0;
+    uint16_t l;
+    char why[128];
+    if (lanes > AVA1_MAX_LANES) lanes = AVA1_MAX_LANES;
+    if (!(buf = malloc(CTRL_MAX))) return 0;
+    for (l = 1; l <= lanes; l++) {
+        conn_t *kl;
+        int fd, live;
+        pthread_mutex_lock(&mu);
+        idx = sess_find_locked(sid);
+        live = idx < 0 || !S.sessions[idx].outbound || S.sessions[idx].conn[l];
+        if (idx >= 0) {
+            memcpy(c2s, S.sessions[idx].c2s, 32);
+            memcpy(s2c, S.sessions[idx].s2c, 32);
+        }
+        pthread_mutex_unlock(&mu);
+        if (idx < 0) break;
+        if (live) {
+            up++;
+            continue;
+        }
+        if ((fd = connect_to(host, port, 3000, why, sizeof why)) < 0) break;
+        if (!(kl = conn_new_outbound(fd))) {
+            close(fd);
+            break;
+        }
+        set_timeouts(fd, 3000);
+        kl->io.deadline_ms = now_ms() + 3000;
+        if (dial_lane(kl, sid, l, c2s, s2c, buf) != 0) {
+            outbound_close(kl);
+            break;
+        }
+        if (outbound_start(kl, idx, sid, l) != 0) break;
+        up++;
+    }
+    crypto_wipe(c2s, sizeof c2s);
+    crypto_wipe(s2c, sizeof s2c);
+    free(buf);
+    return up;
+}
+
 int ava1_server_has_cap(uint64_t cap) { return (S.cfg.caps & cap) == cap; }
 
 int ava1_server_alive(const uint8_t sid[16]) {
@@ -2601,6 +2691,22 @@ int ava1_server_alive(const uint8_t sid[16]) {
     alive = sess_find_locked(sid) >= 0;
     pthread_mutex_unlock(&mu);
     return alive;
+}
+
+uint64_t ava1_server_data_rx(const uint8_t sid[16], uint64_t *frames) {
+    uint64_t n = 0;
+    uint16_t l;
+    int i;
+    pthread_mutex_lock(&mu);
+    *frames = 0;
+    if ((i = sess_find_locked(sid)) >= 0) {
+        n = S.sessions[i].data_rx;
+        *frames = S.sessions[i].data_frames;
+        for (l = 1; l <= AVA1_MAX_LANES; l++)
+            if (S.sessions[i].conn[l]) add_count(&n, frames, S.sessions[i].conn[l]);
+    }
+    pthread_mutex_unlock(&mu);
+    return n;
 }
 
 void ava1_server_hangup(const uint8_t sid[16]) {

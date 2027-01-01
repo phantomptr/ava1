@@ -9,6 +9,7 @@ use zeroize::Zeroizing;
 use crate::frame::{
     Header, HeaderError, CONTROL_MAX_BODY, FLAG_IGNORABLE, FLAG_SEALED, HEADER_LEN, MAX_BODY,
 };
+use crate::gen;
 use crate::keys::{open, seal_slice, MAC_LEN};
 use crate::wire::FrameMessage;
 use crate::Ava1Error;
@@ -283,6 +284,8 @@ pub struct FrameReader<R> {
     max_body: u32,
     /// Stamped (`now_us`) whenever bytes arrive, so liveness sees a large frame in progress.
     progress: Option<Arc<AtomicU64>>,
+    /// Counts the bytes of data frames, those of one that is still arriving included.
+    data: Option<Arc<AtomicU64>>,
     pace: Option<Pace>,
 }
 
@@ -295,8 +298,14 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             ctr: 0,
             max_body: CONTROL_MAX_BODY,
             progress: None,
+            data: None,
             pace: None,
         }
+    }
+
+    /// Adds the bytes of data frames to `n` as they arrive.
+    pub(crate) fn count_data(&mut self, n: Arc<AtomicU64>) {
+        self.data = Some(n);
     }
 
     /// Stamp `progress` with `now_us()` on every byte received, and give each frame body a
@@ -325,13 +334,21 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     /// Appends bytes to `buf` until it holds `len`. The body is read into the vector's
     /// spare capacity, never zero-filled first: the fill was a whole extra pass over every
     /// frame body.
-    async fn fill_vec(&mut self, buf: &mut Vec<u8>, len: usize) -> Result<(), Ava1Error> {
+    async fn fill_vec(
+        &mut self,
+        buf: &mut Vec<u8>,
+        len: usize,
+        data: bool,
+    ) -> Result<(), Ava1Error> {
         while buf.len() < len {
             // `take` bounds the read: bytes past this body belong to the next frame.
             let want = (len - buf.len()) as u64;
             let n = (&mut self.r).take(want).read_buf(buf).await?;
             if n == 0 {
                 return Err(Ava1Error::Closed);
+            }
+            if let (true, Some(c)) = (data, &self.data) {
+                c.fetch_add(n as u64, Ordering::Relaxed);
             }
             if let Some(p) = &self.progress {
                 p.store(now_us(), Ordering::Relaxed);
@@ -379,12 +396,13 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             return Err(HeaderError::TooLong(h.body_len).into());
         }
         let len = h.body_len as usize;
+        let data = matches!(h.ty, gen::Chunk::TYPE | gen::Bundle::TYPE);
         let mut body = Vec::with_capacity(len);
         match self.pace {
-            None => self.fill_vec(&mut body, len).await?,
+            None => self.fill_vec(&mut body, len, data).await?,
             Some(p) => {
                 let budget = p.frame_budget(len);
-                tokio::time::timeout(budget, self.fill_vec(&mut body, len))
+                tokio::time::timeout(budget, self.fill_vec(&mut body, len, data))
                     .await
                     .map_err(|_| {
                         Ava1Error::Lost(format!(

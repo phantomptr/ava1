@@ -20,6 +20,8 @@ pub const FILE_TRIES: u32 = 3;
 pub struct Damage {
     blocks: HashMap<(u32, u64), u32>,
     files: HashMap<u32, u32>,
+    /// The hash of the file list the numbers are of.
+    list: Option<[u8; 32]>,
 }
 
 fn groups_of(off: u64, len: u64) -> std::ops::Range<u64> {
@@ -27,6 +29,14 @@ fn groups_of(off: u64, len: u64) -> std::ops::Range<u64> {
 }
 
 impl Damage {
+    /// The attempt that begins has the file list of this hash. In another list the numbers are other files'.
+    pub(crate) fn of_list(&mut self, hash: [u8; 32]) {
+        if self.list.replace(hash).is_some_and(|was| was != hash) {
+            self.blocks.clear();
+            self.files.clear();
+        }
+    }
+
     /// The blocks of `off..off + len` arrived damaged once more: the most any of them has in a row.
     pub(crate) fn blocks_damaged(&mut self, file: u32, off: u64, len: u64) -> u32 {
         groups_of(off, len)

@@ -17,7 +17,7 @@ use crate::gen::{
 };
 use crate::handshake::{self, Established};
 use crate::keys::{self, Identity, SessionKeys};
-use crate::link::{drive, Link, Outbox, DELIVER_DEPTH};
+use crate::link::{drive, Link, Outbox, DELIVER_DEPTH, LANE_DELIVER_DEPTH};
 use crate::peers::PeerStore;
 use crate::router::{is_data_type, BoxFut, ConnTx, JobId, JobLink, LaneOpener, Router};
 use crate::wire::{FrameMessage, Message};
@@ -189,6 +189,7 @@ pub async fn connect_expecting(
         keys: est.keys.clone(),
         session_id: est.session_id,
         paired: AtomicBool::new(est.pairing.is_none()),
+        peer_caps: est.peer_caps,
         lanes_live: Arc::default(),
         router: router.clone(),
         held: Mutex::default(),
@@ -340,6 +341,13 @@ impl Session {
         body: &[u8],
         within: Duration,
     ) -> Result<RpcReply, Ava1Error> {
+        // The node answers a request over the cap; one that is over its frame limit too ends the session.
+        if body.len() > crate::frame::RPC_REQUEST_MAX {
+            return Ok(RpcReply {
+                status: gen::ERR_PROTOCOL,
+                body: b"request exceeds the 56 KiB RPC cap".to_vec(),
+            });
+        }
         let f = tokio::time::timeout(
             within,
             self.request(RpcRequest {
@@ -587,6 +595,7 @@ pub(crate) struct Joiner {
     keys: SessionKeys,
     session_id: [u8; 16],
     paired: AtomicBool,
+    peer_caps: u64,
     lanes_live: Arc<Mutex<[bool; 9]>>,
     router: Arc<Router>,
     held: Mutex<HashMap<u16, Lane>>,
@@ -653,18 +662,24 @@ impl Joiner {
         r.set_key(keys::lane_key(&k.s2c, id, &client_nonce, &ack.server_nonce));
         // Lane frames may be as large as the frame cap (16 MiB), not the control cap.
         r.set_max_body(crate::frame::MAX_BODY);
-        let (tx, mut rx) = mpsc::channel::<Frame>(DELIVER_DEPTH);
+        let (tx, mut rx) = mpsc::channel::<Frame>(LANE_DELIVER_DEPTH);
         let (link, outbox) = drive(r, w, self.timing, tx);
         // The server keeps an older connection of this lane until this one has shown it
         // holds the lane key (SPEC.md §9): a sealed Ping, now, makes the takeover prompt.
         let _ = outbox.try_ping(0);
         let gen_no = self.router.lane_up(id, outbox.clone());
-        let router = self.router.clone();
+        let (router, own) = (self.router.clone(), outbox.clone());
         // Ends when the lane's reader ends (close, death or drop): then the lane is down.
         tokio::spawn(async move {
             while let Some(f) = rx.recv().await {
-                if is_data_type(f.ty) {
-                    router.route_lane_gen(id, gen_no, f).await;
+                if is_data_type(f.ty) && !router.route_lane_gen(id, gen_no, f) {
+                    let over = gen::Error {
+                        code: gen::ERR_CREDIT,
+                        message: "more data than the credit granted".into(),
+                    };
+                    let _ = own.try_send(0, &over);
+                    own.flush(Duration::from_secs(1)).await;
+                    break;
                 }
             }
             router.lane_down(id, gen_no);
@@ -689,6 +704,14 @@ impl LaneOpener for Joiner {
     fn close(&self, id: u16) {
         // Dropping the Lane aborts its reader; the routing task then reports it down.
         self.held.lock().unwrap().remove(&id);
+    }
+
+    fn paired(&self) -> bool {
+        self.paired.load(Ordering::SeqCst)
+    }
+
+    fn knows_left_runs(&self) -> bool {
+        self.peer_caps & gen::CAP_JOB_LEFT != 0
     }
 }
 

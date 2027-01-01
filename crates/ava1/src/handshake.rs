@@ -182,7 +182,8 @@ where
     let nonce_c: [u8; 16] = keys::random_bytes()?;
     let ci = ClientInfo {
         nonce_c,
-        name: Some(my_name.to_string()),
+        // The other side keeps no more of it, and a C node has room for little more.
+        name: Some(crate::peers::clean_name(my_name)),
         token: None,
     }
     .to_bytes()?;
@@ -214,6 +215,11 @@ where
         return Err(Ava1Error::PairingCommitMismatch);
     }
     let known = knows(&peer_key);
+    // A server we know needs no proof, but its token has served its launch: it is spent all the same, or
+    // whoever read it off the image could use it for the rest of its ten minutes.
+    if let (true, Some(p)) = (known && welcome.knows_you != 0, &welcome.launch_proof) {
+        launched(&keys.hash, p);
+    }
     let launched = proves_our_launch(known, &welcome, &keys.hash, launched);
     let pairing = (!(known || launched) || welcome.knows_you == 0).then_some(PairingState {
         server_must_confirm: welcome.knows_you == 0,
@@ -290,7 +296,8 @@ where
         caps,
         session_id,
         pair_commit: keys::pair_commit(&nonce_s),
-        name: Some(my_name.to_string()),
+        // The other side keeps no more of it, and a C node has room for little more.
+        name: Some(crate::peers::clean_name(my_name)),
     }
     .to_bytes()?;
     w.send_msg(

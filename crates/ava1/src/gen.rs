@@ -46,6 +46,8 @@ pub const CAP_SHARED_JOBS: u64 = 4;
 pub const CAP_READBACK: u64 = 8;
 /// `ServerInfo.caps` bit: the node lists and discards the caller's unfinished uploads from its job directories (`job.parked`, `job.discard`) and understands `JF_REVERIFY` (SPEC.md §7.1.2, §11.5).
 pub const CAP_JOB_RECOVERY: u64 = 16;
+/// `ServerInfo.caps` bit: the node takes `JobCancel{ERR_UNKNOWN_JOB}` from its peer for a run that was left, not for a job that was cancelled: what it prepares for the job serves the next run (SPEC.md §11.7).
+pub const CAP_JOB_LEFT: u64 = 32;
 /// RPC `job.copy`: `JobCopy` request, `Status` reply; a copy or move on the node itself (SPEC.md §7.1, §15.5).
 pub const METHOD_JOB_COPY: u16 = 16;
 /// RPC `job.status`: `JobRef` request, `Status` reply (SPEC.md §7.1).
@@ -798,6 +800,9 @@ pub struct JobOpen {
     pub src: Option<String>,
     /// `JOB_DOWNLOAD`: the credit the opener grants, in bytes (SPEC.md §12.4).
     pub credit: Option<u64>,
+    /// A number the opener gives this attempt. The answer repeats it: a job that was stopped and is opened again at once may
+    /// still get the answer to its first open, which is not about this one (SPEC.md §11.3).
+    pub run: Option<u32>,
 }
 
 impl Message for JobOpen {
@@ -812,9 +817,11 @@ impl Message for JobOpen {
         let mut ext_n: u16 = 0;
         if self.src.is_some() { ext_n += 1; }
         if self.credit.is_some() { ext_n += 1; }
+        if self.run.is_some() { ext_n += 1; }
         w.u16(ext_n);
         if let Some(v) = &self.src { w.ext(1, |w| { w.str(v) })?; }
         if let Some(v) = &self.credit { w.ext(2, |w| { w.u64(*v); Ok(()) })?; }
+        if let Some(v) = &self.run { w.ext(3, |w| { w.u32(*v); Ok(()) })?; }
         Ok(())
     }
 
@@ -844,6 +851,12 @@ impl Message for JobOpen {
                     m.credit = Some(vr.u64()?);
                     vr.finish()?;
                 }
+                3 => {
+                    if m.run.is_some() { return Err(DecodeError::DupExt(3)); }
+                    let mut vr = Reader::new(v);
+                    m.run = Some(vr.u32()?);
+                    vr.finish()?;
+                }
                 _ => {}
             }
         }
@@ -871,6 +884,8 @@ pub struct JobOpenAck {
     pub workers: u8,
     /// The cause of a refusal, as text.
     pub message: Option<String>,
+    /// The `run` of the `JobOpen` this answers, when it had one (SPEC.md §11.3).
+    pub run: Option<u32>,
 }
 
 impl Message for JobOpenAck {
@@ -884,8 +899,10 @@ impl Message for JobOpenAck {
         w.u8(self.workers);
         let mut ext_n: u16 = 0;
         if self.message.is_some() { ext_n += 1; }
+        if self.run.is_some() { ext_n += 1; }
         w.u16(ext_n);
         if let Some(v) = &self.message { w.ext(1, |w| { w.str(v) })?; }
+        if let Some(v) = &self.run { w.ext(2, |w| { w.u32(*v); Ok(()) })?; }
         Ok(())
     }
 
@@ -907,6 +924,12 @@ impl Message for JobOpenAck {
                     if m.message.is_some() { return Err(DecodeError::DupExt(1)); }
                     let mut vr = Reader::new(v);
                     m.message = Some(vr.str()?);
+                    vr.finish()?;
+                }
+                2 => {
+                    if m.run.is_some() { return Err(DecodeError::DupExt(2)); }
+                    let mut vr = Reader::new(v);
+                    m.run = Some(vr.u32()?);
                     vr.finish()?;
                 }
                 _ => {}
@@ -972,6 +995,9 @@ pub struct ManifestEnd {
     pub bytes: u64,
     /// BLAKE3 over every entry, without its ext (SPEC.md §11.3).
     pub manifest_hash: [u8; 32],
+    /// The sequence number the sender gives its next lane frame. An earlier one is a frame of an earlier run of this job
+    /// that was still on the way: it names its files by that run's list, so the receiver drops it (SPEC.md §12.3).
+    pub first_seq: Option<u32>,
 }
 
 impl Message for ManifestEnd {
@@ -982,7 +1008,10 @@ impl Message for ManifestEnd {
         w.u32(self.files);
         w.u64(self.bytes);
         w.fixed(&self.manifest_hash);
-        w.u16(0);
+        let mut ext_n: u16 = 0;
+        if self.first_seq.is_some() { ext_n += 1; }
+        w.u16(ext_n);
+        if let Some(v) = &self.first_seq { w.ext(1, |w| { w.u32(*v); Ok(()) })?; }
         Ok(())
     }
 
@@ -998,7 +1027,15 @@ impl Message for ManifestEnd {
             let tag = r.u16()?;
             let len = r.u32()? as usize;
             let v = r.take(len)?;
-            let _ = (tag, v);
+            match tag {
+                1 => {
+                    if m.first_seq.is_some() { return Err(DecodeError::DupExt(1)); }
+                    let mut vr = Reader::new(v);
+                    m.first_seq = Some(vr.u32()?);
+                    vr.finish()?;
+                }
+                _ => {}
+            }
         }
         r.finish()?;
         Ok(m)
@@ -3351,10 +3388,10 @@ pub fn sample(name: &str, rng: &mut SplitMix) -> Option<Vec<u8>> {
         "Bye" => Bye { reason: rng.next_u64() as u8, }.to_bytes().ok(),
         "RpcRequest" => RpcRequest { method: rng.next_u64() as u16, body: { let n = rng.below(41) as usize; let mut v = vec![0u8; n]; rng.fill(&mut v); v }, }.to_bytes().ok(),
         "RpcResponse" => RpcResponse { status: rng.next_u64() as u16, body: { let n = rng.below(41) as usize; let mut v = vec![0u8; n]; rng.fill(&mut v); v }, }.to_bytes().ok(),
-        "JobOpen" => JobOpen { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, kind: rng.next_u64() as u8, policy: rng.next_u64() as u8, flags: rng.next_u64() as u32, root: rng.ascii(20), src: if rng.below(2) == 1 { Some(rng.ascii(20)) } else { None }, credit: if rng.below(2) == 1 { Some(rng.next_u64()) } else { None }, }.to_bytes().ok(),
-        "JobOpenAck" => JobOpenAck { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, status: rng.next_u64() as u16, credit: rng.next_u64(), staged: rng.next_u64() as u8, workers: rng.next_u64() as u8, message: if rng.below(2) == 1 { Some(rng.ascii(20)) } else { None }, }.to_bytes().ok(),
+        "JobOpen" => JobOpen { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, kind: rng.next_u64() as u8, policy: rng.next_u64() as u8, flags: rng.next_u64() as u32, root: rng.ascii(20), src: if rng.below(2) == 1 { Some(rng.ascii(20)) } else { None }, credit: if rng.below(2) == 1 { Some(rng.next_u64()) } else { None }, run: if rng.below(2) == 1 { Some(rng.next_u64() as u32) } else { None }, }.to_bytes().ok(),
+        "JobOpenAck" => JobOpenAck { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, status: rng.next_u64() as u16, credit: rng.next_u64(), staged: rng.next_u64() as u8, workers: rng.next_u64() as u8, message: if rng.below(2) == 1 { Some(rng.ascii(20)) } else { None }, run: if rng.below(2) == 1 { Some(rng.next_u64() as u32) } else { None }, }.to_bytes().ok(),
         "ManifestPage" => ManifestPage { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, entries: vec![ManifestEntry::default(); rng.below(3) as usize], }.to_bytes().ok(),
-        "ManifestEnd" => ManifestEnd { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, files: rng.next_u64() as u32, bytes: rng.next_u64(), manifest_hash: { let mut a = [0u8; 32]; rng.fill(&mut a); a }, }.to_bytes().ok(),
+        "ManifestEnd" => ManifestEnd { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, files: rng.next_u64() as u32, bytes: rng.next_u64(), manifest_hash: { let mut a = [0u8; 32]; rng.fill(&mut a); a }, first_seq: if rng.below(2) == 1 { Some(rng.next_u64() as u32) } else { None }, }.to_bytes().ok(),
         "JobMap" => JobMap { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, status: rng.next_u64() as u16, last: rng.next_u64() as u8, done: vec![FileRun::default(); rng.below(3) as usize], partial: vec![FileRange::default(); rng.below(3) as usize], message: if rng.below(2) == 1 { Some(rng.ascii(20)) } else { None }, held: if rng.below(2) == 1 { Some(rng.next_u64()) } else { None }, }.to_bytes().ok(),
         "Resume" => Resume { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, manifest_hash: { let mut a = [0u8; 32]; rng.fill(&mut a); a }, }.to_bytes().ok(),
         "Chunk" => Chunk { job_id: { let mut a = [0u8; 16]; rng.fill(&mut a); a }, file_id: rng.next_u64() as u32, offset: rng.next_u64(), data: { let n = rng.below(41) as usize; let mut v = vec![0u8; n]; rng.fill(&mut v); v }, cvs: if rng.below(2) == 1 { Some({ let n = rng.below(41) as usize; let mut v = vec![0u8; n]; rng.fill(&mut v); v }) } else { None }, }.to_bytes().ok(),

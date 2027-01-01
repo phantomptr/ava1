@@ -44,7 +44,7 @@ typedef struct ava1_inframe {
     uint32_t seq;
     size_t len;
     uint8_t *body;
-    uint64_t gen; /* a control frame: the attach (att_gen) it came under */
+    uint64_t gen; /* the attach (att_gen) it came under */
     size_t cap; /* 0: malloc'd; else the pool capacity ava1_frame_free takes */
 } ava1_inframe_t;
 
@@ -52,6 +52,7 @@ typedef struct {        /* one large file being assembled */
     int fd, ob_fd;
     ava1_rset_t written;   /* pwritten, not yet synced */
     ava1_rset_t durable;   /* synced and journaled */
+    ava1_rset_t batching;  /* taken from `written` by the sync batch now running: here, but in neither set */
     int has_root, root_journaled;
     uint8_t root[32];
     int committed;
@@ -90,10 +91,15 @@ typedef struct {        /* one large file being assembled */
 typedef struct { /* where a pending small file's record sits */
     uint32_t seg, len; /* len == 0: not logged (the per-file fsync path) */
     uint64_t off;
+    uint64_t ino;      /* the file as this process left it (its inode and change time): a later change is not ours */
+    int64_t ct_s, ct_ns; /* ct_s == 0: not known (a recovery) */
+    int64_t mt_s;      /* the time it shows: not the list's where a drive keeps steps of two seconds */
 } ava1_ploc_t;
 typedef struct { /* a done file waiting for the sweep */
     uint32_t id, seg, len;
     uint64_t off, t_ms;
+    uint64_t ino;
+    int64_t ct_s, ct_ns, mt_s; /* see ava1_ploc_t */
 } ava1_usw_t;
 typedef struct { /* one pack segment, indexed by its number */
     int fd;
@@ -118,12 +124,27 @@ typedef struct ava1_work { /* a unit for the worker pool */
     uint32_t i;
 } ava1_work_t;
 
+/* Where a path leads (ava1_copy.h). */
+#define AVA1_PLACE_MAX 24
+typedef struct {
+    uint32_t n; /* of `up`: the folders on the path that are there, the lowest first */
+    int blind;  /* part of the path could not be looked at */
+    struct {
+        dev_t dev;
+        ino_t ino;
+        uint32_t len; /* so many bytes of the path name it */
+    } up[AVA1_PLACE_MAX];
+    dev_t file_dev; /* the path names a file that is there: its numbers, else 0 */
+    ino_t file_ino;
+} ava1_place_t;
+
 struct ava1_job {
     uint8_t id[16], owner[32], sid[16];
     int attached, refs, prepared;
     /* _Atomic fields, here and below: written under `mu` (or by one thread), and read without it by the reaper,
      * the listings and the workers' stop checks, which must not wait for a lock held across disk I/O. */
     _Atomic int stopping, finished;
+    _Atomic int leaving;            /* job_destroy waits for the job's threads: what they repeat until it works ends */
     /* Under mu. feeding: the feeder is between its `prepared` check and the engine's queue (it reads
      * m and enqueues work against it); feed_hold: the job thread is about to replace m (a new manifest
      * in the same session), so the feeder hands nothing more to the engine until it is done.
@@ -135,10 +156,12 @@ struct ava1_job {
                                      * nothing of it in flight after; 0 before. The table lets it go from then (#475) */
     _Atomic int op_delivered;               /* an operation job, or a console-page copy (ava1_jobs_release_seen): its terminal status was
                                      * first delivered at parked_at_ms (the grace starts) */
+    _Atomic int end_told;           /* a local copy: job.status has said how it ended */
+    _Atomic int cancelled;          /* by job.cancel: an open that has not attached it yet says so to its sender */
     int c2c;                        /* a send to another console (SPEC.md §18): kept the full park age once ended */
     uint8_t c2c_by[32];             /* ... and the device that asked for it, which may read its status or cancel it */
     _Atomic uint8_t kind;
-    uint8_t policy;
+    _Atomic uint8_t policy;
     uint32_t flags;
     int staged;
     int dest_held;                  /* staged and <root> is our empty lock folder */
@@ -146,17 +169,24 @@ struct ava1_job {
     char base[AVA1_MAX_PATH + 16];  /* where entries land: root, or root.ava-part */
     char dir[512];                  /* job directory (journal, manifest, outboards) */
     char src[AVA1_MAX_PATH + 1];    /* JOB_COPY source, JOB_DOWNLOAD root */
+    ava1_place_t root_place, src_place; /* where `root` leads, and a copy's `src`: as of the open */
     _Atomic int copy_move;                    /* a running move also locks its source tree */
     uint32_t copy_flags;              /* original job.copy flags; same-id opens must agree */
     _Atomic int copy_delete_done;             /* status stays running until source deletion finishes */
     _Atomic int copy_cleared;                 /* nothing unfinished of an ended copy is left (or it reached its place) */
+    int copy_tree_gone;                       /* ... of what it made; its job directory may still be there */
     _Atomic int copy_told;                    /* its threads do not end: the failure is reported before the clean-up */
     /* Under mu. Files that have (or are just getting) their final name and are not in files_done yet, and whether every
      * file of a copy has: then a cancel comes too late and the copy ends as done (SPEC.md §15.5). */
     uint32_t names_n;
     int copy_late;
     dev_t base_dev;                 /* the drive `base` was made on (0: not yet) */
-    int landed;                     /* what the job made is in its place: never to be cleared (job thread) */
+    _Atomic int into_there;                 /* the folder this job writes into (a single file's: the one around it) was seen */
+    _Atomic dev_t into_dev;                 /* there, on this drive; missing folders are made again only in it */
+    _Atomic int time_steps;         /* ava1_has_time: 1 the job's drive keeps every second, 2 it does not; 0 not asked yet */
+    int names_mine;                 /* other unfinished jobs have given up what this one writes (job thread) */
+    int tree_deleted;               /* load_from_disk: the folder it wrote to was deleted, and its drive is there */
+    _Atomic int landed;             /* what the job made is in its place: never to be cleared (job thread) */
     ava1_mstore_t m;                /* the manifest; file ids index everything below */
     ava1_mstore_t m_in;             /* pages of a JobOpen still arriving */
     int have_manifest;
@@ -190,11 +220,12 @@ struct ava1_job {
     uint64_t unswept_bytes;         /* pack bytes of files not yet swept (pending ones included) */
     int ub_excluded;                /* those bytes do not count against the cross-job cap (a sticky sweep error, a recovery pass) */
     uint32_t sweeps_inflight;       /* sweeps queued or running (a compaction waits for none) */
-    int sweep_queued;
+    uint32_t sweep_queued;          /* sweep items queued or running */
+    _Atomic int housekeeping;       /* the recovery pass holds this directory for a moment: a JobOpen takes it over */
     _Atomic int settled;
     uint32_t sweep_fail_n;          /* consecutive failed sweeps */
     uint64_t sweep_retry_ms;        /* no sweep is queued before this (backoff) */
-    int sweep_err;                  /* sticky: the errno once failures pass SWEEP_FAIL_MAX; Status reports it */
+    _Atomic int sweep_err;          /* sticky: the errno once failures pass SWEEP_FAIL_MAX; Status reports it */
     char sweep_msg[96];
     uint32_t *lfl;
     uint32_t lfl_n, lfl_cap;
@@ -212,6 +243,8 @@ struct ava1_job {
      * any worker's, `fail_journal` saying whether its Done must be journaled. */
     pthread_mutex_t jnl_mu;
     uint32_t commits_inflight;
+    uint32_t commits_reading;       /* of those, the ones reading their file back (under mu): their workers do not count against want_workers */
+    uint64_t jnl_compacted_len;     /* the journal's length right after the last compaction (job thread) */
     /* A drive whose batch fsync outlasts the credit window: once set (atomic,
      * never cleared) workers fsync each chunk right after writing it. The rate is measured
      * between batches: bytes_received at the end of the last one and when it ended. */
@@ -255,8 +288,9 @@ struct ava1_job {
     /* The progress watchdog, all on the job thread but `frames_in` (under cmu): a
      * signature of everything that counts as the job moving, and when it last changed. */
     uint64_t frames_in;             /* lane frames admitted and control frames queued (cmu) */
-    uint64_t prog_sig, prog_at_ms;
+    uint64_t prog_sig, prog_at_ms, prog_rx, prog_look_ms, prog_frames;
     uint32_t prog_limit_ms;
+    int prog_list;                  /* what is waited for is the sender's file list */
     int prog_armed;
     int log_small;                  /* durable-by-log or per-file, decided once when the job is created */
     /* JF_READBACK (SPEC.md §13.5): each large file is read back from the drive before its commit. Taken
@@ -268,6 +302,10 @@ struct ava1_job {
      * prepare hashes them against the new manifest's roots (only a match stays done). */
     int reverify;
     ava1_bits_t recheck;
+    /* Finished files whose bytes were seen to match their root in `m` since the job is in memory (they arrived, or were
+     * read): a session that comes back in the middle of a JF_REVERIFY attempt does not have them read once more. */
+    ava1_bits_t proven;
+    int tree_kept;                  /* a staged tree of an earlier run: it may hold files the journal does not call done */
     /* The key JnlOpen names as the job's opener (ext `owner`), kept so a compaction writes it again even
      * for a job recovery reopened under its all-zero key. */
     int has_jnl_owner;
@@ -306,6 +344,7 @@ struct ava1_job {
     uint32_t tune_ticks, tune_busy; /* queue occupancy since the last tuning step */
     uint32_t calls_left;            /* outstanding AVA1_W_CALL items (ava1_apply_parallel) */
     int ev_end, ev_resume;          /* control events for the job thread */
+    uint64_t ev_gen;                /* the attach the last of them came under (0: a local caller) */
     uint32_t end_files;
     uint64_t end_bytes;
     uint8_t end_hash[32];
@@ -319,7 +358,9 @@ struct ava1_job {
     uint8_t nworkers, want_workers;
     uint32_t busy;                  /* workers applying right now */
     ava1_wtune_t tune;
-    uint64_t tune_ms, status_ms;
+    uint64_t tune_ms;
+    uint64_t status_ms;             /* when the last Status went out (atomic: beat_jobs sends them while the job thread is busy) */
+    uint64_t work, work_told;       /* counts up while long work goes on (atomic); what it was at beat_jobs' last Status */
     uint32_t applied_since_tune;
     _Atomic(ava1_emit_fn) emit;
     void *emit_ctx;
@@ -349,9 +390,14 @@ struct ava1_job {
     pthread_cond_t ccv;               /* the feeder waits here */
     int ready;                        /* the attached session has its map: lane frames go on */
     uint64_t w_avail;                 /* lane-frame bytes the sender may still send */
+    int has_first_seq;                /* the last ManifestEnd said the number of its run's first lane frame: */
+    uint32_t first_seq;               /* an earlier one is of an earlier run and names files by that run's list */
     uint64_t w_grant;                 /* the largest credit granted (admission's pre-read bound) */
     uint64_t att_gen;                 /* bumped per attach; a feeder batch records the one it was taken under */
-    int att_granted;                  /* the current attach carried a grant (JobOpen; not Resume) */
+    uint64_t att_ms;                  /* when that attach was (ava1_mono_ms) */
+    int att_granted;                  /* the attached session has been told its grant: credit freed since comes on top of it */
+    uint64_t answer_gen;              /* the attach whose file list the job thread took last: only that session gets the
+                                       * map and a JobDone(OK), which are about the list it sent */
     ava1_inframe_t *held_head, *held_tail; /* lane frames, in arrival order */
     ava1_inframe_t *in_head, *in_tail;     /* control frames, in arrival order */
     size_t in_bytes;
@@ -367,11 +413,16 @@ struct ava1_job {
     void (*on_lane_change)(ava1_job_t *j, uint16_t lane, int up);
 };
 
+/* Long work of the job's threads went on by a step (a file looked at, a MiB read): see beat_jobs in ava1_data.c. */
+static inline void ava1_job_worked(ava1_job_t *j) { __atomic_add_fetch(&j->work, 1, __ATOMIC_RELAXED); }
+
 ava1_job_t *ava1_job_find(const uint8_t id[16]); /* referenced, or NULL */
 /* Referenced; NULL when full. Created detached and stamped parked now, so a job nobody
  * attaches is collected like any parked one. */
 ava1_job_t *ava1_job_create(const uint8_t id[16], const uint8_t owner[32]);
 /* Like ava1_job_create, but attached to session `sid` before it is listed (NULL: detached). */
+/* What the job table tells others of a job: where it writes, and what it is. Set when it has been created, before anything else. */
+void ava1_job_name(ava1_job_t *j, uint8_t kind, const char *root, const ava1_place_t *place);
 ava1_job_t *ava1_job_create_attached(const uint8_t id[16], const uint8_t owner[32], const uint8_t *sid);
 /* Under the table lock: the listed job `id`, referenced and attached to `sid` (not parked);
  * NULL when it is not listed. Find and attach are one step, so the reaper cannot unlist a
@@ -394,11 +445,14 @@ void ava1_job_park(ava1_job_t *j);
 /* Frees parked jobs older than the park age (data cfg park_ms; finished ones after ended_ms). */
 void ava1_job_reap(uint64_t now_ms);
 void ava1_job_free_all(void);
-unsigned ava1_job_count(void);
-/* A cancelled copy to a destination that overlaps `root` is still being cleared (its job has left the table). */
-/* The destination of a job that is listed, or was and is still being closed: 1, or 0 when there is none. */
-int ava1_job_root_of(const uint8_t id[16], char *out, size_t cap);
-int ava1_job_root_retiring(const char *root);                     /* jobs in the table now (diagnostics, the soak test) */
+int ava1_job_none(void); /* no job is listed, and none that was is still being closed */
+unsigned ava1_job_count(void); /* jobs in the table now (diagnostics, the soak test) */
+/* The destination of a job that is listed, or was and is still being closed: 1 (*copy: it is a local copy's), or 0 when
+ * there is none. */
+int ava1_job_root_of(const uint8_t id[16], int *copy, char *out, size_t cap);
+/* A job that has left the table still has files open in a destination that overlaps `root`, or clears it. */
+int ava1_job_root_retiring(const uint8_t id[16], const char *root, const ava1_place_t *at);
+int ava1_job_retiring(const uint8_t id[16]); /* the job `id` has left the table, and its end is not through yet */
 void ava1_job_free_one(const uint8_t id[16]);      /* unlists it and drops the table's reference */
 /* Takes the caller's reference. When only the table and the caller hold the job, unlists
  * it and frees it now (its threads joined, its files closed) and returns 0; otherwise drops
@@ -411,6 +465,9 @@ int ava1_job_retire_ended(ava1_job_t *j);
  * caller's reference. 0 = retired; -1 = a session is attached to it; -2 = someone else holds
  * it for the moment or its files are still settling (try again). */
 int ava1_job_retire_parked(ava1_job_t *j);
+/* The receive budget is short: the upload parked longest leaves the table, as it does after the park age (its journal
+ * stays, a later JobOpen resumes it). 1, or 0 when there is none. */
+int ava1_job_evict_parked(void);
 /* Unlists `j` itself (never another job that holds its id by then) and drops the table's
  * reference; the caller's stays, and its ava1_job_put may free the job. parked_only: not while a
  * session drives it. 0 = unlisted; -1 = a session is attached to it; -2 = it was no longer listed. */

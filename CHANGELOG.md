@@ -3,6 +3,91 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## 1.0.36
+
+Both sides were read line by line and tried with many thousands of interruptions: connections that break, drives that are
+pulled out or get full, programs and consoles that stop in mid-work. What that found is fixed here. Most of it needs an
+interruption at a bad moment, but some of it could leave a wrong or an old file and call it done. Update both sides for the
+full effect. Old and new versions work together, and unfinished transfers go on.
+
+Files that could be wrong, old or missing after a transfer that said "done":
+
+- A transfer that is stopped and started again at once, on the same connection: pieces of the first run that were still on
+  their way could end up in other files of the second one.
+- Two unfinished uploads to the same place: the one that was taken up again could be a mix of both. Now the newer one has
+  the place, and the older one sends again what it lost.
+- A download that is taken up again after its folder was deleted and another one came to the same place: it could take the
+  files of the other one for its own.
+- A large file that was replaced between two connections could arrive as a mix of the old and the new one, when the new one
+  had the same size and time.
+- A folder that could only be read in part, because of a read error, counted as read.
+- A drive that is pulled out while its folder stays (an empty mount point): uploads and copies went on beside the drive.
+  Now they stop, and go on when the drive is back.
+- Two files whose names differ only in upper and lower case, or in the way an accent is written, on a drive that takes them
+  for one name: now refused before anything is written, with both names in the message.
+- Small files that replace old ones are written beside them first. So a full drive leaves the old file, not half of the new
+  one.
+- After a crash or a power cut: a damaged small file could pass for one you had edited, a file that had been removed
+  could come back empty, and an empty folder could be missing.
+- A source on a drive or a network folder that is away for a moment while it is listed: what it had was missing without a
+  word. Now the transfer says so.
+
+Faster:
+
+- Downloading folders with many small files: two to seven times as fast, depending on the drive. The computer now saves
+  eight files at a time.
+- Transfers of a single file no longer wait a quarter of a second at the end, in both directions. A small file takes a
+  twentieth of a second instead of a quarter.
+
+Copies and moves on the console:
+
+- A move could delete its source when both paths led to the same folder in two ways, when the source was still being
+  finished by an upload, or when a file changed while it was copied. Now it deletes only what is surely in the new place.
+- Cancel works while the source is still being listed. Afterwards the unfinished files are gone.
+- A move that was interrupted before its source was deleted is no longer reported as done.
+- More than 32 copies in ten minutes are no longer refused.
+- When a copy is refused, the answer says why.
+
+Transfers that stood still, were refused or started over:
+
+- An upload whose folder name was taken at the end can go to its place once that is free. Before, it could neither go on nor
+  be discarded.
+- Cancelling an upload on the console in its first moment: the computer was not told and began it again.
+- The sender hears from the receiver while that checks or prepares files for a long time, and no longer gives it up.
+- On slow connections a transfer was ended as stalled although its data was still coming in.
+- A drive that does not answer no longer holds up transfers to other drives.
+- A moment without memory, or a single read error, no longer makes a transfer start over.
+- A console-to-console transfer opens its data connections again when they break.
+- Downloads in a fixed order (into an archive) go on after a damaged small file or block, after a pause, and when one data
+  connection goes silent.
+- An upload that the application drops in mid-work lets go of its folder in a few seconds. Before, the next one to the same
+  folder was refused for 40 seconds.
+- Two USB drives used one after the other in the same port: the unfinished upload on the first one is kept.
+- A file that is deleted while its folder is being listed no longer stops the download.
+- Pairing: the code on the screen is the right one, also when a device asks twice within seconds.
+- Skipping files that are already there works on drives that keep time in steps of two seconds, such as exFAT.
+
+Leftovers and messages:
+
+- Abandoned uploads are cleaned up completely after a week. The clean-up waits four weeks when the drive is not connected,
+  and never touches a transfer that is running.
+- A finished transfer is no longer reported as "connection lost" when the connection ends with it.
+- Progress no longer goes above 100 %. A file that cannot be read or written is named. A file that grew while it was sent is
+  reported.
+- Received files keep their date, in downloads too.
+
+For applications:
+
+- C: a folder that was just uploaded may still have small files that are safe only in the log. Call the new
+  `ava1_recv_settle(path, 1)` before you move or delete such a folder yourself. Copies and moves of this library do it.
+- C: `ava1_job_attach`, `ava1_copy_walk` and `ava1_part_shared` have changed, `ava1_staged_part_of` is gone. No application
+  we know calls them.
+- Rust: a `Sink` of your own that writes to a `LocalSink` must still pass on `untouched`, `enable_log` and `position`. A
+  `ReadAt` of your own may pass on the new `identity`, so that a replaced file is noticed. `Outboard::sync` now says whether
+  the file is new, and no longer syncs its folder.
+- The wire format has three new optional fields (`JobOpen.run`, `JobOpenAck.run`, `ManifestEnd.first_seq`) and a capability
+  bit (`CAP_JOB_LEFT`, which the library sets by itself), which older versions ignore. The journal is unchanged.
+
 ## 1.0.35
 
 Downloads over a connection that keeps breaking, second part. The wire format and the journal are unchanged. The first

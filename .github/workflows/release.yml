@@ -1,13 +1,12 @@
 name: release
 
-# A `vX.Y.Z` tag makes a GitHub pre-release with the C sources as an archive. Promoting it to a
-# full release (the `released` event) publishes the crates to crates.io (see the `crates` job for
-# the credentials). No user-controlled input reaches a shell command.
+# A `vX.Y.Z` tag on a commit of main whose ci run passed is a release: the crates go to crates.io
+# (see the `crates` job for the credentials), then the GitHub release is made, as Latest, with the
+# C sources as an archive. There are no pre-releases, so tag only what is tested. No
+# user-controlled input reaches a shell command.
 on:
   push:
     tags: ['v*']
-  release:
-    types: [released]
 
 permissions:
   contents: read
@@ -16,14 +15,23 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  prerelease:
-    if: github.event_name == 'push'
-    name: pre-release
+  check:
+    name: ready to publish
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
-      contents: write
+      contents: read
+      actions: read
     steps:
+      # What is published cannot be taken back: only a commit of main whose own ci run passed.
+      - name: CI passed for this commit on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+          n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$sha&branch=main&event=push&status=success" --jq .total_count)
+          [ "$n" -gt 0 ] || { echo "::error::no successful ci run on main for $sha yet; rerun this job when there is one"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
@@ -35,52 +43,29 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           [ "v$version" = "$TAG" ] || { echo "tag $TAG but Cargo.toml says $version"; exit 1; }
           echo "VERSION=$version" >> "$GITHUB_ENV"
-      - name: The crates package
-        run: make package
-      - name: C sources archive
-        run: |
-          name="ava1-c-$VERSION"
-          git archive --format=tar.gz --prefix="$name/" -o "$name.tar.gz" HEAD \
-            c schema spec vectors examples/c scripts Makefile README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE
-          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
       - name: Release notes from CHANGELOG.md
         run: |
           awk -v v="## $VERSION" '$0==v{f=1;next} f&&/^## /{exit} f' CHANGELOG.md > notes.md
           [ -s notes.md ] || { echo "::error::CHANGELOG.md has no section '## $VERSION'"; exit 1; }
-      - name: Create the pre-release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          gh release create "$TAG" --prerelease --title "AVA1 $VERSION" --notes-file notes.md \
-            "ava1-c-$VERSION.tar.gz" "ava1-c-$VERSION.tar.gz.sha256"
+      - name: The crates package
+        run: make package
 
   # Credentials: crates.io trusted publishing (OIDC, a token that lives for this job only) once
   # each crate names this repository and release.yml as a trusted publisher on crates.io. A crate
   # must exist before it can have one, so the first release uses a CARGO_REGISTRY_TOKEN secret
   # instead; delete the secret once trusted publishing is set up.
   crates:
-    if: github.event_name == 'release'
+    needs: check
     name: publish to crates.io
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: crates-io
     permissions:
       contents: read
-      actions: read
       id-token: write
     env:
       HAS_SECRET: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
     steps:
-      # What is published cannot be taken back: only a commit of main whose own ci run passed.
-      - name: CI passed for this commit on main
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
-        run: |
-          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
-          n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$sha&branch=main&event=push&status=success" --jq .total_count)
-          [ "$n" -gt 0 ] || { echo "::error::no successful ci run on main for $sha yet; rerun this job when there is one"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
@@ -106,3 +91,37 @@ jobs:
               cargo publish -p "$c"
             fi
           done
+
+  release:
+    needs: crates
+    name: GitHub release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: The tag is the workspace version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "v$version" = "$TAG" ] || { echo "tag $TAG but Cargo.toml says $version"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: C sources archive
+        run: |
+          name="ava1-c-$VERSION"
+          git archive --format=tar.gz --prefix="$name/" -o "$name.tar.gz" HEAD \
+            c schema spec vectors examples/c scripts Makefile README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - name: Release notes from CHANGELOG.md
+        run: |
+          awk -v v="## $VERSION" '$0==v{f=1;next} f&&/^## /{exit} f' CHANGELOG.md > notes.md
+          [ -s notes.md ] || { echo "::error::CHANGELOG.md has no section '## $VERSION'"; exit 1; }
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --verify-tag --latest --title "AVA1 $VERSION" --notes-file notes.md \
+            "ava1-c-$VERSION.tar.gz" "ava1-c-$VERSION.tar.gz.sha256"

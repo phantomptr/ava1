@@ -78,6 +78,13 @@ that long. Where a file cannot be opened twice (a Switch's save data), set `park
 To notice a source that is written to while it is read, the node compares what `fstat` says before and after. Where the
 system answers with the dates from when the file was opened (libnx does), only a new size is noticed.
 
+## Moving or deleting what was uploaded
+
+Small files of an upload are safe in its log before they are surely in their place (SPEC §15.7): for some seconds after
+its end, and after a power cut until the node has put them right. When your application moves or deletes such a folder
+itself, call `ava1_recv_settle(path, 1)` first, or a file may be made again where it was. It takes as long as the drive
+does, and returns -1 when something could not be settled. The node's own copies and moves (`job.copy`) do this by themselves.
+
 ## Data that arrives damaged
 
 A sender says with each piece of a large file what it hashed every 1 MiB block to (SPEC §13.6). When a block

@@ -228,8 +228,13 @@ int ava1_server_c2c_allow(const uint8_t key[32], const uint8_t job[16], const ui
  * 0 and *sid_out, or -1 with why. */
 int ava1_server_dial(const char *host, uint16_t port, const uint8_t expect[32], const uint8_t token[16],
                      const uint8_t job[16], uint16_t lanes, uint8_t sid_out[16], char *why, size_t cap);
+/* Opens the lanes (1..lanes) of a session this console dialled that are not up. Returns how many are up then. */
+int ava1_server_dial_lanes(const uint8_t sid[16], const char *host, uint16_t port, uint16_t lanes);
 /* The session is live (not ended, not hung up). */
 int ava1_server_alive(const uint8_t sid[16]);
+/* Bytes of data frames that came on the session's lanes, those of a frame that is still arriving included; `*frames`: how many
+ * have come whole. */
+uint64_t ava1_server_data_rx(const uint8_t sid[16], uint64_t *frames);
 /* Ends a session: its connections are shut down and its jobs parked as their readers leave. */
 void ava1_server_hangup(const uint8_t sid[16]);
 #endif

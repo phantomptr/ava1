@@ -204,6 +204,20 @@ jobs:
             exit 1
           fi
 
+  storm:
+    name: C interop, random failures and power cuts
+    needs: plan
+    if: needs.plan.outputs.run == 'yes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      # Another seed each time, printed with every round: a failure can be repeated with it.
+      - run: make storm
+
   c:
     name: C library (gcc, clang) and the examples end to end
     needs: plan
@@ -255,7 +269,7 @@ jobs:
   gate:
     name: ci gate
     if: always()
-    needs: [plan, lint, test, windows, msrv, ctest, sanitize, tsan, c, fuzz, package]
+    needs: [plan, lint, test, windows, msrv, ctest, sanitize, tsan, storm, c, fuzz, package]
     runs-on: ubuntu-24.04
     steps:
       # Jobs may be skipped only when the plan said that a pull request has already tested this tree.

@@ -80,7 +80,12 @@ async fn a_failing_calibrate_names_the_step() {
         .await
         .unwrap();
     let cal = d.join("cal");
-    std::fs::create_dir_all(cal.join(".ava-cal-1")).unwrap();
+    // What a run that was killed left behind is taken over; a folder with something else in it is not.
+    std::fs::create_dir_all(cal.join(".ava-cal-2")).unwrap();
+    std::fs::write(cal.join(".ava-cal-2/3"), b"Z").unwrap();
+    assert!(s.calibrate(cal.to_str().unwrap(), 8, 4096).await.is_ok());
+    assert!(!cal.join(".ava-cal-2").exists());
+    std::fs::create_dir_all(cal.join(".ava-cal-1/mine")).unwrap();
     let err = s
         .calibrate(cal.to_str().unwrap(), 8, 4096)
         .await

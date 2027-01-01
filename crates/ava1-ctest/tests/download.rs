@@ -1284,7 +1284,7 @@ async fn a_download_over_a_link_that_is_cut_all_the_time_ends() {
 }
 
 /// The same file, taken up once: only what is missing is read. With nothing kept (the console was restarted) all of
-/// it is. When somebody wrote to the unfinished file, or put another one in its place, that is found and it is sent
+/// it is. When somebody wrote to the unfinished file, or put another one in its place, that is found and the block is sent
 /// again: what this run remembers of it counts only for a file nobody else touched.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_download_taken_up_again_reads_only_what_is_missing() {
@@ -1350,10 +1350,14 @@ async fn a_download_taken_up_again_reads_only_what_is_missing() {
             .unwrap();
         let read = srv.sent_read_bytes();
         assert_eq!(std::fs::read(d.join("big.bin")).unwrap(), data);
-        if tag != "kept" {
-            assert_eq!(read, size as u64, "{tag}: all of it is needed");
-        } else {
-            assert!(read <= 64 << 20, "{read} bytes read, at most 64 MiB missed");
+        match tag {
+            "forgotten" => assert_eq!(read, size as u64, "all of it is needed"),
+            // The block that is not what came, and what was missing.
+            "edited" | "replaced" => assert!(
+                (1 << 20..=65 << 20).contains(&read),
+                "{tag}: {read} bytes read"
+            ),
+            _ => assert!(read <= 64 << 20, "{read} bytes read, at most 64 MiB missed"),
         }
     }
 }

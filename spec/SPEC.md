@@ -150,7 +150,7 @@ Remaining limits, stated plainly:
   from at least four addresses. Sessions that guess nothing are bounded by `MAX_UNPAIRED`
   (2) and by 6 new pairing sessions per address per 10 s (`ERR_BUSY` beyond that). The
   node shows every welcomed session's own code (an identical request, same
-  address and same key within 10 s, is not shown twice; the global notice rate below): a stranger cannot hide the user's
+  address and same key within 10 s, is not shown twice: it has the code that is on the screen; the global notice rate below): a stranger cannot hide the user's
   code, only crowd the two unconfirmed places for up to 60 s each. The guess is taken from
   the budgets under one lock before the proof is looked at, so two sessions confirming at once
   cannot spend the last guess twice, and a session whose address has no guess left is refused
@@ -195,6 +195,9 @@ is derived from them any more.
    Bit 4 is `CAP_JOB_RECOVERY` (16): the node serves `job.parked` and `job.discard` (§7.1.2) and
    understands the job flag `JF_REVERIFY` (§11.5, §11.8); only a node with the data plane advertises
    it. A client sends those methods and that flag only to a node that advertises the bit.
+   Bit 5 is `CAP_JOB_LEFT` (32): the node takes `JobCancel{ERR_UNKNOWN_JOB}` for a run that was left (§11.7), not for a
+   user's cancel. An older console that still lists the folder of a download forgets the listing at any `JobCancel`, so a client
+   says it only to a node that advertises the bit. The library sets it by itself with the data plane.
 3. Client → `Hs3{noise}`: message 3, payload `ClientInfo` (nonce_c (§4.6), name). Both sides
    now key lane 0 (§4.3) and every further frame is sealed. A client that expects
    a particular device (it knows the key it paired with at this address) compares
@@ -227,7 +230,8 @@ is derived from them any more.
    A failure makes that address's next welcome show a new notification at once. New pairing
    sessions are also rated: at most 6 per address per 10 s (`ERR_BUSY` beyond that), and
    `MAX_UNPAIRED` (2) at a time. Every welcomed session shows its own code on the
-   node; only an identical repeat (same address and key) within 10 s is not shown again.
+   node; only an identical repeat (same address and key) within 10 s is not shown again, and has the code
+   that is on the screen. (A code that never got its turn there, because its session ended first, does not count as shown.)
    The client cannot tell a wrong code from a typo, only that the node
    refused; its next try is a new handshake with a new code on the display. A client that cannot
    be told apart from a paired one (a trusted reconnect, §5.1, or a launch proof, §5.2) never
@@ -285,7 +289,8 @@ whose `Welcome` says it knows the client (`knows_you` ≠ 0); a server that does
 know the client was never given a proof, so one presenting a proof anyway is not
 trusted. A client that does not recognise it (another token, expired, an old proof
 replayed under a new h, a token already spent, or a `knows_you` of 0) pairs with the code as usual
-(§5.5: the user types the code the node shows). The token proves "this node is the program I
+(§5.5: the user types the code the node shows). A client that knows the server already trusts it no more for a
+proof, but spends the token it recognises all the same, so that nobody can use it later. The token proves "this node is the program I
 launched" to the side that sent it. The image is sent unauthenticated, so a sniffer on the path holds
 the token too and could answer as the node to the launching client: that is why a token is
 single-use and short-lived. The first proof wins, and the real node normally answers within
@@ -412,7 +417,8 @@ them is called: no transfer does any of this work.
   later of the job directory's and the journal's mtime), `limit` of them (at most 64; 0 means 64)
   after skipping `offset`; `total` is how many there are in all, so a client pages until it has
   `total`. Unfinished means the journal's last record, `JnlSweep` aside, is not a `JnlDone` whose status ends the job for
-  good (OK, `ERR_EXISTS`, `ERR_CROSS_DEVICE`). Each `ParkedJob` carries the job's id, root, flags and
+  good (OK, `ERR_CROSS_DEVICE`, and `ERR_EXISTS` unless it is a staged folder, which still goes to its place once that is
+  free, §11.5). A node that cannot read its job directories now answers `ERR_BUSY` or `ERR_IO`, never a list with some missing. Each `ParkedJob` carries the job's id, root, flags and
   staging bits as journaled, the file and byte totals of its stored manifest, what of it is done
   (finished files, plus the durable ranges of the others, replayed from the journal without changing
   it: a torn tail is skipped, never truncated), `running` (1 while the job is in the node's table with a
@@ -425,8 +431,10 @@ them is called: no transfer does any of this work.
 * `job.discard{job_id}` deletes one of the caller's unfinished uploads: a staged job's `<root>.ava-part`
   tree (unless another job directory writes into the same one) and its empty `<root>` lock folder, a
   single-file job's `<root>.ava-part`, a merge job's `<path>.ava-part` part files, then the job
-  directory. A job in the table with a session attached is refused `ERR_BUSY`; a parked one leaves the
-  table first.
+  directory, last and only when the files are gone (`ERR_IO` otherwise: without its journal nobody would ever find
+  them). A job in the table with a session attached is refused `ERR_BUSY`; a parked one leaves the
+  table first. So is one whose place another transfer writes to now (`ERR_BUSY`), and one whose drive is not
+  connected (`ERR_IO`); the answer's body says which.
 * Taking one up again. The device sends an upload `JobOpen` with the listed `job_id`, root and flags
   (§11.5). To take it up from another copy of the source, it opens it under `POLICY_VERIFY` with
   `JF_REVERIFY`, so the receiver keeps only the progress the new source matches (§11.5).
@@ -657,7 +665,9 @@ that opened it; only that key may resume or cancel it. Every data-plane message
 11.2 Paths in a manifest are relative to the job root: UTF-8, '/'-separated, at most
 1024 bytes, no empty, "." or ".." component, no NUL, no leading '/'. A receiver refuses
 a manifest with any other path (`ERR_PATH`) before touching the filesystem. Paths are unique; a receiver
-refuses names its drive takes for one (`Foo` and `foo` where case folds): both would be written to one file.
+refuses names its drive takes for one (`Foo` and `foo` where case folds, `é` and `e` + accent on some drives): both would be
+written to one file. Only the drive knows, so it is asked: names that could be one are made in an empty folder
+(`.ava1-names-…`) beside the destination, which is then removed.
 
 11.3 Opening (`kind` as seen by the node that receives `JobOpen`):
 - `JOB_UPLOAD`: opener → `JobOpen`; receiver → `JobOpenAck{credit, staged}`; opener →
@@ -665,6 +675,9 @@ refuses names its drive takes for one (`Foo` and `foo` where case folds): both w
 - `JOB_DOWNLOAD`: opener → `JobOpen{root = source, ext credit}`; the other node becomes
   the sender: `JobOpenAck`, `ManifestPage`* → `ManifestEnd`; opener → `JobMap`; then data.
 - `JOB_COPY` runs on one node (`job.copy` RPC, §7).
+`JobOpen.run` (ext) is a number the opener gives this attempt, and the `JobOpenAck` repeats it: a job that was
+stopped and is opened again at once may still get the answer to its first open, which its opener can then tell from the
+one it waits for. An answer without it comes from a peer that predates it and counts as it is.
 Entries are numbered 0.. in manifest order (`file_id`); directories are entries with
 `kind = ENTRY_DIR`. `manifest_hash` = BLAKE3 over, for every entry in order,
 `u32le(len) ‖ encoding of the entry without its ext`.
@@ -687,8 +700,9 @@ A directory's mtime is the source's own (0 when unknown) and is ignored by both 
 `verify` compares when a job starts. A resume of the same manifest keeps the files the job has finished: a
 source without mtimes that may have changed since is resumed with `JF_REVERIFY` (§11.5), which has them
 hashed again. A sender that keeps group hashes between runs keeps with them the root they belong to, and
-drops them when the manifest names another. A source file that grows while the job runs is sent at its
-listed size, its first bytes as they are when read; one that shrinks fails the job.
+drops them when the manifest names another. A file or folder that is deleted while the source is listed is not in the
+list. A source file that grows while the job runs is sent at its listed size, its first bytes as they are when read; one
+that shrinks or goes away fails the job, and the cause names the file.
 
 11.5 A `JobOpen` for a job the receiver already knows is a resume: the receiver matches
 the new manifest against its stored one by path, keeps the progress of entries whose
@@ -709,6 +723,12 @@ A map names only what the manifest has: each done file once, by its id (`FileRun
 overlap), and for a file not done, durable ranges inside it that start on group boundaries (so no
 more ranges than the file has groups); a `Durable` names each of its files once. A sender ends the
 job with `ERR_PROTOCOL` on a map or `Durable` that names more, before it stores any of it.
+A `JobOpen` begins the job anew also when its last run has not ended at the receiver (its sender dropped it, or
+cancelled it a moment ago, on this session or another): that run ends, and the new one goes on once it has let go of the
+files (the C node waits up to 3 s for that, then answers `ERR_BUSY`).
+A staged folder that ended with `ERR_EXISTS` has all its files: a later `JobOpen` puts it in its place when that is free
+again, and is refused with `ERR_EXISTS`, before any file is sent, as long as it is not.
+A job whose drive is not connected is answered `ERR_IO`, never taken for one whose files are gone.
 Clients reopen with `JobOpen` after any interruption; `Resume` is optional for senders that
 keep their manifest and credit state. A receiver answers `Resume` with the `JobMap` of a parked job
 of the same peer key whose stored manifest has that hash, else `JobMap{status = ERR_UNKNOWN_JOB}` —
@@ -756,13 +776,21 @@ A finished upload or download leaves the table 10 s after it ended (the C node: 
 or not its session goes on: a session runs job after job, so the jobs it ended must not hold the table until it
 ends. A `JobOpen` that finds the table full takes the slot of the ended upload or download (with nothing left
 to settle) that ended longest ago instead of answering `ERR_BUSY` (a reopen of an upload replays its journal; a download starts over). A finished local job
-(`job.copy`) stays listed for the full park age so `job.status` can still answer. Either peer ends a
+(`job.copy`) stays listed for the full park age so `job.status` can still answer; a full table takes the slot of one whose
+end was told, or that nobody asked about for 60 s, and `job.status` (or the same `job.copy` again) is then answered from
+its journal when it ended well. Either peer ends a
 job with `JobCancel{job_id, reason}`, where `reason` is the `ERR_*` code the ender wants reported
 (`ERR_CANCELLED` for a user's cancel, `ERR_IO` or `ERR_VERIFY` when a sender's source fails); the
-receiver then ends the job with that status in `JobDone` and keeps the journal. A `job.cancel`
+receiver then ends the job with that status in `JobDone` and keeps the journal. Only `ERR_CANCELLED` is the user's wish.
+A receiver whose program let go of a run without an end to it (an error of its own, a time limit) says
+`JobCancel{ERR_UNKNOWN_JOB}`, unless the other side has ended the job itself: to the sender that is the same as a lost
+connection, and it keeps what it has for the next run (§12.10). A `job.cancel`
 on a node ends the job behind its peer's back, so the node tells the session the job is
 attached to before it stops it: `JobDone{ERR_CANCELLED}` for a job it receives, `JobCancel{ERR_CANCELLED}`
-for one it sends (a send to another node is ended by its own session, §18.2). A sender whose
+for one it sends (a send to another node is ended by its own session, §18.2). Still being opened, the job has no session yet:
+then its `JobOpenAck` says `ERR_CANCELLED`. The `job.cancel` is answered at once, whatever the
+job's threads still wait for. A `job.copy` or `c2c.send` is known by its id before it is a job, while its source is listed:
+`job.status` answers `state` 0 (`current` = "listing the source") and `job.cancel` stops it. A sender whose
 receiver says nothing at all about the job for 10 minutes on a live session (no `Status`, §16.9, nor
 any other frame) sends `JobCancel{ERR_STALLED}` and fails the job; that also bounds the wait for the map.
 
@@ -803,6 +831,8 @@ peers for the job (§11.3), not who opened it.
 
 `FileRetry.reason` is `RETRY_VERIFY` (1, the root did not match), `RETRY_IO` (2, the receiver lost
 the part file or outboard) or `RETRY_CHANGED` (3, the record's length disagrees with the manifest).
+What a `JF_ORDERED` receiver asks for goes before all that is queued, without waiting for room in the sender's queue: the
+receiver holds everything that comes after it, and no frame behind it may use up the window first.
 A sender queues a file at most once until it has re-read it: a repeated `FileRetry` for a file
 still waiting is ignored, and a `file_id` past the manifest closes the session. With the extension
 fields `offset` and `len` it asks for that range of a large file alone (§13.6).
@@ -818,7 +848,7 @@ size is at least `LARGE_CUTOFF` (256 KiB), a protocol constant both sides use (`
 carries no cutoff); smaller files travel whole, as `BundleRecord`s. A receiver ends the job
 with `ERR_PROTOCOL` on a `Chunk` for a small file or a `BundleRecord` for a large one. A piece is
 never larger than the credit the receiver granted (§12.4): the sender caps a piece at the smaller of
-the chunk size and the granted window, floored to whole verification groups, and a grant below
+the chunk size and a quarter of the granted window, floored to whole verification groups, and a grant below
 one group fails the job loudly instead of stalling.
 
 12.3 `Received{lane, seq}` is sent as soon as the receiver has a lane frame in memory,
@@ -833,6 +863,11 @@ for, since a receiver counts only frames it has whole. So a frame with no `Recei
 death, on a session that is still alive, counts as lost, and the sender takes its bytes back into the window.
 Should its `Received` come after all, the bytes are charged again. Without this every lane that dies with data
 on the wire makes the window smaller for the rest of the job, until nothing fits it.
+
+A lane frame names its files by the list of its run, and a job may be opened again on a session whose lanes still
+carry frames of the run before. `ManifestEnd.first_seq` (ext) is the sequence number the sender gives its next lane frame:
+the receiver drops every earlier one, unacknowledged and uncounted (the number wraps, so earlier is the half of the
+numbers before it). A sender that predates it says nothing, and its frames are taken as they come.
 
 A `JobOpen` whose session has ended by the time the receiver comes to it changes nothing: the same device's next
 session may have opened the job since, and taking the job over for the dead one would lose the manifest the new one
@@ -882,7 +917,8 @@ turnaround to its first data frame overlaps that setup; (b) the files of one `Bu
 and written on a blocking task of their own, several bundles at once, while the receiver goes on
 draining the inbox; a bundle's `Credit` is returned when its files are written, not when its frame
 arrived; (c) the sync batch is due every 250 ms and at once when every file of the job has been
-written (waiting for the next tick there only adds latency). None of this weakens §12.6: a file is
+written (waiting for the next tick there only adds latency); (d) what a batch or a sweep makes durable, it syncs eight
+files at a time, since a drive takes many syncs in one go and one after the other each waits for the one before. None of this weakens §12.6: a file is
 reported durable, and `JobDone` sent, only after its data, its names and its journal record are
 synced. A sender starts its reader and writers when the map arrives, not at the next 25 ms tick, and
 its walk stats each path once (`lstat`; `stat` only for a symlink).
@@ -912,11 +948,12 @@ while its data pump is wedged (a source read stuck on a network share): such a j
 with no byte of file data moving. A receiver therefore ends a job that has made no progress for
 the progress deadline while the sender still owes bytes: a file is neither written nor in a sync
 batch, the receiver has nothing of its own in flight, and the sender is attached. Progress is a
-lane data frame admitted, a `FileRoot`, a finished bundle write, or a sync batch that made
+lane data frame admitted, more bytes of one that is still arriving (over a slow link one chunk can take longer than the
+deadline; whose it is shows only at its end, so after 16 whole frames of other jobs in a row it no longer counts), a `FileRoot`, a finished bundle write, or a sync batch that made
 something durable. The deadline is 3 x `dead_after` (36 s at the default 12 s); a job that resumed
 whose journal held finished or partial files when it opened (decided once, at open, or at a reattach that finds durable work) gets 15 minutes,
 since its sender may hash or skip what is durable for a long time without producing a frame. The clock runs only while the sender is attached
-(a lane is up on the Rust receiver, a session on the C node), and any finished sync batch that had work counts as progress. A slow drive never counts: any queued or running write, or a
+(a lane is up on the Rust receiver, which gives up after 10 minutes with none; a session on the C node), and any finished sync batch that had work counts as progress. A slow drive never counts: any queued or running write, or a
 running sync batch, holds the clock. The Rust receiver sends `JobCancel{reason: ERR_STALLED}`
 and fails the job (a client's session retry resumes it); the C node ends it with `JobDone`
 status `ERR_STALLED` and keeps the journal, as for every failure on its side. The sender
@@ -948,13 +985,17 @@ an unknown data-plane type. The Rust side lists the files in `Progress::changed_
 however short it is, or a transfer starts the same work over and over. A sender therefore begins every session with
 a few chunks of one group (8 in both implementations), and it does not read again for a file's root what an earlier
 session has read: it keeps the hashes of the groups, in a file (`SendOptions::persist`) or in memory (at most 8 files
-and 8 MiB of hashes), and uses them as long as the file has the same size and time of last write. A wrong one is
+and 8 MiB of hashes), and uses them as long as the file has the same size and time of last write (in memory also the same
+number and time of last change, which nobody can set back, where the drive has them). A file without any date (a save of the
+Switch) is believed after a look at eight of its blocks, and the C sender reads what it only believed once more before it sends the
+root; cut off in that twice, it leaves it at the look. A wrong one is
 found by the receiver, which compares the root (§13.4) and asks for the file again.
 Small files wait for a full bundle for 250 ms at most in the C sender (the Rust sender never waits for one).
 Nor does it list a big folder again for each session: the C sender goes on with the listing of a download when its
 session ends, for 20 s, or longer when a session of the same device, job and source asks for it again. A listing
 that took 1 s or more is kept for 60 s, but only to go on after a lost connection: a new run under the same job id
-must see what is new. So it is forgotten when the job is done, cancelled or fails, and when the receiver has every file
+must see what is new. So it is forgotten when the job is done, cancelled (`JobCancel{ERR_CANCELLED}`; another reason is
+a lost connection, §11.7) or fails, and when the receiver has every file
 for good (the last JobDone may be what got lost); and it is not used while the job's last session still lives, nor by a
 session that comes more than 10 s after that one ended, or 2 s when every file had been received. Another job always lists the folder itself.
 
@@ -1105,18 +1146,25 @@ durable ranges of the others), after the check in §13.4.
 
 14.3 Location: a receiver keeps its job directories in a jobs directory the application chooses
 (C: `ava1_data_cfg_t.jobs_dir`; a Rust client conventionally `<data dir>/ava/jobs/`). Each holds `journal`, `manifest` and one `<file_id>.ob` outboard
-per large file. A node removes a directory 7 days after its last write (directory or journal mtime), on
-start and then once a day; a Rust client also sweeps its sender outboards (`<data dir>/ava/send`) and never
+per large file, and `drive`: the mount point of the drive the job writes to (`/` when it has none of its
+own; not on Windows; the C node puts a zero byte and the drive's size behind it, so that two drives in one port are not taken for one), which tells a drive that is away from a folder that was deleted. A node removes a directory 7 days after its last write (directory or journal mtime), on
+start and then once a day, with the job's unfinished files: those first, and the directory only when they are gone. It waits
+four times as long when the drive is away, or for a finished staged folder whose place was taken (§11.5). Nothing is
+removed while another transfer uses the place, and the clean-up stops when the job itself is opened. A Rust client also sweeps its sender outboards (`<data dir>/ava/send`) and never
 touches the directory of a job that is running in the process. A job whose session ended is parked for 10 minutes first (§11.7).
 
 ## 15. Apply (receivers)
 
 15.1 Directories first: every directory entry of the manifest is created before any file data
-is applied, and the directories a batch created are fsynced before that batch is journaled. A
+is applied, and the directories a batch created are fsynced before that batch is journaled. One that is there
+but was made or written to less than 10 minutes ago is synced into its parent like a new one: a run that was stopped
+may have made it and not come to that. A
 file whose parent is not a manifest entry still gets its parents created when it is opened.
 
 15.2 Small files (a `BundleRecord` chunk): `open(O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW)` → write →
-mode → mtime. The descriptor stays open until a sync batch covers the file; a duplicate record
+mode → mtime. In a folder that was there, a file that replaces one is written beside it (the C node:
+`.ava1-<job>-<file id>`) and renamed over it, so a full drive or a stop leaves the old file or the new one, never half of
+it. The descriptor stays open until a sync batch covers the file; a duplicate record
 for a file that is already durable or already pending is dropped without truncating it. A
 record whose length disagrees with the manifest is answered with `FileRetry` reason
 `RETRY_CHANGED`, and one whose BLAKE3 disagrees with the root it carries with `RETRY_VERIFY`;
@@ -1145,7 +1193,8 @@ holds data at the intake rate measured between batches, a receiver may fsync eac
 after writing it (the batch fsync then finds little to flush); this changes no ordering.
 
 15.4 Sync batches: every 250 ms, or after `batch_max` small files (tuned 16–512, starting 256:
-halved when a batch takes over 1.5 s, doubled when under 0.5 s) or 64 MiB of large-file bytes.
+halved when a batch takes over 1.5 s, doubled when under 0.5 s) or 64 MiB of large-file bytes, and at once when every byte
+of the job has been written: nothing more will come that it could take along.
 Data fsyncs run in parallel on the workers, then the new directories are fsynced (also in
 parallel on the workers: each is an independent descriptor, and a directory is synced once per
 batch however many files it gained), then the batch (`JnlBatch`) is appended and the durable
@@ -1200,11 +1249,16 @@ collected with the abandoned uploads. So is one whose drive was gone when its le
 keeps answering for it.
 
 `job.copy` uses the source and destination paths, a stable job id, and flags including
-`JF_OVERWRITE` and `JF_MOVE`. Without `JF_OVERWRITE`, an existing destination root is refused
+`JF_OVERWRITE` and `JF_MOVE`. It is refused when the source and the destination are one folder or one is inside the other, by
+whatever paths (links, two mounts of one folder), when the source is the `.ava-part` of the destination, and with `ERR_BUSY`
+while another job writes to either; before it lists the source, the node finishes what earlier uploads have there only in
+their logs (§15.7). Without `JF_OVERWRITE`, an existing destination root is refused
 with `ERR_EXISTS`; with it, colliding files are replaced and destination-only files remain.
 A move deletes source entries only after the destination rename, parent directory sync and
-successful Done journal append. It checks each source file against the manifest before unlinking
-and reports any paths left behind as a failed job; `job.status` stays running (`state` 0, `current` =
+successful Done journal append. It deletes a source file only when it is still the version that was copied, or its
+bytes are those of the copy, and reports any paths left behind as a failed job. Until the last one is gone the job
+directory has a file `moving`, so that a restart in between is not taken for the end: `job.status` answers
+`ERR_UNKNOWN_JOB` then, and a re-issue goes on with the deletion; `job.status` stays running (`state` 0, `current` =
 "deleting source") during deletion, so `state` 1 is the only point at which a move is done.
 
 15.6 Open files. The number of descriptors a process may hold open is a resource, and on some
@@ -1245,7 +1299,10 @@ record that proves I1 is fsynced. I3 A segment is deleted only after every file 
 the sweep is journaled durably. I4 Large files are unchanged. I5 Recovery is idempotent: re-making a file that exists
 with the right bytes changes nothing, one with wrong bytes is rewritten. The exception is a file changed since its
 record was logged (its mtime is not the manifest's, and it was modified more than 2 s after the segment's last
-append): it is the user's, or a newer transfer's, and is synced as it is.
+append): it is the user's, or a newer transfer's, and is synced as it is. (A drive may keep only every other second, as
+exFAT does; the node asks it, with a file it dates itself, before it takes an mtime one second off for the manifest's.)
+Nor does recovery bring back a folder that somebody deleted: when the drive is surely there and the job's folder is not,
+what its log holds is dropped.
 
 Sweep. A worker with no other work (or one that would push the log past the cap) takes up to 64 done, unswept
 files whose batch is at least `SWEEP_AGE` (3 s; every one when the job has ended) old: each is opened, re-made from its
@@ -1334,7 +1391,9 @@ numbers they are fed, so both are tested against models rather than sockets.
   (`BN_DISK`/`BN_WORKERS`; `BN_NETWORK` when its queue ran dry, the credit being slow in transit),
   else `BN_CREDIT`; otherwise `BN_NETWORK`.
 
-16.9 Status: the receiver sends `Status` (IGNORABLE) every 250 ms while a job is open: files
+16.9 Status: the receiver sends `Status` (IGNORABLE) every 250 ms while a job is open, and while it is busy with it for long
+before the map or after the last file (it reads files again, makes or renames thousands; the Rust receiver every 5 s then), as
+long as that gets on: silence is what a sender gives up on (§11.7). It names files
 and bytes done, durable bytes, its own bottleneck (`BN_DISK` when workers are at their maximum
 or adding one did not help, `BN_WORKERS` while it is still adding, `BN_NETWORK` when its queue
 ran dry), workers, lanes, and whether it runs sequential. A client shows the sender's

@@ -298,6 +298,7 @@ pub fn walk(src: &dyn Source, exclude: &dyn Fn(&str) -> bool) -> io::Result<Mani
     let mut entries = Vec::new();
     let mut dirs = vec![String::new()];
     while let Some(dir) = dirs.pop() {
+        // Also a folder that is not there any more ends it: it may have another name by now, or be somewhere else in the source.
         for (name, m) in src.list(&dir)? {
             let rel = if dir.is_empty() {
                 name
@@ -326,6 +327,12 @@ pub fn walk(src: &dyn Source, exclude: &dyn Fn(&str) -> bool) -> io::Result<Mani
     // paths' component lists (["a"] < ["a", "x"] < ["a2"]), whatever order we visited in.
     entries.sort_by(|a, b| a.path.split('/').cmp(b.path.split('/')));
     Ok(Manifest { entries })
+}
+
+/// What was not found while the source was listed is there after all.
+pub(crate) fn away_for_a_moment(what: &str) -> io::Error {
+    let why = format!("{what}: it was not there for a moment; try again");
+    io::Error::new(io::ErrorKind::NotFound, why)
 }
 
 /// A one-file manifest for `rel` (JF_SINGLE_FILE). Its path is the file name.

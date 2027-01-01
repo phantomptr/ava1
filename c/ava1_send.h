@@ -18,6 +18,10 @@
 /* What tells one version of an open file from the next. */
 typedef struct {
     int64_t size, sec, nsec;
+    /* Of the hashes kept between sessions only: a date can be set back, this one cannot, nor the file's number. (While
+     * a file is read they do not count: a new name or mode is not new content.) */
+    int64_t csec, cnsec;
+    uint64_t dev, ino;
 } ava1_stamp_t;
 
 typedef struct ava1_reader {
@@ -38,6 +42,7 @@ typedef struct ava1_reader {
     /* File `id` was written to while it was read: what was put may mix old and new content. Called before
      * its root (a small file's: before its bundle). May be NULL. */
     void (*changed)(void *ctx, uint32_t id);
+    void (*reads)(void *ctx, uint32_t id, const char *path); /* file `id` is read next (may be NULL) */
     void *ctx;
     _Atomic int *stop;
     /* Chunks carry what each group hashed to when it was read (SPEC.md §13.6): only for a receiver over the wire,
@@ -52,7 +57,13 @@ typedef struct ava1_reader {
     uint32_t cur;
     int cur_fd;
     uint8_t (*cur_cvs)[32];
+    uint32_t at; /* the file it read last, from 1: the one that could not be read */
 } ava1_reader_t;
+
+int ava1_pread_all(int fd, uint8_t *buf, size_t len, uint64_t off); /* 0, -errno, or -EIO when the file is shorter */
+
+/* "reading the source failed at <file>": the end of its path when that is long. */
+void ava1_read_failed(const ava1_reader_t *r, char *out, size_t cap);
 
 /* Forgets the hashes kept of files that were not sent to their end (SPEC.md §12.10). */
 void ava1_send_forget_hashes(void);
@@ -60,12 +71,19 @@ void ava1_send_forget_hashes(void);
 void ava1_send_forget_walks(int all);
 /* The download `id` is over: what comes under that id now is a new run, which lists its folder itself. */
 void ava1_send_over(const uint8_t id[16]);
+/* A JobCancel for the download `id` came from the session `sid`. Its user cancelled it: as ava1_send_over, and a listing it has
+ * begun stops. With another reason nobody runs it there any more, as when the connection breaks: the listing goes on for
+ * the next session, should this one have ended by then. */
+void ava1_send_cancelled(const ava1_job_cancel_t *c, const uint8_t sid[16], const uint8_t peer[32]);
 /* All of it has arrived, but the receiver has not said that it is durable: it may be over, or lose the last files with
  * the connection. Only a session that comes at once goes on with the listing then. */
 void ava1_send_arrived(const uint8_t id[16]);
 /* How long a listing must have taken to be kept, for how long it is, and how soon after the last session's end the
  * next one must come to go on with it: the tests shorten them. */
 extern uint32_t ava1_send_walk_slow_ms, ava1_send_walk_keep_ms, ava1_send_walk_again_ms;
+/* How long a receiver may say nothing at all about the job, and how long before its map: it may have to read all it has first,
+ * and an older one says nothing then. */
+extern uint32_t ava1_send_silent_ms, ava1_send_silent_first_ms;
 /* Tests only: counts the listings that were begun. */
 extern uint32_t ava1_send_test_walks;
 /* Tests only: counts the bytes of large source files read by a sender. */

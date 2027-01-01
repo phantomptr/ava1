@@ -308,6 +308,11 @@ ty = "u64"
 value = 16
 doc = "`ServerInfo.caps` bit: the node lists and discards the caller's unfinished uploads from its job directories (`job.parked`, `job.discard`) and understands `JF_REVERIFY` (SPEC.md §7.1.2, §11.5)."
 [[const]]
+name = "CAP_JOB_LEFT"
+ty = "u64"
+value = 32
+doc = "`ServerInfo.caps` bit: the node takes `JobCancel{ERR_UNKNOWN_JOB}` from its peer for a run that was left, not for a job that was cancelled: what it prepares for the job serves the next run (SPEC.md §11.7)."
+[[const]]
 name = "METHOD_JOB_COPY"
 ty = "u16"
 value = 16
@@ -597,6 +602,9 @@ fields = [
 ext = [
   { tag = 1, name = "src", ty = "str", doc = "`JOB_COPY`: the source." },
   { tag = 2, name = "credit", ty = "u64", doc = "`JOB_DOWNLOAD`: the credit the opener grants, in bytes (SPEC.md §12.4)." },
+  { tag = 3, name = "run", ty = "u32", doc = """
+A number the opener gives this attempt. The answer repeats it: a job that was stopped and is opened again at once may
+still get the answer to its first open, which is not about this one (SPEC.md §11.3).""" },
 ]
 
 [[message]]
@@ -610,7 +618,10 @@ fields = [
   { name = "staged", ty = "u8", doc = "1 when the receiver writes under `<root>.ava-part/` and renames at the end (SPEC.md §11.6)." },
   { name = "workers", ty = "u8", doc = "The receiver's current number of write workers." },
 ]
-ext = [{ tag = 1, name = "message", ty = "str", doc = "The cause of a refusal, as text." }]
+ext = [
+  { tag = 1, name = "message", ty = "str", doc = "The cause of a refusal, as text." },
+  { tag = 2, name = "run", ty = "u32", doc = "The `run` of the `JobOpen` this answers, when it had one (SPEC.md §11.3)." },
+]
 
 [[message]]
 name = "ManifestPage"
@@ -630,6 +641,11 @@ fields = [
   { name = "files", ty = "u32", doc = "How many entries are files." },
   { name = "bytes", ty = "u64", doc = "The files' total size in bytes." },
   { name = "manifest_hash", ty = "b32", doc = "BLAKE3 over every entry, without its ext (SPEC.md §11.3)." },
+]
+ext = [
+  { tag = 1, name = "first_seq", ty = "u32", doc = """
+The sequence number the sender gives its next lane frame. An earlier one is a frame of an earlier run of this job
+that was still on the way: it names its files by that run's list, so the receiver drops it (SPEC.md §12.3).""" },
 ]
 
 [[message]]

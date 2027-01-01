@@ -471,28 +471,41 @@ fn a_failing_commit_leaves_no_journal_record_or_durable_after_the_jobs_end() {
     assert!(t.join("dest/f0.bin/keep").exists());
 }
 
+/// A commit may wait in the queue behind files that wait for the job thread's next batch, or read its file back for
+/// minutes. A compaction that waited for it stood still with everything else, for good in a folder of very many files.
 #[test]
-fn compaction_is_skipped_while_a_commit_is_in_flight_and_happens_once_it_drains() {
+fn a_compaction_does_not_wait_for_a_commit_and_loses_nothing_of_it() {
     let t = tmp("compact-commit");
     std::fs::create_dir_all(t.join("dest")).unwrap();
     let d = data(2 * GROUP as usize + 1, 9);
     let m = Manifest {
         entries: vec![file("a.bin", d.len() as u64), file("never.bin", 10)],
     };
+    let replayed = || {
+        let recs = Journal::read(&job_dir(&t.join("jobs"), &[7; 16])).unwrap();
+        let mut st = ava1::journal::State::default();
+        recs.iter().for_each(|r| st.apply(r));
+        st
+    };
     let job = CApplyJob::begin(&t.join("jobs"), &t.join("dest"), 0, &m, 0);
     job.hold_commits(true);
     send_large(&job, 0, &d);
     wait_commits(&job, 1);
     assert!(job.commits_inflight() >= 1);
-    assert_eq!(job.compact_now(), -1, "compacted with a commit in flight");
+    assert_eq!(job.compact_now(), 0, "it waits for the commit");
+    let st = replayed();
+    assert!(!st.done.contains(&0));
+    assert!(st.ranges[&0].covers(0, d.len() as u64), "{st:?}");
     job.hold_commits(false);
     let t0 = std::time::Instant::now();
     while job.commits_inflight() != 0 {
         assert!(t0.elapsed().as_secs() < 10, "the commit never drained");
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert_eq!(job.compact_now(), 0, "not compacted once drained");
     assert_eq!(std::fs::read(t.join("dest/a.bin")).unwrap(), d);
+    assert!(replayed().done.contains(&0), "the commit's record is gone");
+    assert_eq!(job.compact_now(), 0);
+    assert!(replayed().done.contains(&0), "and not in the snapshot");
 }
 
 #[test]

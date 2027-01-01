@@ -10,22 +10,45 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "ava1_data.h"
 #include "ava1_frame.h"
 #include "ava1_gen.h"
+#include "ava1_internal.h"
 #include "ava1_job.h"
 #include "ava1_journal.h"
 #include "ava1_manifest.h"
 #include "ava1_ranges.h"
+#include "ava1_recv.h"
 #include "ava1_wire.h"
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 
-/* The journal asks the job table (ava1_job.c, not built here) for the folder of a job that is open: there is none. */
-int ava1_job_root_of(const uint8_t id[16], char *out, size_t cap) {
+/* What the clean-up of old jobs in ava1_journal.c asks the rest of the library (not built here): nothing is open. */
+int ava1_job_root_of(const uint8_t id[16], int *copy, char *out, size_t cap) {
     (void)id;
+    (void)copy;
     (void)out;
     (void)cap;
     return 0;
+}
+
+ava1_job_t *ava1_data_hold(const uint8_t id[16], const char *root, int alone) {
+    (void)id;
+    (void)root;
+    (void)alone;
+    return NULL;
+}
+void ava1_job_put(ava1_job_t *j) { (void)j; }
+void ava1_job_free_one(const uint8_t id[16]) { (void)id; }
+int ava1_drive_away(const char *job_dir, const char *root, uint32_t flags) {
+    (void)job_dir;
+    (void)root;
+    (void)flags;
+    return 0;
+}
+int ava1_small_name(char *out, size_t cap, const uint8_t job_id[16], uint32_t file_id) {
+    (void)job_id;
+    return snprintf(out, cap, ".ava1-%u", (unsigned)file_id);
 }
 
 static int visit(void *ctx, uint8_t kind, const uint8_t *body, size_t len) {

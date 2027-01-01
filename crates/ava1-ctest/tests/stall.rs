@@ -86,6 +86,7 @@ async fn opened(srv: &CServer, d: &Path, ids: Ids, job: [u8; 16], n: u32) -> (Jo
             files: m.files(),
             bytes: m.bytes(),
             manifest_hash: m.hash(),
+            first_seq: None,
         })
         .await
         .unwrap();

@@ -59,8 +59,6 @@ extern uint32_t ava1_apply_test_commit_ms;
 /* Runs fn(j, arg, 0..n-1) on the workers and waits for all of them. */
 int ava1_apply_parallel(ava1_job_t *j, void (*fn)(ava1_job_t *, void *, uint32_t), void *arg, uint32_t n);
 void ava1_apply_path(const ava1_job_t *j, uint32_t id, int part, char *out, size_t cap);
-/* sce_sys/param.json or sce_sys/param.sfo at any depth: written as .ava-hold, placed at the end. */
-int ava1_apply_held_rel(const char *rel);
 /* Ends the job once (also the success path, status AVA1_STATUS_OK): journal Done when
  * asked, then JobDone. */
 /* The only way to append to a job's journal once workers run (they append commits): the
@@ -68,6 +66,7 @@ int ava1_apply_held_rel(const char *rel);
 int ava1_apply_jnl_append(ava1_job_t *j, uint8_t kind, const uint8_t *body, size_t len);
 void ava1_apply_fail(ava1_job_t *j, uint16_t status, const char *what, int err, int journal_done);
 void ava1_apply_status(ava1_job_t *j);                  /* emit one Status now */
+size_t ava1_apply_status_try(ava1_job_t *j, uint8_t *out, size_t cap); /* its body; 0 when the job's lock is taken */
 /* Forget a large file's progress (journal Reset, clear its ranges and root, blank its
  * outboard). Requires j->lf[id] != NULL. `reason == 0` resets silently (no FileRetry). */
 void ava1_apply_reset(ava1_job_t *j, uint32_t id, uint16_t reason);
@@ -94,8 +93,12 @@ void ava1_apply_rb_keep_clear(void);
 size_t ava1_apply_summary(const ava1_job_t *j, char *out, size_t cap);
 /* Durable-by-log: re-materialises and sweeps the files `unswept` (bits over file ids) still names, from
  * the pack ranges `refs`; files whose record is gone are reset (JnlReset). Run on JobOpen and at start;
- * leaves no pack segment behind when it succeeds. 0, or -1 when the journal cannot be written. */
-int ava1_pack_recover(ava1_job_t *j, const ava1_bits_t *unswept, const ava1_pack_ref_t *refs, uint32_t nrefs);
+ * leaves no pack segment behind when it succeeds. 0, or -1 when the journal cannot be written, or the files' folder is
+ * not there: then the log stays, unless a sender has come back with them (`for_sender`), who is asked for them. */
+int ava1_pack_recover(ava1_job_t *j, const ava1_bits_t *unswept, const ava1_pack_ref_t *refs, uint32_t nrefs, int for_sender);
+/* The folder the job writes into is there from now on: should it go away (with its drive), the job ends rather than make
+ * it anew. */
+void ava1_apply_settled_in(ava1_job_t *j);
 /* Makes every logged file durable in place now (a changed manifest, a staged job's final rename).
  * 0, or an errno. */
 int ava1_pack_drain(ava1_job_t *j);
@@ -108,7 +111,9 @@ void ava1_apply_finish_landed(ava1_job_t *j);
  * failed. Caller holds j->mu. */
 int ava1_apply_too_late(const ava1_job_t *j);
 /* Finished file `i` is in `tree`, whatever it holds. */
-int ava1_apply_file_there(const ava1_job_t *j, const char *tree, uint32_t i);
+int ava1_apply_file_there(ava1_job_t *j, const char *tree, uint32_t i);
+/* The folder the job writes into was there and is not now, or another drive is mounted there. */
+int ava1_apply_drive_gone(const ava1_job_t *j);
 /* Sets in `lost` (made by the caller, one bit per entry) every finished file that is not in `tree`, the job's
  * <root> or its .ava-part. On the job thread, with nothing of the job in flight. -1: the job is stopping. */
 int ava1_apply_missing(ava1_job_t *j, const char *tree, ava1_bits_t *lost);

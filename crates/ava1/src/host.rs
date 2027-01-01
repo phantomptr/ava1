@@ -1,5 +1,6 @@
 //! A Rust job host: uploads into, and downloads from, one shared folder (engine↔engine,
 //! and the tests). Which folders to share, and with whom, is left to the application.
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -7,7 +8,7 @@ use crate::conn::Frame;
 use crate::gen::{self, JobOpen, JobOpenAck};
 use crate::journal::{self, Journal, State};
 use crate::manifest;
-use crate::recv::{receive_job, resume_job, LocalSink, RecvOptions};
+use crate::recv::{receive_job, refuse_links, resume_job, LocalSink, RecvOptions};
 use crate::router::{JobHost, JobLink};
 use crate::send::{serve_download, SendOptions};
 use crate::source::LocalSource;
@@ -91,8 +92,26 @@ async fn refuse_open(link: &JobLink, status: u16, why: &str) {
             staged: 0,
             workers: 0,
             message: Some(why.into()),
+            run: link.run,
         })
         .await;
+}
+
+/// The folders a job's root leads through: with `JF_SINGLE_FILE` its last name is the file's, and the sink sees to that one.
+fn folders_of(rel: &str, flags: u32) -> PathBuf {
+    let rel = Path::new(rel);
+    match rel.parent() {
+        Some(up) if flags & gen::JF_SINGLE_FILE != 0 => up.to_path_buf(),
+        _ => rel.to_path_buf(),
+    }
+}
+
+/// File work, beside the runtime's own threads.
+async fn aside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(t) => t,
+        Err(e) => std::panic::resume_unwind(e.into_panic()),
+    }
 }
 
 impl JobHost for FolderHost {
@@ -109,21 +128,17 @@ impl JobHost for FolderHost {
                 return; // a malformed open: nothing this host serves
             };
             let Some(path) = inside(&root, &open.root) else {
-                let _ = link
-                    .control
-                    .send(&JobOpenAck {
-                        job_id: open.job_id,
-                        status: gen::ERR_PATH,
-                        credit: 0,
-                        staged: 0,
-                        workers: 0,
-                        message: Some("outside the shared folder".into()),
-                    })
-                    .await;
-                return;
+                return refuse_open(&link, gen::ERR_PATH, "outside the shared folder").await;
             };
             if crate::recv::refuse_unknown_flags(&mut link, &open).await {
                 return;
+            }
+            // The names are plain, but a link in the share may lead out of it (SECURITY.md). File work goes beside the
+            // runtime, which has the heartbeats: a drive may sleep.
+            let (share, rel) = (root.clone(), folders_of(&open.root, open.flags));
+            let links = aside(move || refuse_links(&share, &rel, &mut HashSet::new())).await;
+            if let (gen::JOB_UPLOAD, Err(e)) = (open.kind, links) {
+                return refuse_open(&link, gen::ERR_PATH, &e.to_string()).await;
             }
             match open.kind {
                 gen::JOB_UPLOAD => {
@@ -133,7 +148,8 @@ impl JobHost for FolderHost {
                         let why = "a folder is there, not a file";
                         return refuse_open(&link, gen::ERR_PROTOCOL, why).await;
                     }
-                    match bind_peer(&jobs, &open.job_id, &peer) {
+                    let (jobs2, job) = (jobs.clone(), open.job_id);
+                    match aside(move || bind_peer(&jobs2, &job, &peer)).await {
                         Ok(true) => {}
                         Ok(false) => {
                             let why = "this job belongs to another device";
@@ -148,6 +164,24 @@ impl JobHost for FolderHost {
                         let why = "another transfer is writing to this destination";
                         return refuse_open(&link, gen::ERR_BUSY, why).await;
                     };
+                    // A parked job is not in WRITING, and its unfinished folder may be the one this job would use.
+                    if !single && !path.exists() {
+                        let (jobs2, me) =
+                            (jobs.clone(), crate::journal::job_dir(&jobs, &open.job_id));
+                        let dest = path.clone();
+                        let why = match aside(move || make_room(&jobs2, &me, &dest, &peer)).await {
+                            Ok(true) => None,
+                            Ok(false) => {
+                                Some("an unfinished upload of another device still has files there")
+                            }
+                            _ => Some(
+                                "the record of another upload cannot be used right now; try again",
+                            ),
+                        };
+                        if let Some(why) = why {
+                            return refuse_open(&link, gen::ERR_BUSY, why).await;
+                        }
+                    }
                     let sink = Arc::new(LocalSink::new(path, single));
                     let o = RecvOptions {
                         credit: 64 << 20,
@@ -168,34 +202,24 @@ impl JobHost for FolderHost {
                         let why = "a folder is there, not a file";
                         return refuse_open(&link, gen::ERR_PROTOCOL, why).await;
                     }
-                    let (m, src) = if path.is_dir() {
-                        let s = LocalSource::new(path);
-                        (manifest::walk(&s, &|_: &str| false), s)
-                    } else {
+                    let listed = aside(move || {
+                        if path.is_dir() {
+                            let s = LocalSource::new(path);
+                            return manifest::walk(&s, &|_: &str| false).map(|m| (m, s));
+                        }
                         let s =
                             LocalSource::new(path.parent().unwrap_or(Path::new("/")).to_path_buf());
-                        let name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("")
-                            .to_string();
-                        (manifest::single(&s, &name), s)
-                    };
-                    let Ok(m) = m else {
+                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        manifest::single(&s, name).map(|m| (m, s))
+                    });
+                    let (m, src) = match listed.await {
+                        Ok(got) => got,
                         // The walk failed (a changed or unreadable source): refuse before
                         // any pages, so the opener's read_manifest ends instead of hanging.
-                        let _ = link
-                            .control
-                            .send(&JobOpenAck {
-                                job_id: open.job_id,
-                                status: gen::ERR_IO,
-                                credit: 0,
-                                staged: 0,
-                                workers: 0,
-                                message: Some("the source cannot be read".into()),
-                            })
-                            .await;
-                        return;
+                        Err(e) => {
+                            let why = format!("the source cannot be read: {e}");
+                            return refuse_open(&link, gen::ERR_IO, &why).await;
+                        }
                     };
                     let mut o = SendOptions::upload("");
                     o.flags = open.flags;
@@ -223,13 +247,27 @@ fn bind_peer(jobs: &Path, job: &[u8; 16], peer: &[u8; 32]) -> std::io::Result<bo
         Err(e) => return Err(e),
     }
     std::fs::create_dir_all(&dir)?;
-    let tmp = dir.join("peer.tmp");
-    let mut f = std::fs::File::create(&tmp)?;
+    // A name of its own: another open of this job may be at this at the same moment (a retry).
+    let tmp = crate::fslock::TmpGuard::new(crate::fslock::unique_tmp(&file));
+    let mut f = std::fs::File::create(tmp.path())?;
     std::io::Write::write_all(&mut f, peer)?;
     f.sync_all()?;
     drop(f);
-    std::fs::rename(&tmp, &file)?;
-    journal::sync_dir(&dir)?;
+    tmp.place(&file)?;
+    Ok(true)
+}
+
+/// A new folder for `peer`'s job `me`: what its own earlier uploads, which it never finished, left in the unfinished folder of
+/// `dest` goes. (It began a new one, and this node has no `job.discard` to ask it to.) `false`: another device has files there.
+fn make_room(jobs: &Path, me: &Path, dest: &Path, peer: &[u8; 32]) -> std::io::Result<bool> {
+    let there = crate::claim::unfinished_there(jobs, me, dest)?;
+    let own = |d: &PathBuf| std::fs::read(d.join(PEER_FILE)).is_ok_and(|p| p.as_slice() == peer);
+    if !there.iter().all(own) {
+        return Ok(false);
+    }
+    for d in &there {
+        crate::recv::drop_job(d, dest)?;
+    }
     Ok(true)
 }
 
@@ -252,12 +290,13 @@ async fn answer_resume(
     peer: [u8; 32],
 ) {
     let dir = journal::job_dir(jobs, &r.job_id);
-    let known = (|| {
+    let (root, want) = (root.to_path_buf(), r.manifest_hash);
+    let known = aside(move || {
         if std::fs::read(dir.join(PEER_FILE)).ok()?.as_slice() != peer {
             return None;
         }
         let m = journal::read_manifest(&dir).ok()?;
-        if m.hash() != r.manifest_hash {
+        if m.hash() != want {
             return None;
         }
         let recs = Journal::read(&dir).ok()?; // the run it replaces may still be writing it
@@ -266,12 +305,15 @@ async fn answer_resume(
             st.apply(rec);
         }
         let jo = st.open?;
-        if jo.kind != gen::JOB_DOWNLOAD || jo.manifest_hash != r.manifest_hash {
+        if jo.kind != gen::JOB_DOWNLOAD || jo.manifest_hash != want {
             return None;
         }
         let dest = PathBuf::from(&jo.root);
-        dest.starts_with(root).then_some((m, jo, dest))
-    })();
+        let rel = folders_of(dest.strip_prefix(&root).ok()?.to_str()?, jo.flags);
+        refuse_links(&root, &rel, &mut HashSet::new()).ok()?;
+        Some((m, jo, dest))
+    })
+    .await;
     let Some((m, jo, dest)) = known else {
         let _ = link
             .control

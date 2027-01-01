@@ -2634,6 +2634,7 @@ int ava1_job_open_encode(const ava1_job_open_t *m, ava1_w_t *w) {
     ava1_w_str(w, m->root, m->root_len);
     if (m->has_src) ext_n++;
     if (m->has_credit) ext_n++;
+    if (m->has_run) ext_n++;
     ava1_w_u16(w, ext_n);
     if (m->has_src) {
         size_t at = ava1_w_ext_begin(w, 1);
@@ -2643,6 +2644,11 @@ int ava1_job_open_encode(const ava1_job_open_t *m, ava1_w_t *w) {
     if (m->has_credit) {
         size_t at = ava1_w_ext_begin(w, 2);
         ava1_w_u64(w, m->credit);
+        ava1_w_ext_end(w, at);
+    }
+    if (m->has_run) {
+        size_t at = ava1_w_ext_begin(w, 3);
+        ava1_w_u32(w, m->run);
         ava1_w_ext_end(w, at);
     }
     return w->err;
@@ -2678,6 +2684,11 @@ int ava1_job_open_decode(const uint8_t *buf, size_t len, ava1_job_open_t *m) {
             m->has_credit = 1;
             m->credit = ava1_r_u64(&vr);
             break;
+        case 3:
+            if (m->has_run) return AVA1_E_DUP_EXT;
+            m->has_run = 1;
+            m->run = ava1_r_u32(&vr);
+            break;
         default:
             continue;
         }
@@ -2695,10 +2706,16 @@ int ava1_job_open_ack_encode(const ava1_job_open_ack_t *m, ava1_w_t *w) {
     ava1_w_u8(w, m->staged);
     ava1_w_u8(w, m->workers);
     if (m->has_message) ext_n++;
+    if (m->has_run) ext_n++;
     ava1_w_u16(w, ext_n);
     if (m->has_message) {
         size_t at = ava1_w_ext_begin(w, 1);
         ava1_w_str(w, m->message, m->message_len);
+        ava1_w_ext_end(w, at);
+    }
+    if (m->has_run) {
+        size_t at = ava1_w_ext_begin(w, 2);
+        ava1_w_u32(w, m->run);
         ava1_w_ext_end(w, at);
     }
     return w->err;
@@ -2728,6 +2745,11 @@ int ava1_job_open_ack_decode(const uint8_t *buf, size_t len, ava1_job_open_ack_t
             if (m->has_message) return AVA1_E_DUP_EXT;
             m->has_message = 1;
             m->message = ava1_r_str(&vr, &m->message_len);
+            break;
+        case 2:
+            if (m->has_run) return AVA1_E_DUP_EXT;
+            m->has_run = 1;
+            m->run = ava1_r_u32(&vr);
             break;
         default:
             continue;
@@ -2767,11 +2789,18 @@ int ava1_manifest_page_decode(const uint8_t *buf, size_t len, ava1_manifest_page
 }
 
 int ava1_manifest_end_encode(const ava1_manifest_end_t *m, ava1_w_t *w) {
+    uint16_t ext_n = 0;
     ava1_w_fixed(w, m->job_id, 16);
     ava1_w_u32(w, m->files);
     ava1_w_u64(w, m->bytes);
     ava1_w_fixed(w, m->manifest_hash, 32);
-    ava1_w_u16(w, 0);
+    if (m->has_first_seq) ext_n++;
+    ava1_w_u16(w, ext_n);
+    if (m->has_first_seq) {
+        size_t at = ava1_w_ext_begin(w, 1);
+        ava1_w_u32(w, m->first_seq);
+        ava1_w_ext_end(w, at);
+    }
     return w->err;
 }
 
@@ -2786,10 +2815,24 @@ int ava1_manifest_end_decode(const uint8_t *buf, size_t len, ava1_manifest_end_t
     ava1_r_fixed(&r, m->manifest_hash, 32);
     ext_n = ava1_r_u16(&r);
     for (i = 0; i < ext_n && !r.err; i++) {
-        uint32_t vlen;
-        (void)ava1_r_u16(&r);
-        vlen = ava1_r_u32(&r);
-        (void)ava1_r_take(&r, vlen);
+        uint16_t tag = ava1_r_u16(&r);
+        uint32_t vlen = ava1_r_u32(&r);
+        const uint8_t *v = ava1_r_take(&r, vlen);
+        ava1_r_t vr;
+        int rc;
+        if (r.err) break;
+        ava1_r_init(&vr, v, vlen);
+        switch (tag) {
+        case 1:
+            if (m->has_first_seq) return AVA1_E_DUP_EXT;
+            m->has_first_seq = 1;
+            m->first_seq = ava1_r_u32(&vr);
+            break;
+        default:
+            continue;
+        }
+        rc = ava1_r_finish(&vr);
+        if (rc != 0) return rc;
     }
     return ava1_r_finish(&r);
 }

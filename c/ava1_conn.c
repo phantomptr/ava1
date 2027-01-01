@@ -146,6 +146,7 @@ static int read_all(ava1_conn_t *c, uint8_t *p, size_t n) {
             return (errno == EAGAIN || errno == EWOULDBLOCK) ? AVA1_E_TIMEOUT : AVA1_E_IO;
         }
         c->last_rx_ms = ava1_now_ms();
+        if (c->rx_count) __atomic_add_fetch(c->rx_count, (uint64_t)k, __ATOMIC_RELAXED);
         p += k;
         n -= (size_t)k;
     }
@@ -156,6 +157,13 @@ static int read_all(ava1_conn_t *c, uint8_t *p, size_t n) {
 static void broke(ava1_conn_t *c, int why, int err) {
     int none = 0;
     if (atomic_compare_exchange_strong(&c->broke_why, &none, why)) c->broke_errno = err;
+}
+
+int ava1_conn_give_up(ava1_conn_t *c) {
+    broke(c, AVA1_BROKE_NO_MEMORY, ENOMEM);
+    c->broken = 1;
+    shutdown(c->fd, SHUT_RDWR);
+    return AVA1_E_IO;
 }
 
 void ava1_conn_init(ava1_conn_t *c, int fd) {
@@ -221,17 +229,19 @@ static int send_frame_locked(ava1_conn_t *c, uint8_t type, uint8_t flags, uint32
     return rc;
 }
 
+/* The most control frames (a Ping, a Credit, a FileRetry, a JobDone) are this small and need no memory. */
+#define SMALL_FRAME 512u
+
 /* Caller holds wmu. */
 static int send_locked(ava1_conn_t *c, uint8_t type, uint8_t flags, uint32_t channel, const uint8_t *body,
                        size_t len) {
-    uint8_t *frame;
+    uint8_t small[AVA1_HEADER_LEN + SMALL_FRAME + AVA1_TAG_LEN], *frame = small;
     int rc;
     if (len + (c->keyed ? AVA1_TAG_LEN : 0) > AVA1_MAX_BODY) return AVA1_E_TOOLONG;
-    frame = malloc(AVA1_HEADER_LEN + len + AVA1_TAG_LEN);
-    if (!frame) return AVA1_E_IO;
+    if (len > SMALL_FRAME && !(frame = malloc(AVA1_HEADER_LEN + len + AVA1_TAG_LEN))) return ava1_conn_give_up(c);
     if (len) memcpy(frame + AVA1_HEADER_LEN, body, len);
     rc = send_frame_locked(c, type, flags, channel, frame, len);
-    free(frame);
+    if (frame != small) free(frame);
     return rc;
 }
 
@@ -364,7 +374,7 @@ int ava1_conn_post(ava1_conn_t *c, uint8_t type, uint8_t flags, uint32_t channel
         return AVA1_E_BUSY;
     }
     it = malloc(sizeof *it + len);
-    if (!it) return AVA1_E_IO;
+    if (!it) return ava1_conn_give_up(c);
     it->next = NULL;
     it->type = type;
     it->flags = flags;
@@ -386,7 +396,7 @@ int ava1_conn_post(ava1_conn_t *c, uint8_t type, uint8_t flags, uint32_t channel
             (void)pthread_attr_init(&attr);
             (void)pthread_attr_setstacksize(&attr, 64u * 1024u);
             (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
-            if (ava1_thread_create(&c->q_thread, &attr, q_writer, c) != 0) rc = AVA1_E_IO;
+            if (ava1_thread_create(&c->q_thread, &attr, q_writer, c) != 0) rc = ava1_conn_give_up(c);
             else c->q_started = 1;
             pthread_attr_destroy(&attr);
         }

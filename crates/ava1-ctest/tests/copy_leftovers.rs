@@ -966,3 +966,127 @@ async fn a_cancel_of_a_finished_copy_still_says_done() {
     assert_eq!(end.expect("forgotten").state, Some(1));
     assert!(same_tree(&src, &dest));
 }
+
+/// The console's program ended in the middle of a copy (a crash, a power cut), and the user starts the copy again: a new
+/// one, with an id of its own. The empty folder that held the first one's place is not somebody else's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_copy_takes_over_from_one_that_was_cut_off() {
+    let d = dir("left-cut-off");
+    let (src, dest) = (d.join("usb/g"), d.join("data/g"));
+    source(&src, 1500, 0);
+    let (me, mine) = paired_client(&d.join("peers"));
+    let mut srv = server(&d, 3000);
+    let s = connect(&srv.addr(), me.clone(), mine.clone(), "rust", calm())
+        .await
+        .unwrap();
+    assert_eq!(start(&s, [0x71; 16], &src, &dest, 0).await, 0);
+    durable_files(&s, [0x71; 16], 200).await;
+    s.close().await;
+    srv.restart_data();
+    assert!(
+        dest.exists() && part_of(&dest).exists(),
+        "it was not cut off in the middle"
+    );
+    let s = connect(&srv.addr(), me, mine, "rust", calm())
+        .await
+        .unwrap();
+    assert_eq!(start(&s, [0x72; 16], &src, &dest, 0).await, 0);
+    let st = ended(&s, [0x72; 16]).await;
+    assert_eq!(st.state, Some(1), "{:?}", st.current);
+    assert!(same_tree(&src, &dest));
+    assert!(!part_of(&dest).exists());
+    assert_eq!(job_dirs(&d), 1, "the first copy's record is gone");
+    // A folder that somebody really has there is still in the way, an empty one too.
+    std::fs::create_dir_all(d.join("data/theirs")).unwrap();
+    assert_eq!(
+        start(&s, [0x73; 16], &src, &d.join("data/theirs"), 0).await,
+        gen::ERR_EXISTS
+    );
+    assert_eq!(start(&s, [0x74; 16], &src, &dest, 0).await, gen::ERR_EXISTS);
+    assert!(same_tree(&src, &dest));
+}
+
+/// An unfinished upload into a folder that was there leaves part files between the user's own. Its journal is the only
+/// thing that knows them: whoever removes it removes them first, or leaves both.
+#[tokio::test(flavor = "multi_thread")]
+async fn part_files_never_outlive_their_journal() {
+    if root_user() {
+        return; // a folder without write permission does not stop root
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let d = dir("left-parts");
+    let (src, dest) = (d.join("pc/g"), d.join("data/g"));
+    source(&src, 3, 2);
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("mine.txt"), b"mine").unwrap();
+    let (me, mine) = paired_client(&d.join("peers"));
+    let mut srv = server(&d, 0);
+    let upload = |addr: String, job: u8| {
+        let (me, mine, src, dest) = (me.clone(), mine.clone(), src.clone(), dest.clone());
+        async move {
+            let s = connect(&addr, me, mine, "rust", calm()).await.unwrap();
+            let source = ava1::source::LocalSource::new(src);
+            let m = ava1::manifest::walk(&source, &|_: &str| false).unwrap();
+            let mut o = ava1::send::SendOptions::upload(dest.to_str().unwrap());
+            o.bandwidth_cap = Some(20 << 20);
+            let (cancel, progress) = (o.cancel.clone(), o.progress.clone());
+            tokio::spawn(async move {
+                while progress
+                    .bytes_durable
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    < BIG / 3
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            let mut link = s.job([job; 16]);
+            let r = ava1::send::send_job(&mut link, Arc::new(m), Arc::new(source), o).await;
+            assert!(matches!(r, Err(ava1::send::SendError::Cancelled)), "{r:?}");
+            s
+        }
+    };
+    let parts = || {
+        std::fs::read_dir(&dest)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".ava-part")
+            })
+            .count()
+    };
+    let mode =
+        |m: u32| std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(m)).unwrap();
+    // Discarded while the part files cannot be removed: it says so, and the next try finds them.
+    let s = upload(srv.addr(), 0x75).await;
+    assert!(parts() > 0);
+    srv.restart_data();
+    drop(s);
+    let s = connect(&srv.addr(), me.clone(), mine.clone(), "rust", calm())
+        .await
+        .unwrap();
+    mode(0o555);
+    let (code, why) = rpc(&s, gen::METHOD_JOB_DISCARD, [0x75; 16]).await;
+    mode(0o755);
+    assert_eq!(code, gen::ERR_IO, "{}", String::from_utf8_lossy(&why));
+    assert!(parts() > 0 && job_dirs(&d) == 1);
+    assert_eq!(rpc(&s, gen::METHOD_JOB_DISCARD, [0x75; 16]).await.0, 0);
+    assert_eq!((parts(), job_dirs(&d)), (0, 0));
+    s.close().await;
+    // Nobody came back to it: housekeeping removes both, too.
+    let s = upload(srv.addr(), 0x76).await;
+    assert!(parts() > 0);
+    s.close().await;
+    drop(srv);
+    let jobs = d.join("jobs");
+    mode(0o555);
+    assert_eq!(jobs_gc(&jobs, 40 * 86400, 7 * 86400), 0);
+    mode(0o755);
+    assert!(parts() > 0 && job_dirs(&d) == 1);
+    assert_eq!(jobs_gc(&jobs, 40 * 86400, 7 * 86400), 1);
+    assert_eq!((parts(), job_dirs(&d)), (0, 0));
+    assert_eq!(std::fs::read(dest.join("mine.txt")).unwrap(), b"mine");
+}

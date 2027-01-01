@@ -215,12 +215,26 @@ async fn a_source_changed_during_a_stop_is_never_spliced() {
             });
         }
         let mut l = s.job([6; 16]);
+        let pg = o.progress.clone();
         let r = send_job(&mut l, Arc::new(m), Arc::new(src), o).await;
+        let durable = pg.bytes_durable.load(Ordering::Relaxed) >> 20;
+        eprintln!(
+            "run {run}: {:?}, {durable} MiB durable",
+            r.as_ref().map(|r| r.status)
+        );
         assert_eq!(r.is_ok_and(|r| r.status == 0), run == 1);
         drop(l);
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    assert!(std::fs::read(d.join("share/in/z")).unwrap() == b);
+    let got = std::fs::read(d.join("share/in/z")).unwrap();
+    let (got, b) = (got.chunks(1 << 20), b.chunks(1 << 20));
+    let wrong: Vec<_> = got
+        .zip(b)
+        .enumerate()
+        .filter(|(_, (x, y))| x != y)
+        .map(|(i, _)| i)
+        .collect();
+    assert!(wrong.is_empty(), "MiB {wrong:?} are not the new source's");
 }
 
 #[tokio::test(flavor = "multi_thread")]

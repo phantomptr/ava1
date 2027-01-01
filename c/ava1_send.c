@@ -66,7 +66,7 @@ static int src_path(const ava1_reader_t *r, uint32_t id, char *out, size_t cap) 
     return snprintf(out, cap, "%s/%s", r->src_root, ava1_mstore_path(&r->j->m, id)) >= (int)cap ? -1 : 0;
 }
 
-static int pread_all(int fd, uint8_t *p, size_t n, uint64_t off) {
+int ava1_pread_all(int fd, uint8_t *p, size_t n, uint64_t off) {
     while (n) {
         ssize_t k = pread(fd, p, n, (off_t)off);
         if (k < 0 && errno == EINTR) continue;
@@ -78,6 +78,14 @@ static int pread_all(int fd, uint8_t *p, size_t n, uint64_t off) {
     return 0;
 }
 
+void ava1_read_failed(const ava1_reader_t *r, char *out, size_t cap) {
+    const char *p = r->at && !r->single ? ava1_mstore_path(&r->j->m, r->at - 1) : NULL;
+    const size_t l = p ? strlen(p) : 0;
+    if (!l) snprintf(out, cap, "reading the source failed");
+    else if (l > 56) snprintf(out, cap, "reading the source failed at ...%s", p + l - 56);
+    else snprintf(out, cap, "reading the source failed at %s", p);
+}
+
 typedef ava1_stamp_t stamp_t;
 
 static int stamp_of(int fd, stamp_t *s) {
@@ -85,6 +93,15 @@ static int stamp_of(int fd, stamp_t *s) {
     memset(&st, 0, sizeof st); /* a platform may leave out what it does not know */
     if (fstat(fd, &st) != 0) return -1;
     s->size = (int64_t)st.st_size;
+    s->dev = (uint64_t)st.st_dev;
+    s->ino = (uint64_t)st.st_ino;
+#ifdef __APPLE__
+    s->csec = (int64_t)st.st_ctimespec.tv_sec;
+    s->cnsec = (int64_t)st.st_ctimespec.tv_nsec;
+#else
+    s->csec = (int64_t)st.st_ctim.tv_sec;
+    s->cnsec = (int64_t)st.st_ctim.tv_nsec;
+#endif
 #ifdef __APPLE__
     s->sec = (int64_t)st.st_mtimespec.tv_sec;
     s->nsec = (int64_t)st.st_mtimespec.tv_nsec;
@@ -113,12 +130,12 @@ static void test_read_gap(void) {
  * version of it; *changed is set when it never held still. */
 #define SMALL_TRIES 4
 static int read_small(int fd, uint8_t *buf, size_t size, int *changed) {
-    stamp_t was = { 0, 0, 0 };
+    stamp_t was = { .size = 0 };
     int i, rc;
     *changed = 0;
     for (i = 0; i < SMALL_TRIES; i++) {
         int known = stamp_of(fd, &was) == 0;
-        if ((rc = pread_all(fd, buf, size, 0)) != 0) return rc;
+        if ((rc = ava1_pread_all(fd, buf, size, 0)) != 0) return rc;
         __atomic_add_fetch(&ava1_send_test_small_reads, 1, __ATOMIC_SEQ_CST);
         test_read_gap();
         if (!known || stamp_same(fd, &was)) return 0;
@@ -211,7 +228,9 @@ static void root_of(uint8_t (*cvs)[32], uint64_t n, uint8_t root[32]) {
  * A file's root needs the hash of every group, also of those an earlier session has sent. Read again on every
  * reconnect, a link that is cut more often than that takes would never send another byte. So the hashes of the
  * files read last are kept, each with the version of the file it was read of: what a file is, is told by its path
- * and stamp. A wrong one costs one more sending of the file, never a wrong file: the receiver compares the root. */
+ * and stamp. Taken for a version it is not, it would hide that the file was replaced: what the receiver has of the old one
+ * and these hashes agree. So the change time and the file's number count too, which no program sets back; and as some
+ * drives have neither (exFAT), a few of the blocks are read again before the rest is believed (still_same). */
 #define KEEP_FILES 8u
 #define KEEP_BYTES (8u << 20) /* 32 bytes for each MiB of a file: 256 GiB of files */
 #define KEEP_GROUPS_MIN 8u    /* a smaller file is read again sooner than looked up */
@@ -223,6 +242,7 @@ static struct {
         char *path; /* NULL: free */
         stamp_t was;
         uint64_t n, used;
+        uint32_t cut; /* check_due */
         uint8_t (*cvs)[32]; /* all zero: not known */
     } e[KEEP_FILES];
 } K = { .mu = PTHREAD_MUTEX_INITIALIZER };
@@ -243,7 +263,7 @@ void ava1_send_forget_hashes(void) {
 }
 
 static void hashes_save(const char *path, const stamp_t *was, uint8_t (*cvs)[32], uint64_t n) {
-    uint32_t i, at = 0;
+    uint32_t i, at = 0, cut = 0;
     uint64_t sum;
     char *p;
     uint8_t(*c)[32];
@@ -258,7 +278,10 @@ static void hashes_save(const char *path, const stamp_t *was, uint8_t (*cvs)[32]
     memcpy(c, cvs, (size_t)n * 32u);
     pthread_mutex_lock(&K.mu);
     for (i = 0; i < KEEP_FILES; i++)
-        if (K.e[i].path && strcmp(K.e[i].path, path) == 0) keep_drop_locked(i);
+        if (K.e[i].path && strcmp(K.e[i].path, path) == 0) {
+            cut = K.e[i].cut;
+            keep_drop_locked(i);
+        }
     for (;;) { /* the one used longest ago goes while there is no room */
         for (i = 0, at = 0, sum = 0; i < KEEP_FILES; i++) {
             sum += K.e[i].n * 32u;
@@ -273,6 +296,7 @@ static void hashes_save(const char *path, const stamp_t *was, uint8_t (*cvs)[32]
     K.e[i].was = *was;
     K.e[i].n = n;
     K.e[i].cvs = c;
+    K.e[i].cut = cut;
     K.e[i].used = ++K.clock;
     pthread_mutex_unlock(&K.mu);
 }
@@ -283,11 +307,50 @@ static void hashes_load(const char *path, const stamp_t *is, uint8_t (*cvs)[32],
     pthread_mutex_lock(&K.mu);
     for (i = 0; i < KEEP_FILES; i++)
         if (K.e[i].path && K.e[i].n == n && K.e[i].was.size == is->size && K.e[i].was.sec == is->sec &&
-            K.e[i].was.nsec == is->nsec && strcmp(K.e[i].path, path) == 0) {
+            K.e[i].was.nsec == is->nsec && K.e[i].was.csec == is->csec && K.e[i].was.cnsec == is->cnsec &&
+            K.e[i].was.ino == is->ino && K.e[i].was.dev == is->dev && strcmp(K.e[i].path, path) == 0) {
             memcpy(cvs, K.e[i].cvs, (size_t)n * 32u);
             K.e[i].used = ++K.clock;
         }
     pthread_mutex_unlock(&K.mu);
+}
+
+/* A file without a date (the saves of a Switch) does not tell its versions apart. Its hashes are kept all the same, or a link that
+ * is cut more often than the file takes would never get it: more of it is looked at again, and check_believed reads the rest. */
+static int dateless(const stamp_t *was) { return !was->sec && !was->nsec && !was->csec; }
+
+/* Whether the file still has the bytes its kept hashes are of: `looks` of the known blocks, the first and the last among them. */
+static int still_same(int fd, uint64_t size, const uint8_t (*cvs)[32], const uint8_t *had, uint64_t n, uint8_t *buf, uint32_t looks) {
+    uint64_t g, known = 0, k = 0;
+    uint32_t i = 0;
+    for (g = 0; g < n; g++) known += had[g] != 0;
+    if (looks > known) looks = (uint32_t)known;
+    for (g = 0; g < n && i < looks; g++) {
+        const uint64_t at = g * AVA1_GROUP_LEN, len = size - at < AVA1_GROUP_LEN ? size - at : AVA1_GROUP_LEN;
+        uint8_t cv[1][32];
+        if (!had[g] || k++ != (looks > 1 ? (known - 1) * i / (looks - 1) : 0)) continue;
+        i++;
+        if (ava1_pread_all(fd, buf, (size_t)len, at) != 0) return 0;
+        hash_groups(size, at, buf, (size_t)len, cv);
+        if (memcmp(cv[0], cvs[g], 32) != 0) return 0;
+    }
+    return 1;
+}
+
+#define CHECKS_CUT 2u /* a check that was cut off so often is not begun again */
+
+/* Whether the whole check of a file without a date is to be made (1), which counts as cut off until `over`. */
+static int check_due(const char *path, int over) {
+    uint32_t i;
+    int due = 1;
+    pthread_mutex_lock(&K.mu);
+    for (i = 0; i < KEEP_FILES; i++)
+        if (K.e[i].path && strcmp(K.e[i].path, path) == 0) {
+            if (over) K.e[i].cut = 0;
+            else if ((due = K.e[i].cut < CHECKS_CUT)) K.e[i].cut++;
+        }
+    pthread_mutex_unlock(&K.mu);
+    return due;
 }
 
 /* Where a pass over a large file stands: pieces of groups with the same "send" state (a durable range is not
@@ -365,7 +428,7 @@ static void *ahead_main(void *arg) {
         }
         p = &a->p[(a->head + a->n) % a->cap];
         pthread_mutex_unlock(&a->mu);
-        rc = pread_all(a->fd, p->buf, len, off);
+        rc = ava1_pread_all(a->fd, p->buf, len, off);
         p->off = off;
         p->len = len;
         p->send = send;
@@ -453,6 +516,25 @@ static int start_is_older(const ava1_reader_t *r, uint32_t id, const char *path)
     return dur && dur->n && stat(path, &st) == 0 && (uint64_t)st.st_mtime != r->j->m.e[id].mtime;
 }
 
+/* All of a file without a date has gone out, in part in earlier sessions: what was only believed since is read again, so that the
+ * root says what the file is now. Else the receiver would have the beginning of one version and the end of another. 0 or -errno. */
+static int check_believed(ava1_reader_t *r, int fd, const char *path, uint64_t size, uint8_t (*cvs)[32], const uint8_t *had, uint64_t n, uint8_t *buf) {
+    uint64_t g;
+    int rc = 0;
+    for (g = 0; g < n && !had[g]; g++) {}
+    if (g == n || !check_due(path, 0)) return 0;
+    for (; g < n && rc == 0 && !*r->stop; g++) {
+        const uint64_t at = g * AVA1_GROUP_LEN, len = size - at < AVA1_GROUP_LEN ? size - at : AVA1_GROUP_LEN;
+        if (!had[g]) continue;
+        if (r->again && (rc = r->again(r)) != 0) break;
+        if ((rc = ava1_pread_all(fd, buf, (size_t)len, at)) != 0) break;
+        hash_groups(size, at, buf, (size_t)len, cvs + g);
+        if (r->skipped) r->skipped(r->ctx, len); /* a sign of life */
+    }
+    if (rc == 0 && !*r->stop) (void)check_due(path, 1);
+    return rc;
+}
+
 /* Reads a large file: every group's CV, the pieces the receiver lacks sent, then the root. `changed`: it is
  * known to have changed already. */
 static int read_large(ava1_reader_t *r, uint32_t id, int fd, const char *path, uint8_t *buf, int changed) {
@@ -461,7 +543,7 @@ static int read_large(ava1_reader_t *r, uint32_t id, int fd, const char *path, u
     uint8_t (*cvs)[32] = calloc((size_t)(n ? n : 1), 32u); /* all zero: not read yet */
     uint8_t root[32], *had = NULL;
     ahead_t *a;
-    stamp_t was = { 0, 0, 0 };
+    stamp_t was = { .size = 0 };
     uint64_t seen = 0; /* bytes whose hash is known */
     size_t len;
     int rc = 0, send, known = stamp_of(fd, &was) == 0;
@@ -475,6 +557,11 @@ static int read_large(ava1_reader_t *r, uint32_t id, int fd, const char *path, u
             uint64_t at = g * AVA1_GROUP_LEN, l = size - at < AVA1_GROUP_LEN ? size - at : AVA1_GROUP_LEN;
             had[g] = memcmp(cvs[g], none, 32) != 0 && ava1_rset_covers(plan.dur, at, at + l);
             if (had[g]) seen += l;
+        }
+        if (seen && !still_same(fd, size, (const uint8_t (*)[32])cvs, had, n, buf, dateless(&was) ? 8 : 3)) {
+            memset(had, 0, (size_t)n);
+            memset(cvs, 0, (size_t)n * 32u);
+            seen = 0;
         }
         if (seen && r->skipped) r->skipped(r->ctx, seen);
         plan.had = had;
@@ -497,7 +584,7 @@ static int read_large(ava1_reader_t *r, uint32_t id, int fd, const char *path, u
             send = p->send;
         } else {
             if (!plan_next(&plan, &off, &len, &send)) break;
-            if ((rc = pread_all(fd, buf, len, off)) != 0) break;
+            if ((rc = ava1_pread_all(fd, buf, len, off)) != 0) break;
         }
         hash_groups(size, off, d, len, cvs + off / AVA1_GROUP_LEN);
         if (r->keep) __atomic_add_fetch(&ava1_send_test_read_bytes, len, __ATOMIC_RELAXED);
@@ -509,10 +596,15 @@ static int read_large(ava1_reader_t *r, uint32_t id, int fd, const char *path, u
         test_read_gap();
     }
     ahead_end(a);
+    if (rc == 0 && !*r->stop && had && dateless(&was)) {
+        hashes_save(path, &was, cvs, n); /* should this be cut off, too */
+        rc = check_believed(r, fd, path, size, cvs, had, n, buf);
+    }
     free(had);
     r->cur_cvs = NULL;
     if (known && !changed) changed = !stamp_same(fd, &was);
     if (r->keep && known && !changed) hashes_save(path, &was, cvs, n);
+    if (known && (uint64_t)was.size > size) changed = 1; /* longer than it was listed: it arrives cut off */
     if (rc == 0 && !*r->stop) {
         if (seen != size) rc = -EIO; /* never a root over CVs that were not computed */
         else {
@@ -546,6 +638,7 @@ int ava1_read_files(ava1_reader_t *r, const uint32_t *ids, uint32_t count) {
         uint32_t id = ids ? ids[i] : i;
         const ava1_ment_t *e = &r->j->m.e[id];
         int fd;
+        r->at = id + 1;
         /* A slow drive takes seconds to fill a bundle with tiny files: on a link that is cut sooner none would ever
          * go out (SPEC.md §12.10). (Only over the wire: a local copy has no link.) */
         if (r->again && recs.len && now_us() - first_us >= BUNDLE_WAIT_US && (rc = flush_bundle(r, &recs)) != 0) break;
@@ -555,6 +648,7 @@ int ava1_read_files(ava1_reader_t *r, const uint32_t *ids, uint32_t count) {
             rc = -ENAMETOOLONG;
             break;
         }
+        if (r->reads) r->reads(r->ctx, id, path);
         fd = ava1_open_read_safe(path, ava1_data_cfg()->refuse_link);
         if (fd < 0) {
             rc = fd;
@@ -562,12 +656,14 @@ int ava1_read_files(ava1_reader_t *r, const uint32_t *ids, uint32_t count) {
         }
         if (e->size < r->cutoff) {
             ava1_bundle_record_t br;
-            int changed;
+            stamp_t is;
+            int changed, longer = r->changed && stamp_of(fd, &is) == 0 && (uint64_t)is.size > e->size;
             if ((rc = read_small(fd, buf, (size_t)e->size, &changed)) == 0) {
-                if (changed && r->changed) r->changed(r->ctx, id);
+                if ((changed || longer) && r->changed) r->changed(r->ctx, id);
                 memset(&br, 0, sizeof br);
                 br.file_id = id;
                 ava1_b3_hash(buf, (size_t)e->size, br.root);
+                if (ava1_send_test_damage) ava1_send_test_damage(id, 0, buf, (size_t)e->size);
                 br.data = buf;
                 br.data_len = (uint32_t)e->size;
                 if (recs.len + e->size + 64 > r->bundle) rc = flush_bundle(r, &recs);
@@ -655,6 +751,7 @@ typedef struct {
     kept_t *kept;
     int unkept; /* no memory for some file's hashes: a range of a file without them is served as the whole file */
     pthread_t reader;
+    ava1_reader_t *rd; /* that thread's own */
     int reader_started;
     pthread_t writer[AVA1_MAX_LANES + 1];
     int writer_up[AVA1_MAX_LANES + 1];      /* 0 down, 1 running, 2 start requested */
@@ -666,13 +763,20 @@ typedef struct {
     pthread_mutex_t pump_mu; /* serialises the tick's and the map's thread starts and page emission */
     /* Under mu: every file was read once; nothing of it is on the way; the receiver has all files for good. */
     int first_pass, arrived, over;
+    int in_order; /* JF_ORDERED */
     ava1_bits_t got; /* files the receiver has for good, and how many */
     uint32_t got_n;
     uint64_t t_open, walk_us, t_first_send, t_last_send, reader_end, reader_wait_us;
     uint64_t send_us, idle_us, sent_frames, sent_bytes;
     uint64_t skipped, skip_told_us; /* reader thread only: bytes read past, when that was last sent */
     uint32_t changed_n;             /* reader thread only: files that changed while they were read */
+    uint64_t heard_ms;              /* when the receiver last said anything about the job (atomic) */
 } snd_t;
+
+/* SPEC.md §11.7: a receiver that says nothing about the job for so long does not run it any more, though its connection
+ * lives: its application has dropped it. The job would hold its files and its place for as long as the session lasts. Before
+ * its map it may be reading what it has, and versions up to 1.0.35 say nothing meanwhile. */
+uint32_t ava1_send_silent_ms = 600000, ava1_send_silent_first_ms = 3600000;
 
 static snd_t *S_(ava1_job_t *j) { return (snd_t *)j->role; }
 
@@ -776,6 +880,16 @@ static void requeue_front(snd_t *s, sframe_t *f) {
 }
 
 /* `front`: before everything queued (an ordered receiver holds what comes after it). */
+/* Caller holds mu. Something an ordered receiver asked for again waits to be read: a range, or a small file. */
+static int again_waits_locked(const ava1_job_t *j, const snd_t *s) {
+    uint32_t i;
+    if (!s->rd || !(j->flags & AVA1_JF_ORDERED)) return 0;
+    for (i = 0; i < s->retry_n && j->m.e[s->retry[i]].size >= s->rd->cutoff; i++) {}
+    return s->again_n || i < s->retry_n;
+}
+
+static int read_again(ava1_reader_t *r);
+
 static int put_frame_at(void *ctx, uint8_t type, uint8_t *msg, size_t len, int front) {
     ava1_job_t *j = ctx;
     snd_t *s = S_(j);
@@ -788,12 +902,28 @@ static int put_frame_at(void *ctx, uint8_t type, uint8_t *msg, size_t len, int f
     f->len = len;
     f->type = type;
     pthread_mutex_lock(&j->mu);
-    if (s->queued >= cfg_ahead()) {
+    /* An ordered receiver holds all that comes after what it asked for again: the queue may not move before that has gone,
+     * so it waits for no room, and this thread, which reads it, looks for it while it waits with something else. */
+    const uint64_t most = cfg_ahead() + (front && (j->flags & AVA1_JF_ORDERED) ? cfg_window() : 0);
+    if (s->queued >= most) {
         uint64_t w0 = now_us();
-        while (s->queued >= cfg_ahead() && !s->stop && !j->stopping) pthread_cond_wait(&j->cv, &j->mu);
+        while (s->queued >= most && !s->stop && !j->stopping && !j->finished) {
+            int rc;
+            if (front || !again_waits_locked(j, s)) {
+                pthread_cond_wait(&j->cv, &j->mu);
+                continue;
+            }
+            pthread_mutex_unlock(&j->mu);
+            if ((rc = read_again(s->rd)) != 0) {
+                free(msg);
+                free(f);
+                return rc;
+            }
+            pthread_mutex_lock(&j->mu);
+        }
         s->reader_wait_us += now_us() - w0;
     }
-    if (s->stop || j->stopping) { /* the job is ending: the read-ahead bound holds to the end */
+    if (s->stop || j->stopping || j->finished) { /* the job is ending: the read-ahead bound holds to the end */
         pthread_mutex_unlock(&j->mu);
         free(msg);
         free(f);
@@ -837,7 +967,7 @@ static int send_again(ava1_job_t *j, const again_t *a, int fd, uint8_t (*cvs)[32
     int rc = buf && now ? 0 : -ENOMEM;
     for (at = a->off; rc == 0 && at < end; at += len) {
         len = end - at < chunk ? (size_t)(end - at) : chunk;
-        if ((rc = pread_all(fd, buf, len, at)) != 0) break;
+        if ((rc = ava1_pread_all(fd, buf, len, at)) != 0) break;
         hash_groups(size, at, buf, len, now);
         n = (len + AVA1_GROUP_LEN - 1) / AVA1_GROUP_LEN * 32u;
         if (memcmp(cvs[at / AVA1_GROUP_LEN], now, n) != 0) {
@@ -857,12 +987,79 @@ static int send_again(ava1_job_t *j, const again_t *a, int fd, uint8_t (*cvs)[32
     return rc;
 }
 
+/* Small files an ordered receiver asked for again, read now and sent before all that is queued: it holds everything
+ * after them, and gives up when that gets too much. */
+static int again_small(ava1_reader_t *r) {
+    ava1_job_t *j = r->j;
+    snd_t *s = S_(j);
+    int rc = 0;
+    const uint32_t at = r->at;
+    if (!(j->flags & AVA1_JF_ORDERED)) return 0;
+    while (rc == 0) {
+        uint32_t i, id = 0;
+        ava1_bundle_record_t br;
+        ava1_bundle_t b;
+        ava1_w_t recs, w;
+        uint8_t *buf, *rb, *msg;
+        size_t n;
+        int fd, changed = 0;
+        char path[AVA1_MAX_PATH + 600];
+        pthread_mutex_lock(&j->mu);
+        for (i = 0; i < s->retry_n && j->m.e[s->retry[i]].size >= r->cutoff; i++) {}
+        if (i < s->retry_n) {
+            id = s->retry[i];
+            memmove(s->retry + i, s->retry + i + 1, (s->retry_n - i - 1) * sizeof *s->retry);
+            ava1_bits_clear(&s->retry_set, id);
+            if (!--s->retry_n) {
+                free(s->retry);
+                s->retry = NULL;
+            }
+        } else i = UINT32_MAX;
+        pthread_mutex_unlock(&j->mu);
+        if (i == UINT32_MAX) {
+            r->at = at;
+            return 0;
+        }
+        if (j->m.e[id].kind != AVA1_ENTRY_FILE) continue;
+        r->at = id + 1;
+        n = (size_t)j->m.e[id].size;
+        if (src_path(r, id, path, sizeof path) != 0) return -ENAMETOOLONG;
+        if ((fd = ava1_open_read_safe(path, ava1_data_cfg()->refuse_link)) < 0) return fd;
+        buf = malloc(n ? n : 1);
+        rb = malloc(n + 128);
+        msg = malloc(n + 256);
+        rc = buf && rb && msg ? read_small(fd, buf, n, &changed) : -ENOMEM;
+        close(fd);
+        if (rc == 0) {
+            if (changed && r->changed) r->changed(r->ctx, id);
+            memset(&br, 0, sizeof br);
+            br.file_id = id;
+            ava1_b3_hash(buf, n, br.root);
+            br.data = buf;
+            br.data_len = (uint32_t)n;
+            ava1_w_init(&recs, rb, n + 128);
+            memset(&b, 0, sizeof b);
+            memcpy(b.job_id, j->id, 16);
+            ava1_w_init(&w, msg, n + 256);
+            if (ava1_bundle_record_append(&recs, &br) != 0) rc = -EIO;
+            b.records = rb;
+            b.records_len = (uint32_t)recs.len;
+            if (rc == 0 && ava1_bundle_encode(&b, &w) != 0) rc = -EIO;
+        }
+        free(buf);
+        free(rb);
+        if (rc == 0) rc = put_frame_at(j, AVA1_TYPE_BUNDLE, msg, w.len, 1);
+        else free(msg);
+    }
+    return rc;
+}
+
 /* The reader's `again`: the ranges asked for since. A file read to its end gets its root sent again (the source may
  * have been what gave other bytes the first time); the one being read sends its root when it is through. */
 static int read_again(ava1_reader_t *r) {
     ava1_job_t *j = r->j;
     snd_t *s = S_(j);
-    int rc = 0;
+    int rc = again_small(r);
     while (rc == 0) {
         again_t a;
         kept_t *k = NULL;
@@ -870,7 +1067,7 @@ static int read_again(ava1_reader_t *r) {
         char path[AVA1_MAX_PATH + 600];
         uint8_t root[32];
         pthread_mutex_lock(&j->mu);
-        if (!s->again_n || s->stop || j->stopping) {
+        if (!s->again_n || s->stop || j->stopping || j->finished) {
             pthread_mutex_unlock(&j->mu);
             return 0;
         }
@@ -895,6 +1092,7 @@ static int read_again(ava1_reader_t *r) {
             close(fd);
         }
         if (rc) {
+            r->at = a.id + 1;
             kept_free(k);
             break;
         }
@@ -985,6 +1183,7 @@ static int got_locked(ava1_job_t *j, snd_t *s, uint32_t first, uint32_t count) {
 }
 
 static void *reader_main(void *arg) {
+    char what[96];
     ava1_job_t *j = arg;
     snd_t *s = S_(j);
     const ava1_data_cfg_t *cfg = ava1_data_cfg();
@@ -1010,6 +1209,7 @@ static void *reader_main(void *arg) {
     r.cvs = 1;
     r.again = read_again;
     r.keep = keep_hashes;
+    s->rd = &r; /* only this thread looks at it */
     rc = ava1_read_files(&r, NULL, 0);
     s->reader_end = now_us();
     if (rc == 0 && !s->stop && !j->stopping) {
@@ -1026,8 +1226,8 @@ static void *reader_main(void *arg) {
         pthread_mutex_lock(&j->mu);
         /* The end of the job is looked for under the lock, right before each wait: seen before it, one that comes in
          * between would wake nobody, and whoever joins this thread (role_free) would wait for good. */
-        while (!s->stop && !j->stopping && !s->again_n && !retry_take_locked(s, &ids, &n)) pthread_cond_wait(&j->cv, &j->mu);
-        ended = s->stop || j->stopping;
+        while (!s->stop && !j->stopping && !j->finished && !s->again_n && !retry_take_locked(s, &ids, &n)) pthread_cond_wait(&j->cv, &j->mu);
+        ended = s->stop || j->stopping || j->finished;
         pthread_mutex_unlock(&j->mu);
         if (!ids) {
             if (ended) break;
@@ -1041,7 +1241,8 @@ static void *reader_main(void *arg) {
     }
     if (rc != 0 && rc != -ECANCELED) {
         ava1_send_over(j->id); /* the source is not as it was listed */
-        ava1_apply_fail(j, AVA1_ERR_IO, "reading the source failed", -rc, 0);
+        ava1_read_failed(&r, what, sizeof what);
+        ava1_apply_fail(j, AVA1_ERR_IO, what, -rc, 0);
     }
     return NULL;
 }
@@ -1088,11 +1289,13 @@ static uint32_t next_frame_seq(void) {
 
 static sframe_t *pick_locked(snd_t *s, uint16_t lane) {
     sframe_t **pp, *f = NULL, *prev = NULL;
-    for (pp = &s->ready; *pp; prev = *pp, pp = &(*pp)->next)
+    for (pp = &s->ready; *pp; prev = *pp, pp = &(*pp)->next) {
         if ((*pp)->len <= s->credit) {
             f = *pp;
             break;
         }
+        if (s->in_order) break; /* what comes behind it would fill the window, and wait there for it */
+    }
     if (!f) return NULL;
     *pp = f->next;
     if (s->ready_tail == f) s->ready_tail = prev;
@@ -1196,7 +1399,7 @@ static void *writer_main(void *arg) {
         int rc, k;
         uint64_t w0, t1;
         w0 = now_us();
-        while (!s->stop && !j->stopping && s->writer_up[lane] == 1 && s->gen[lane] == c.gen &&
+        while (!s->stop && !j->stopping && !j->finished && s->writer_up[lane] == 1 && s->gen[lane] == c.gen &&
                !(f = pick_locked(s, lane)))
             pthread_cond_wait(&j->cv, &j->mu);
         s->idle_us += now_us() - w0;
@@ -1281,12 +1484,17 @@ static void lane_change(ava1_job_t *j, uint16_t lane, int up) {
     pthread_mutex_unlock(&j->mu);
 }
 
+static int attached_now(ava1_job_t *j);
 static void emit_page_or_end(ava1_job_t *j) {
     snd_t *s = S_(j);
     uint8_t *out = malloc(64u * 1024u);
     size_t len;
     if (!out) return;
     while (s->next_page < j->m.n) {
+        if (s->stop || j->stopping || j->finished || !attached_now(j)) { /* cancelled: a new run must not read the rest */
+            free(out);
+            return;
+        }
         if (ava1_mstore_page(&j->m, j->id, &s->next_page, out, 64u * 1024u, &len) == 0)
             ava1_job_emit(j, AVA1_TYPE_MANIFEST_PAGE, 0, out, len);
         else break; /* transient (no memory): retried next tick, not a tight spin */
@@ -1299,6 +1507,9 @@ static void emit_page_or_end(ava1_job_t *j) {
         e.files = j->m.files;
         e.bytes = j->m.bytes;
         ava1_mstore_hash(&j->m, e.manifest_hash);
+        /* What an earlier run of this job still has on the lanes was numbered before (SPEC.md §12.3). */
+        e.has_first_seq = 1;
+        e.first_seq = __atomic_load_n(&g_frame_seq, __ATOMIC_RELAXED) + 1u;
         ava1_w_init(&w, out, 64u * 1024u);
         if (ava1_manifest_end_encode(&e, &w) == 0) ava1_job_emit(j, AVA1_TYPE_MANIFEST_END, 0, out, w.len);
         s->pages_done = 1;
@@ -1345,10 +1556,11 @@ static void start_threads(ava1_job_t *j, int may_join) {
     pthread_mutex_unlock(&j->mu);
 }
 
+/* Its session is there, and has been told that the job is open: what comes before that answer, who reads it takes for an earlier run's. */
 static int attached_now(ava1_job_t *j) {
     int attached;
     pthread_mutex_lock(&j->cmu);
-    attached = j->attached;
+    attached = j->attached && j->att_granted;
     pthread_mutex_unlock(&j->cmu);
     return attached;
 }
@@ -1359,6 +1571,15 @@ static void on_tick(ava1_job_t *j) {
     /* C2: nothing may be emitted before the data layer attaches the job — net_emit would
      * drop the pages while next_page advanced, and the manifest would be lost. */
     if (!attached_now(j)) return;
+    {
+        const uint64_t heard = __atomic_load_n(&s->heard_ms, __ATOMIC_RELAXED), now = ava1_mono_ms();
+        const uint64_t most = __atomic_load_n(s->have_map ? &ava1_send_silent_ms : &ava1_send_silent_first_ms, __ATOMIC_RELAXED);
+        const uint64_t since = heard > j->att_ms ? heard : j->att_ms;
+        if (!j->finished && now > since + most) {
+            ava1_data_fail_soon(j, AVA1_ERR_STALLED, "the receiver says nothing about the job although it is connected");
+            return;
+        }
+    }
     pthread_mutex_lock(&j->mu);
     if (s->held) lost = give_up_lost_locked(s, ava1_mono_ms());
     if (lost) pthread_cond_broadcast(&j->cv); /* a writer waits for room in the window */
@@ -1498,6 +1719,7 @@ static int on_file_retry(ava1_job_t *j, snd_t *s, const ava1_file_retry_t *r) {
 
 static int on_frame(ava1_job_t *j, uint8_t type, const uint8_t *body, size_t len) {
     snd_t *s = S_(j);
+    __atomic_store_n(&s->heard_ms, ava1_mono_ms(), __ATOMIC_RELAXED);
     switch (type) {
     case AVA1_TYPE_JOB_MAP: {
         ava1_job_map_t m;
@@ -1607,7 +1829,15 @@ static int on_frame(ava1_job_t *j, uint8_t type, const uint8_t *body, size_t len
     }
     case AVA1_TYPE_JOB_DONE:
     case AVA1_TYPE_JOB_CANCEL:
-        ava1_send_over(j->id);
+        if (type == AVA1_TYPE_JOB_DONE) ava1_send_over(j->id);
+        else {
+            ava1_job_cancel_t c;
+            uint8_t from[16];
+            pthread_mutex_lock(&j->cmu);
+            memcpy(from, j->sid, 16);
+            pthread_mutex_unlock(&j->cmu);
+            if (ava1_job_cancel_decode(body, len, &c) == 0) ava1_send_cancelled(&c, from, j->owner);
+        }
         /* The peer concluded the job: stop, never answer with a JobDone of our own (C10). */
         ava1_log_job_event(type == AVA1_TYPE_JOB_DONE ? "peer-done" : "peer-cancel", j, AVA1_STATUS_OK);
         pthread_mutex_lock(&j->mu);
@@ -1735,6 +1965,9 @@ typedef struct {
     int has_sid;      /* the last session that used it (none has yet: 0) */
     uint8_t sid[16];
     int arrived;      /* all of that one's files were on the other side: see ava1_send_arrived */
+    int gone;         /* the session that began it (`by`) cancelled the download */
+    int left;         /* ... or does not run it any more */
+    uint8_t by[16];
     uint64_t seen_ms; /* when that one was last seen alive, or the listing was finished */
     ava1_mstore_t m;
 } walk_t;
@@ -1758,9 +1991,10 @@ void ava1_send_forget_walks(int all) {
     for (i = 0; i < WALKS; i++) {
         walk_t *w = &W.w[i];
         uint8_t sid[16];
-        uint64_t now = ava1_mono_ms();
+        uint64_t now;
         int ask, alive;
         pthread_mutex_lock(&W.mu);
+        now = ava1_mono_ms(); /* with the lock: one stamped since would be 2^64 ms old */
         if (w->used && w->done && (all || now - w->done_ms > ava1_send_walk_keep_ms || now - w->seen_ms > walk_again(w)))
             walk_drop_locked(w);
         ask = w->used && w->done && w->has_sid;
@@ -1782,6 +2016,19 @@ void ava1_send_over(const uint8_t id[16]) {
     pthread_mutex_unlock(&W.mu);
 }
 
+void ava1_send_cancelled(const ava1_job_cancel_t *c, const uint8_t sid[16], const uint8_t peer[32]) {
+    const int user = c->reason == AVA1_ERR_CANCELLED;
+    uint32_t i;
+    if (user) ava1_send_over(c->job_id);
+    pthread_mutex_lock(&W.mu);
+    for (i = 0; i < WALKS; i++)
+        if (W.w[i].used && !W.w[i].done && memcmp(W.w[i].id, c->job_id, 16) == 0) {
+            if (user && memcmp(W.w[i].peer, peer, 32) == 0) W.w[i].gone = 1; /* also one a lost session began: a new run must not get it */
+            else if (!user && memcmp(W.w[i].by, sid, 16) == 0) W.w[i].left = 1;
+        }
+    pthread_mutex_unlock(&W.mu);
+}
+
 void ava1_send_arrived(const uint8_t id[16]) {
     uint32_t i;
     pthread_mutex_lock(&W.mu);
@@ -1791,18 +2038,29 @@ void ava1_send_arrived(const uint8_t id[16]) {
 }
 
 typedef struct {
-    const uint8_t *sid;
+    const uint8_t *sid, *id;
     walk_t *w; /* NULL: no room to let it go on without its session */
 } walk_ctx_t;
 
 static int sid_alive(const uint8_t *sid) { return !sid || ava1_server_alive(sid); }
 
+static int open_cancelled(const uint8_t *id, const uint8_t *sid) { return sid && ava1_open_cancelled(id, sid); }
+
 static int walk_stop(void *ctx) {
     walk_ctx_t *c = ctx;
     uint32_t gap = __atomic_load_n(&ava1_send_test_walk_gap_ms, __ATOMIC_SEQ_CST);
-    int stop;
+    int stop, left = 0;
     if (gap) ava1_platform_sleep_ms(gap);
-    if (sid_alive(c->sid)) return 0;
+    if (c->w) {
+        pthread_mutex_lock(&W.mu);
+        stop = c->w->gone;
+        left = c->w->left;
+        pthread_mutex_unlock(&W.mu);
+        if (stop) return 1;
+    }
+    if (!c->sid && ava1_beginning_cancelled(c->id)) return 1; /* a send to another console */
+    if (open_cancelled(c->id, c->sid)) return 1;
+    if (!left && sid_alive(c->sid)) return 0;
     if (!c->w || !ava1_data_running()) return 1;
     pthread_mutex_lock(&W.mu);
     stop = ava1_mono_ms() - c->w->want_ms > WALK_WANT_MS;
@@ -1812,9 +2070,9 @@ static int walk_stop(void *ctx) {
 
 /* What is in the folder `root`, for the download `id` of `peer`: *m, and 0 or an error of ava1_mstore_walk_until. */
 static int walk_for(const uint8_t id[16], const uint8_t peer[32], const uint8_t *sid, const char *root, ava1_mstore_t *m) {
-    walk_ctx_t c = { .sid = sid, .w = NULL };
+    walk_ctx_t c = { .sid = sid, .id = id, .w = NULL };
     uint8_t last[16];
-    int waited = 0;
+    int waited = 0, here;
     uint64_t t0;
     uint32_t i;
     int rc, keep;
@@ -1828,10 +2086,16 @@ static int walk_for(const uint8_t id[16], const uint8_t peer[32], const uint8_t 
             waited = 1;
             pthread_mutex_unlock(&W.mu);
             if (!sid_alive(sid) || !ava1_data_running()) return AVA1_E_IO;
+            if (open_cancelled(id, sid)) return AVA1_E_CLOSED; /* the listing is the other session's, and goes on for who wants it */
             ava1_platform_sleep_ms(10);
             pthread_mutex_lock(&W.mu);
         }
-        if (!w->used || memcmp(w->id, id, 16) != 0 || memcmp(w->peer, peer, 32) != 0 || strcmp(w->root, root) != 0) break;
+        if (waited) {
+            pthread_mutex_unlock(&W.mu);
+            if (open_cancelled(id, sid)) return AVA1_E_CLOSED;
+            pthread_mutex_lock(&W.mu);
+        }
+        if (!w->used || !w->done || memcmp(w->id, id, 16) != 0 || memcmp(w->peer, peer, 32) != 0 || strcmp(w->root, root) != 0) break;
         /* Nothing was lost when its last session still lives: this is a new run. (A session whose link died without a
          * word lives on for a while. So one that has waited here takes the listing, which is newer than its open.) */
         if (w->has_sid && !waited) {
@@ -1878,17 +2142,21 @@ static int walk_for(const uint8_t id[16], const uint8_t peer[32], const uint8_t 
         memcpy(c.w->peer, peer, 32);
         snprintf(c.w->root, sizeof c.w->root, "%s", root);
         c.w->want_ms = ava1_mono_ms();
+        if (sid) memcpy(c.w->by, sid, 16);
     }
     pthread_mutex_unlock(&W.mu);
     __atomic_add_fetch(&ava1_send_test_walks, 1, __ATOMIC_SEQ_CST);
     t0 = ava1_mono_ms();
     rc = ava1_mstore_walk_until(m, root, AVA1_WALK_FOLLOW, ava1_data_cfg()->refuse_link, walk_stop, &c);
+    if (rc != 0 && open_cancelled(id, sid)) rc = AVA1_E_CLOSED;
     if (!c.w) return rc;
+    if (c.w->gone && rc != 0) rc = AVA1_E_CLOSED; /* written once, under W.mu, before the walk saw it */
     keep = rc == 0 && ava1_mono_ms() - t0 >= ava1_send_walk_slow_ms;
     pthread_mutex_lock(&W.mu);
-    if (!keep || !sid || (sid_alive(sid) && m->n * sizeof *m->e + m->arena_len > WALK_COPY_MAX)) {
+    here = !c.w->left && sid_alive(sid);
+    if (!keep || !sid || c.w->gone || (here && m->n * sizeof *m->e + m->arena_len > WALK_COPY_MAX)) {
         walk_drop_locked(c.w); /* one that waits for it lists the folder itself, or hears the same error */
-    } else if (sid_alive(sid)) {
+    } else if (here) {
         if (ava1_mstore_copy(&c.w->m, m) != 0) {
             walk_drop_locked(c.w);
         } else {
@@ -1898,7 +2166,9 @@ static int walk_for(const uint8_t id[16], const uint8_t peer[32], const uint8_t 
     } else {
         c.w->m = *m; /* for the job's next session */
         memset(m, 0, sizeof *m);
-        rc = AVA1_E_IO;
+        rc = c.w->left ? AVA1_E_CLOSED : AVA1_E_IO;
+        c.w->has_sid = 1; /* not for a new run in this one */
+        memcpy(c.w->sid, sid, 16);
     }
     if (c.w->used) {
         c.w->done = 1;
@@ -1914,9 +2184,10 @@ static int walk_for(const uint8_t id[16], const uint8_t peer[32], const uint8_t 
  * or one no session drives (as an upload moves to another device, #444): any other job under the id (an upload, a
  * copy, a send to another console, a download another session is running) is not this JobOpen's to end. */
 static int take_id(const uint8_t id[16], const uint8_t peer[32], const uint8_t *sid, ava1_job_open_ack_t *ack, char *msg,
-                   size_t cap) {
+                   size_t cap, ava1_job_t **old) {
     ava1_job_t *j;
     int rc, download, mine;
+    *old = NULL;
     if (!sid_alive(sid)) {
         ack->status = AVA1_ERR_BUSY;
         snprintf(msg, cap, "the session has ended");
@@ -1929,7 +2200,8 @@ static int take_id(const uint8_t id[16], const uint8_t peer[32], const uint8_t *
     pthread_mutex_unlock(&j->mu);
     if (download && !mine && !ava1_server_has_cap(AVA1_CAP_SHARED_JOBS)) rc = -1;
     else rc = download ? ava1_job_unlist(j, !mine) : 1;
-    ava1_job_put(j);
+    /* Taking it down waits for its reader, and a drive may take long to answer: the caller does it without g_take_mu. */
+    *old = j;
     if (rc == 1) {
         ack->status = AVA1_ERR_PROTOCOL;
         snprintf(msg, cap, "another job is running under this id");
@@ -1951,8 +2223,9 @@ ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], con
     struct stat st;
     char root[AVA1_MAX_PATH + 1];
     ava1_mstore_t m;
+    ava1_job_t *old;
     uint64_t t0, walk_us;
-    int rc;
+    int rc, waits = 0;
     memset(ack, 0, sizeof *ack);
     memcpy(ack->job_id, o->job_id, 16);
     msg[0] = 0;
@@ -1978,27 +2251,41 @@ ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], con
     }
     if (ava1_data_test_open_work_delay_ms) ava1_platform_sleep_ms(ava1_data_test_open_work_delay_ms);
     pthread_mutex_lock(&g_take_mu);
-    rc = take_id(o->job_id, peer, sid, ack, msg, cap);
+    rc = take_id(o->job_id, peer, sid, ack, msg, cap, &old);
     pthread_mutex_unlock(&g_take_mu);
+    if (old) ava1_job_put(old);
     if (rc != 0) return NULL;
+    if (open_cancelled(o->job_id, sid)) { /* while the drive woke up */
+        ack->status = AVA1_ERR_CANCELLED;
+        return NULL;
+    }
     /* Before there is a job: its id stays free for the device's next session, should this one end meanwhile. */
     memset(&m, 0, sizeof m);
     t0 = now_us();
     rc = !S_ISDIR(st.st_mode) ? ava1_mstore_single(&m, root) : walk_for(o->job_id, peer, sid, root, &m);
     walk_us = now_us() - t0;
     if (rc != 0) {
+        char why[160];
+        ava1_mstore_why(&m, root, why, sizeof why);
         ava1_mstore_free(&m);
-        ack->status = rc == AVA1_E_BADPATH ? AVA1_ERR_PATH : AVA1_ERR_IO;
-        snprintf(msg, cap, "cannot read %s", root);
+        ack->status = rc == AVA1_E_BADPATH ? AVA1_ERR_PATH : rc == AVA1_E_CLOSED ? AVA1_ERR_CANCELLED : AVA1_ERR_IO;
+        snprintf(msg, cap, "%s", why);
         return NULL;
     }
-    pthread_mutex_lock(&g_take_mu);
-    if (take_id(o->job_id, peer, sid, ack, msg, cap) != 0) {
+    for (;;) {
+        pthread_mutex_lock(&g_take_mu);
+        rc = take_id(o->job_id, peer, sid, ack, msg, cap, &old);
+        if (rc == 0 && !old && (!ava1_job_retiring(o->job_id) || ++waits > 3000 || !ava1_data_running())) break;
         pthread_mutex_unlock(&g_take_mu);
-        ava1_mstore_free(&m);
-        return NULL;
+        if (old) ava1_job_put(old);
+        else if (rc == 0) ava1_platform_sleep_ms(10); /* a cancel or the open before this one takes the last run down; take_id ends this when the session ends */
+        if (rc != 0) {
+            ava1_mstore_free(&m);
+            return NULL;
+        }
     }
     j = ava1_job_create(o->job_id, peer);
+    if (j) j->kind = AVA1_JOB_DOWNLOAD; /* before another open looks at it */
     pthread_mutex_unlock(&g_take_mu);
     if (!j) {
         ava1_mstore_free(&m);
@@ -2027,6 +2314,7 @@ ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], con
     s->t_open = t0;
     s->walk_us = walk_us;
     j->m = m;
+    s->in_order = (o->flags & AVA1_JF_ORDERED) != 0;
     s->credit = window_add(0, o->has_credit ? o->credit : (16u << 20));
     if (ava1_bits_init(&s->skip, j->m.n) != 0 || ava1_bits_init(&s->got, j->m.n) != 0 ||
         !(s->durable = calloc((size_t)j->m.n + 1, sizeof *s->durable)) ||
