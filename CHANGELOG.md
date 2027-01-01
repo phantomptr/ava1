@@ -3,6 +3,22 @@
 All notable changes to the AVA1 crates and C library. The wire format is version 1 throughout;
 see [README](README.md#versions).
 
+## 1.0.37
+
+Three faults of 1.0.36, found by the tests of PS5Upload and PS4Upload, and an older one that NS2Upload found. Update both sides,
+and use this version instead of 1.0.36.
+
+- Rust: an error that an application's own source gives (a damaged archive, for example) reaches the application unchanged
+  again. In 1.0.36 only its text was left. An error of the system still names the file, in the new `source::FileError`, which
+  has the error itself as its `cause`.
+- A download from a console whose program was closed or killed and started again within ten seconds: it could get the list of
+  files from before, miss what was new since, and call itself complete. Needs the new version on both sides.
+- Progress: after a broken connection the same part of a file could be counted twice, so that more than 100 % was saved.
+- Console: an upload that is discarded right after it was cancelled is no longer refused with "another transfer is writing to
+  the same place".
+- For applications, new since 1.0.36 but not said there: a `JobOpen` for a job that still runs on the same connection takes its
+  place. Before, it was answered "busy".
+
 ## 1.0.36
 
 Both sides were read line by line and tried with many thousands of interruptions: connections that break, drives that are

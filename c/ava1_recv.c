@@ -185,7 +185,7 @@ static int replay_one(replay_t *r, uint8_t kind, const uint8_t *body, size_t len
             memcmp(o.root, j->root, o.root_len) != 0)
             return 1;
         memcpy(j->manifest_hash, o.manifest_hash, 32);
-        if (o.has_owner) {
+        if (o.has_owner && (!j->has_jnl_owner || memcmp(j->jnl_owner, o.owner, 32) != 0)) { /* (read a second time it is the same) */
             memcpy(j->jnl_owner, o.owner, 32);
             j->has_jnl_owner = 1;
         }
@@ -627,7 +627,11 @@ static int recover_one(const uint8_t id[16], const char *dir) {
     ava1_jnl_open_t o;
     char root[AVA1_MAX_PATH + 1];
     ava1_place_t at;
-    ava1_job_t *j;
+    ava1_job_t *j = ava1_job_find(id);
+    if (j) { /* listed: a real session owns it, and may be writing that journal */
+        ava1_job_put_nowait(j);
+        return -1;
+    }
     if (ava1_jnl_peek_open(dir, buf, sizeof buf, &o) != 0 || o.kind != AVA1_JOB_UPLOAD || o.root_len >= AVA1_MAX_PATH) {
         fprintf(stderr, "[ava1] recovery: %s holds a log but no journal that can be read now; skipped\n", dir);
         return -1;
@@ -2718,8 +2722,10 @@ static uint16_t adopt(ava1_job_t *j, ava1_mstore_t *in, const uint8_t hash[32], 
         o.root = (const uint8_t *)j->root;
         o.root_len = (uint16_t)strlen(j->root);
         if (!owner_is_recovery(j->owner)) { /* job.parked lists it to this key alone (SPEC.md §7.1.2) */
+            pthread_mutex_lock(&j->mu); /* job.parked looks at it meanwhile (from_table) */
             memcpy(j->jnl_owner, j->owner, 32);
             j->has_jnl_owner = 1;
+            pthread_mutex_unlock(&j->mu);
         }
         if (j->has_jnl_owner) {
             o.has_owner = 1;

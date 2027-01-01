@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use tokio::sync::{mpsc, Notify};
 
@@ -605,9 +605,13 @@ impl JobLink {
         })
     }
 
-    /// This attempt's number, for the `JobOpen` that begins it.
+    /// This attempt's number, for the `JobOpen` that begins it. Its upper half is this start of the program's own: by it the
+    /// other side tells an attempt after a broken connection from one of a program that was started again (SPEC.md §12.10).
     pub(crate) fn begin(&mut self) -> Option<u32> {
-        static RUNS: AtomicU32 = AtomicU32::new(0);
+        static RUNS: LazyLock<AtomicU32> = LazyLock::new(|| {
+            let [a, b] = crate::keys::random_bytes().unwrap_or_default();
+            AtomicU32::new(u32::from_be_bytes([a, b, 0, 0]))
+        });
         self.run = Some(RUNS.fetch_add(1, Ordering::Relaxed));
         self.run
     }

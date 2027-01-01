@@ -23,7 +23,7 @@ use crate::governor::{self, Class, Governor, GovernorOptions, JobSummary, Mode, 
 use crate::manifest::Manifest;
 use crate::ranges::{MapSeen, Need, RangeSet};
 use crate::router::{BoxFut, ConnTx, Inbound, JobLink, LaneOpener, LaneTx};
-use crate::source::{read_full_at, FileStamp, ReadAt, Source};
+use crate::source::{at_path, read_full_at, FileStamp, ReadAt, Source};
 use crate::verify::{self, FileHasher, Outboard, GROUP};
 use crate::wire::{FrameMessage, Message, Writer};
 
@@ -1345,7 +1345,7 @@ fn spawn_readers(
                     return;
                 }
                 Err(err) => {
-                    let _ = tx.send(Read::Failed(named(&e.path, err)));
+                    let _ = tx.send(Read::Failed(at_path(&e.path, err)));
                     return;
                 }
             }
@@ -1388,11 +1388,6 @@ fn spawn_readers(
         }
     }));
     handles
-}
-
-/// An error about the source file at `path`.
-fn named(path: &str, e: std::io::Error) -> std::io::Error {
-    std::io::Error::new(e.kind(), format!("{path}: {e}"))
 }
 
 /// The thread that reads large files: file by file, piece by piece, and between two pieces the ranges the
@@ -1494,7 +1489,7 @@ impl LargeReader {
     fn read(&self, f: &mut dyn ReadAt, id: u32, off: u64, len: u64) -> std::io::Result<Vec<u8>> {
         let mut data = vec![0u8; len as usize];
         let path = self.m.entry(id).map_or("a file", |e| e.path.as_str());
-        if read_full_at(f, off, &mut data).map_err(|e| named(path, e))? as u64 != len {
+        if read_full_at(f, off, &mut data).map_err(|e| at_path(path, e))? as u64 != len {
             return Err(std::io::Error::other(format!(
                 "{path} changed while it was being sent"
             )));
@@ -1531,7 +1526,7 @@ impl LargeReader {
             id,
             f: match self.src.open(&e.path) {
                 Ok(f) => f,
-                Err(err) => return self.fail(named(&e.path, err)),
+                Err(err) => return self.fail(at_path(&e.path, err)),
             },
             hasher: FileHasher::new(e.size),
             ob: self.outboard(&e),
@@ -1740,7 +1735,7 @@ impl LargeReader {
                     id,
                     f: match self.src.open(&e.path) {
                         Ok(f) => f,
-                        Err(err) => return self.fail(named(&e.path, err)),
+                        Err(err) => return self.fail(at_path(&e.path, err)),
                     },
                     hasher,
                     ob: None, // opened only if a hash changed
@@ -2612,11 +2607,12 @@ async fn upload_data(
     let mut pending_bytes = 0usize;
     let bundle_max = sh.window.lock().unwrap().initial.max(MIN_GRANT) as usize;
     let mut retries: HashMap<u32, u32> = HashMap::new();
-    // What the counters have of each unfinished large file: taken back when it starts over.
-    let mut parts: HashMap<u32, u64> = need
+    // What the counters have of each unfinished large file: taken back when it starts over. The ranges themselves, as a
+    // receiver may name one a second time: in its map, and again when the batch of the session before is through.
+    let mut parts: HashMap<u32, RangeSet> = need
         .partial
         .iter()
-        .map(|(id, r)| (*id, r.covered()))
+        .map(|(id, r)| (*id, r.clone()))
         .collect();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2911,29 +2907,42 @@ async fn upload_data(
                                 )));
                             }
                             let mut s = sh.sched.lock().unwrap();
+                            for r in &d.ranges {
+                                // (Of a file that is done all is counted.) Whole groups only, so that their number is bounded.
+                                let size = manifest.entry(r.file_id).map_or(0, |e| e.size);
+                                let end = r.offset.saturating_add(r.len).min(size);
+                                if manifest.is_file(r.file_id)
+                                    && !durable_files.contains(&r.file_id)
+                                    && r.offset % GROUP == 0
+                                    && (end == size || end % GROUP == 0)
+                                {
+                                    let had = parts.entry(r.file_id).or_default();
+                                    let before = had.covered();
+                                    had.insert(r.offset, end);
+                                    let new = had.covered() - before;
+                                    pg.bytes_durable.fetch_add(new, Ordering::Relaxed);
+                                    s.large_durable_tick = s.large_durable_tick.saturating_add(new);
+                                    large_left = large_left.saturating_sub(new);
+                                }
+                                pg.damage.lock().unwrap().blocks_arrived(r.file_id, r.offset, r.len);
+                            }
                             for id in d.files.iter().flat_map(|r| r.first..r.first + r.count) {
                                 if durable_files.insert(id) {
-                                    parts.remove(&id);
+                                    let had = parts.remove(&id).map_or(0, |r| r.covered());
                                     let size = manifest.entry(id).map_or(0, |e| e.size);
                                     pg.damage.lock().unwrap().file_done(id);
                                     sh.again.lock().unwrap().hashers.remove(&id);
                                     pg.files_durable.fetch_add(1, Ordering::Relaxed);
+                                    let new = size.saturating_sub(had);
+                                    pg.bytes_durable.fetch_add(new, Ordering::Relaxed);
                                     if size < opts.cutoff {
-                                        pg.bytes_durable.fetch_add(size, Ordering::Relaxed);
-                                        s.small_durable_tick += size;
-                                        small_left = small_left.saturating_sub(size);
+                                        s.small_durable_tick += new;
+                                        small_left = small_left.saturating_sub(new);
+                                    } else {
+                                        s.large_durable_tick = s.large_durable_tick.saturating_add(new);
+                                        large_left = large_left.saturating_sub(new);
                                     }
                                 }
-                            }
-                            for r in &d.ranges {
-                                if manifest.is_file(r.file_id) && !durable_files.contains(&r.file_id) {
-                                    let had = parts.entry(r.file_id).or_default();
-                                    *had = had.saturating_add(r.len);
-                                }
-                                pg.bytes_durable.fetch_add(r.len, Ordering::Relaxed);
-                                s.large_durable_tick = s.large_durable_tick.saturating_add(r.len);
-                                large_left = large_left.saturating_sub(r.len);
-                                pg.damage.lock().unwrap().blocks_arrived(r.file_id, r.offset, r.len);
                             }
                         }
                         Err(e) => break Err(SendError::Protocol(e.to_string())),
@@ -3008,7 +3017,7 @@ async fn upload_data(
                             pg.unchanged(&entry.path);
                             if let Some(had) = parts.remove(&r.file_id) {
                                 // (Only this loop writes the counter.)
-                                let had = had.min(pg.bytes_durable.load(Ordering::Relaxed));
+                                let had = had.covered().min(pg.bytes_durable.load(Ordering::Relaxed));
                                 pg.bytes_durable.fetch_sub(had, Ordering::Relaxed);
                                 large_left = large_left.saturating_add(had);
                             }

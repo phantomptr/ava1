@@ -448,6 +448,18 @@ out:
 
 uint32_t ava1_parked_test_discard_delay_ms;
 
+/* The job was cancelled a moment ago and its threads are ending: until they have, its id is taken. */
+static void let_go(const uint8_t id[16]) {
+    int i;
+    for (i = 0; i < 150 && ava1_data_running(); i++) {
+        ava1_job_t *j = ava1_job_find(id);
+        const int ends = j ? j->stopping != 0 : ava1_job_retiring(id);
+        if (j) ava1_job_put_nowait(j);
+        if (!ends) return;
+        ava1_platform_sleep_ms(20);
+    }
+}
+
 int ava1_parked_discard(const uint8_t peer[32], const uint8_t *body, uint32_t len, uint8_t *out, size_t cap,
                         size_t *out_len) {
     const ava1_data_cfg_t *cfg = ava1_data_cfg();
@@ -470,6 +482,7 @@ int ava1_parked_discard(const uint8_t peer[32], const uint8_t *body, uint32_t le
         goto out;
     }
     ava1_job_dir(cfg->jobs_dir, r.job_id, dir, DIR_CAP);
+    let_go(r.job_id);
     /* Only the caller's own upload, as job.parked listed it: another key is told nothing more. */
     mine = peek_mine(dir, peer, ob, AVA1_MAX_PATH + 256, &o);
     if (mine == AVA1_JNL_LATER && (j = ava1_job_find(r.job_id)) != NULL) {
@@ -514,11 +527,12 @@ int ava1_parked_discard(const uint8_t peer[32], const uint8_t *body, uint32_t le
         *out_len = cap ? strlen((char *)out) : 0;
         goto out;
     }
+    let_go(r.job_id); /* it may have left the table just now */
     /* Its id is held while the files go, so no JobOpen (nor recovery) starts on the same directory. So is its destination: a
      * new upload there would lose its own empty <root> to the rmdir, and one that is running its whole .ava-part. */
     if (!(hold = ava1_data_hold(r.job_id, root, (o.staged & 1) && !(o.flags & AVA1_JF_SINGLE_FILE)))) {
         rc = AVA1_ERR_BUSY;
-        if (cap) snprintf((char *)out, cap, "%s", "another transfer is writing to the same place; try again when it has ended");
+        if (cap) snprintf((char *)out, cap, "%s", ava1_job_retiring(r.job_id) ? "the upload is still closing; try again" : "another transfer is writing to the same place; try again when it has ended");
         *out_len = cap ? strlen((char *)out) : 0;
         goto out;
     }

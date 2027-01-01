@@ -20,7 +20,7 @@ use ava1::router::{Inbound, JobHost, JobLink};
 use ava1::send::{send_job, serve_download, SendError, SendOptions, SendReport};
 use ava1::server::{serve, ServerCtx, MAX_SESSIONS};
 use ava1::session::{connect, Session, Timing};
-use ava1::source::{FileStamp, LocalSource, ReadAt, Source, SourceMeta};
+use ava1::source::{FileError, FileStamp, LocalSource, ReadAt, Source, SourceMeta};
 use ava1::wire::FrameMessage;
 use ava1_chaos::{ChaosConfig, ChaosProxy};
 use common::*;
@@ -136,6 +136,8 @@ struct Scripted {
     has: Mutex<Vec<(u32, u64)>>,
     /// A `JobDone` that says OK before the map.
     done_early: bool,
+    /// What it says after the map that it has for good now.
+    durable: Mutex<Vec<gen::Durable>>,
     roots: Mutex<Vec<(u32, [u8; 32])>>,
     skips: AtomicUsize,
 }
@@ -182,6 +184,13 @@ impl Scripted {
             ..Default::default()
         };
         link.control.send(&map).await.ok()?;
+        let durable = std::mem::take(&mut *self.durable.lock().unwrap());
+        for d in durable {
+            link.control
+                .send(&gen::Durable { job_id, ..d })
+                .await
+                .ok()?;
+        }
         let mut left = end.files;
         while left > 0 {
             match link.rx.recv().await? {
@@ -1126,5 +1135,95 @@ async fn a_single_file_can_be_sent_over_the_one_that_is_there() {
         let r = push(&mut s.job([job; 16]), m, source, o).await;
         assert_eq!(r.unwrap().status, gen::STATUS_OK);
         assert_eq!(std::fs::read(d.join("share/dir/a")).unwrap(), bytes);
+    }
+}
+
+/// A range that is in the receiver's map is named once more, when the batch of the session before is through. It was counted
+/// twice: 109 % of a file were saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_range_that_is_named_twice_counts_once() {
+    let d = temp_dir("counts-once");
+    put(&d.join("src/big"), &noise(3, 4 * MIB + 5));
+    let size = 4 * MIB as u64 + 5;
+    let says = |offset: usize, end: u64, done: bool| gen::Durable {
+        job_id: [0; 16],
+        files: Vec::from_iter(done.then_some(gen::FileRun { first: 0, count: 1 })),
+        ranges: vec![gen::FileRange {
+            file_id: 0,
+            offset: offset as u64,
+            len: end - offset as u64,
+        }],
+    };
+    let host = Arc::new(Scripted {
+        durable: Mutex::new(vec![
+            says(0, 2 * MIB as u64, false),
+            says(MIB, 3 * MIB as u64, false),
+            says(0, size, true),
+            says(0, size, false),
+        ]),
+        ..Default::default()
+    });
+    *host.has.lock().unwrap() = vec![(0, MIB as u64)];
+    let s = node(Arc::new(On(host))).await;
+    let o = SendOptions::upload("x");
+    let pg = o.progress.clone();
+    let r = upload(&s, [11; 16], &d.join("src"), o).await;
+    assert_eq!(r.unwrap().status, gen::STATUS_OK);
+    assert_eq!(pg.bytes_durable.load(Ordering::Relaxed), size);
+}
+
+/// An application finds its own error in the one that ended the upload, and one of the system names the file and is in there.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_error_of_a_source_reaches_the_application() {
+    #[derive(Debug)]
+    struct Damaged;
+    impl std::fmt::Display for Damaged {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("the archive is damaged")
+        }
+    }
+    impl std::error::Error for Damaged {}
+    struct Fails(bool);
+    impl ReadAt for Fails {
+        fn read_at(&mut self, _: u64, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(if self.0 {
+                std::io::Error::other(Damaged)
+            } else {
+                std::io::Error::from_raw_os_error(5)
+            })
+        }
+    }
+    impl Source for Fails {
+        fn open(&self, _: &str) -> std::io::Result<Box<dyn ReadAt>> {
+            Ok(Box::new(Fails(self.0)))
+        }
+        fn list(&self, _: &str) -> std::io::Result<Vec<(String, SourceMeta)>> {
+            unreachable!("its list is made by hand")
+        }
+        fn stat(&self, _: &str) -> std::io::Result<SourceMeta> {
+            unreachable!("its list is made by hand")
+        }
+    }
+    let s = node(Arc::new(On(Arc::default()))).await;
+    for (n, size) in [100, 3 * MIB as u64].into_iter().enumerate() {
+        for own in [true, false] {
+            let m = Manifest {
+                entries: vec![file("a/b", size)],
+            };
+            let mut link = s.job([20 + 2 * n as u8 + u8::from(own); 16]);
+            let o = SendOptions::upload("x");
+            let r = push(&mut link, m, Arc::new(Fails(own)), o).await;
+            let Err(SendError::Source(e)) = r else {
+                panic!("{r:?}")
+            };
+            let inner = e.get_ref().expect("nothing in it");
+            if own {
+                assert!(inner.is::<Damaged>(), "{e:?}");
+            } else {
+                let f = inner.downcast_ref::<FileError>().expect("no name");
+                assert_eq!((f.path.as_str(), f.cause.raw_os_error()), ("a/b", Some(5)));
+                assert!(e.to_string().starts_with("a/b: "), "{e}");
+            }
+        }
     }
 }

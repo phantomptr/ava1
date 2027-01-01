@@ -746,7 +746,7 @@ fn at_file(p: &Path, e: io::Error) -> io::Error {
     if is_fd_exhausted(&e) || is_path_refused(&e) {
         return e;
     }
-    io::Error::new(e.kind(), format!("{}: {e}", p.display()))
+    crate::source::at_path(p.display(), e)
 }
 
 fn path_refused(why: String) -> io::Error {

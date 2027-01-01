@@ -1950,7 +1950,7 @@ static pthread_mutex_t g_take_mu = PTHREAD_MUTEX_INITIALIZER;
  * It serves only to go on after a lost connection. An application may use one job id for each backup of a folder, and
  * a new run that got the listing of the one before would miss what is new and call itself complete. So it goes when
  * the job is over or the receiver has all files for good (ava1_send_over), and it is not for an open whose job's last
- * session still lives, nor for one that comes long after that session ended. */
+ * session still lives, nor for one that comes long after that session ended, nor for a program that was started since. */
 #define WALKS 4u
 #define WALK_WANT_MS 20000u          /* a listing nobody has asked for that long is given up */
 #define WALK_COPY_MAX (8u << 20)     /* a larger one is handed over, not kept as well */
@@ -1962,6 +1962,7 @@ typedef struct {
     uint8_t id[16], peer[32];
     char root[AVA1_MAX_PATH + 1];
     uint64_t want_ms, done_ms;
+    int64_t prog;     /* the opener's program: another start of it is a new run, which must see what is new */
     int has_sid;      /* the last session that used it (none has yet: 0) */
     uint8_t sid[16];
     int arrived;      /* all of that one's files were on the other side: see ava1_send_arrived */
@@ -2068,8 +2069,8 @@ static int walk_stop(void *ctx) {
     return stop;
 }
 
-/* What is in the folder `root`, for the download `id` of `peer`: *m, and 0 or an error of ava1_mstore_walk_until. */
-static int walk_for(const uint8_t id[16], const uint8_t peer[32], const uint8_t *sid, const char *root, ava1_mstore_t *m) {
+/* What is in the folder `root`, for the download `id` of `peer`, whose program is `prog` (-1: it does not say): *m, and 0 or an error of ava1_mstore_walk_until. */
+static int walk_for(const uint8_t id[16], const uint8_t peer[32], const uint8_t *sid, int64_t prog, const char *root, ava1_mstore_t *m) {
     walk_ctx_t c = { .sid = sid, .id = id, .w = NULL };
     uint8_t last[16];
     int waited = 0, here;
@@ -2081,6 +2082,11 @@ static int walk_for(const uint8_t id[16], const uint8_t peer[32], const uint8_t 
     for (i = 0; i < WALKS; i++) {
         walk_t *w = &W.w[i];
         if (!w->used || memcmp(w->id, id, 16) != 0 || memcmp(w->peer, peer, 32) != 0 || strcmp(w->root, root) != 0) continue;
+        if (w->prog != prog && w->prog >= 0 && prog >= 0) { /* it was killed, say, and its session is no broken link */
+            if (w->done) walk_drop_locked(w);
+            else w->gone = 1;
+            break;
+        }
         while (w->used && !w->done && memcmp(w->id, id, 16) == 0) { /* another session's, still at it */
             w->want_ms = ava1_mono_ms();
             waited = 1;
@@ -2141,6 +2147,7 @@ static int walk_for(const uint8_t id[16], const uint8_t peer[32], const uint8_t 
         memcpy(c.w->id, id, 16);
         memcpy(c.w->peer, peer, 32);
         snprintf(c.w->root, sizeof c.w->root, "%s", root);
+        c.w->prog = prog;
         c.w->want_ms = ava1_mono_ms();
         if (sid) memcpy(c.w->by, sid, 16);
     }
@@ -2262,7 +2269,7 @@ ava1_job_t *ava1_send_open(const ava1_job_open_t *o, const uint8_t peer[32], con
     /* Before there is a job: its id stays free for the device's next session, should this one end meanwhile. */
     memset(&m, 0, sizeof m);
     t0 = now_us();
-    rc = !S_ISDIR(st.st_mode) ? ava1_mstore_single(&m, root) : walk_for(o->job_id, peer, sid, root, &m);
+    rc = !S_ISDIR(st.st_mode) ? ava1_mstore_single(&m, root) : walk_for(o->job_id, peer, sid, o->has_run ? (int64_t)(o->run >> 16) : -1, root, &m);
     walk_us = now_us() - t0;
     if (rc != 0) {
         char why[160];

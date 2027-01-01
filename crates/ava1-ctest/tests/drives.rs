@@ -665,6 +665,34 @@ fn a_job_says_that_it_goes_on_while_a_file_gets_its_space() {
     assert!(waited < AT_ONCE, "only when the file had its space");
 }
 
+/// Its user cancels an upload and discards it at once. On a slow drive its threads were still ending, and the console said that
+/// another transfer was writing there: it was the cancelled one itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_upload_can_be_discarded_at_once_on_a_slow_drive() {
+    let c = console("discard-at-once", LogOpts::OFF);
+    let (src, dest) = (c.d.join("pc/g"), c.d.join("data/g"));
+    write(&src.join("z.bin"), LARGE, 2);
+    let drive = Drives::new();
+    drive.slow(Call::Sync, &c.d.join("data"), 400);
+    let s = c.session().await;
+    for job in 1..=3u8 {
+        let up = Running::start(&s, job, &src, &dest, |_| {});
+        while up
+            .progress
+            .bytes_sent
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await; // it is at the drive
+        assert_eq!(cancel(&s, job).await, 0);
+        let r = ava1::parked::discard(&s, [job; 16]).await;
+        assert!(r.is_ok(), "upload {job}: {r:?}");
+        assert!(!c.job_dir(job).exists());
+    }
+}
+
 /* ---- without memory --------------------------------------------------------------------- */
 
 /// For a moment the console has no memory for the list of files of an upload that is taken up again. It took that for a broken list, deleted
