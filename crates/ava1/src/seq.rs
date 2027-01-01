@@ -21,7 +21,7 @@ use tokio::sync::Semaphore;
 use crate::gen;
 use crate::manifest::Manifest;
 use crate::ranges::{Need, RangeSet};
-use crate::send::{pieces, Piece, Progress, Read, PHASE_SEND, PHASE_SKIP};
+use crate::send::{outboard_file, pieces, Piece, Progress, Read, PHASE_SEND, PHASE_SKIP};
 use crate::verify::{self, FileHasher, Outboard, GROUP};
 
 /// A decode restart point the source understands (7z: a folder, RAR: an entry). Opaque
@@ -169,6 +169,8 @@ pub(crate) struct DecodeCtx {
     pub need: Need,
     pub cutoff: u64,
     pub persist: Option<PathBuf>,
+    /// The source may be another copy than the one before (`JF_REVERIFY`).
+    pub reverify: bool,
     pub budget: Arc<Semaphore>,
     /// The current largest chunk of data (already capped by the credit grant).
     pub chunk: Box<dyn Fn() -> u64 + Send>,
@@ -484,8 +486,13 @@ fn one_pass(
 
 fn load_hasher(c: &DecodeCtx, id: u32, size: u64) -> FileHasher {
     let mut h = FileHasher::new(size);
-    if let Some(d) = &c.persist {
-        if let Ok(ob) = Outboard::open(&d.join(format!("{id}.ob")), verify::groups(size)) {
+    // Hashes of another copy vouch for nothing in this one, whatever root its list names. An archive is read from its start
+    // anyway: what the receiver has is hashed on the way.
+    if let Some(d) = c.persist.as_ref().filter(|_| !c.reverify) {
+        if let Ok(ob) = Outboard::open(
+            &outboard_file(d, &c.manifest.entries[id as usize].path),
+            verify::groups(size),
+        ) {
             for g in 0..verify::groups(size) {
                 if let Some(cv) = ob.get(g) {
                     h.set_cv(g, cv);
@@ -631,7 +638,7 @@ impl EntrySink for Feeder<'_> {
         let hasher = load_hasher(self.c, id, size);
         let ob = self.c.persist.as_ref().and_then(|d| {
             std::fs::create_dir_all(d).ok()?;
-            Outboard::open(&d.join(format!("{id}.ob")), verify::groups(size)).ok()
+            Outboard::open(&outboard_file(d, path), verify::groups(size)).ok()
         });
         let chunk = ((self.c.chunk)() / GROUP * GROUP).max(GROUP);
         let plan = pieces(size, &w.durable, &|g| hasher.cv(g).is_some(), chunk);
@@ -914,6 +921,7 @@ mod tests {
             need,
             cutoff: CUT,
             persist,
+            reverify: false,
             budget: budget.clone(),
             budget_wait: bw.clone(),
             chunk: Box::new(move || chunk),
@@ -1227,7 +1235,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("seq-partial-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // The receiver holds groups 0 and 1; the outboard knows group 0's CV only.
-        let mut ob = Outboard::open(&dir.join("0.ob"), 3).unwrap();
+        let mut ob = Outboard::open(&outboard_file(&dir, "big"), 3).unwrap();
         ob.put(0, &verify::group_cv(&big[..GROUP as usize], 0))
             .unwrap();
         ob.sync().unwrap();
@@ -1272,7 +1280,7 @@ mod tests {
         let (m, s) = fixture(vec![("big", big.clone())], 1);
         let dir = std::env::temp_dir().join(format!("seq-known-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut ob = Outboard::open(&dir.join("0.ob"), 3).unwrap();
+        let mut ob = Outboard::open(&outboard_file(&dir, "big"), 3).unwrap();
         for (i, g) in big.chunks(GROUP as usize).enumerate() {
             ob.put(i as u64, &verify::group_cv(g, i as u64)).unwrap();
         }
@@ -1455,6 +1463,7 @@ mod tests {
             need: Need::default(),
             cutoff: CUT,
             persist: None,
+            reverify: false,
             budget: Arc::new(Semaphore::new(1024)),
             budget_wait: Arc::default(),
             chunk: Box::new(|| GROUP),
@@ -1484,7 +1493,7 @@ mod tests {
         let (m, s) = fixture(vec![("big", big.clone())], 1);
         let dir = std::env::temp_dir().join(format!("seq-nocount-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut ob = Outboard::open(&dir.join("0.ob"), 3).unwrap();
+        let mut ob = Outboard::open(&outboard_file(&dir, "big"), 3).unwrap();
         for (i, g) in big.chunks(GROUP as usize).enumerate() {
             ob.put(i as u64, &verify::group_cv(g, i as u64)).unwrap();
         }
@@ -1497,7 +1506,7 @@ mod tests {
         assert!(matches!(r.next().await, Read::Root { .. }));
         for _ in 0..3 {
             r.retries.push(0);
-            let _ = std::fs::remove_file(dir.join("0.ob"));
+            let _ = std::fs::remove_file(outboard_file(&dir, "big"));
             assert!(matches!(r.next().await, Read::Chunk { .. }));
             assert!(matches!(r.next().await, Read::Root { .. }));
         }

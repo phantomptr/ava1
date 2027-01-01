@@ -3,14 +3,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{mpsc, Notify};
 
 use crate::conn::{Frame, FrameBody};
 use crate::frame::FLAG_IGNORABLE;
-use crate::link::{Outbox, DELIVER_DEPTH};
+use crate::link::Outbox;
 use crate::wire::FrameMessage;
 use crate::Ava1Error;
 
@@ -64,11 +64,14 @@ pub enum Inbound {
 #[derive(Clone)]
 pub struct ConnTx {
     outbox: Outbox,
+    /// The run of a job whose frames go out here. Once another run has taken its place on the session it says nothing
+    /// more: the other side would take its map, its `JobDone` or its `JobCancel` for the new one's.
+    run: Option<(std::sync::Weak<Router>, JobId, Arc<()>)>,
 }
 
 impl ConnTx {
     pub(crate) fn new(outbox: Outbox) -> Self {
-        Self { outbox }
+        Self { outbox, run: None }
     }
 
     /// Queues one frame of type `ty` with `flags`, `channel` and an encoded body. Waits for
@@ -80,7 +83,27 @@ impl ConnTx {
         channel: u32,
         body: impl Into<FrameBody>,
     ) -> Result<(), Ava1Error> {
-        self.outbox.send_frame(ty, flags, channel, body).await
+        let Some((router, job, id)) = &self.run else {
+            return self.outbox.send_frame(ty, flags, channel, body).await;
+        };
+        // Asked and queued under the lock the next run registers with: nothing of this one comes behind its first frame.
+        let ours = |send: &mut dyn FnMut()| {
+            let Some(r) = router.upgrade() else {
+                return send();
+            };
+            let jobs = r.jobs.lock().unwrap();
+            if jobs.get(job).is_none_or(|i| Arc::ptr_eq(&i.id, id)) {
+                send();
+            }
+        };
+        let out = &self.outbox;
+        if !out
+            .send_frame_under(ty, flags, channel, body.into(), ours)
+            .await?
+        {
+            return Err(Ava1Error::Lost("superseded".into()));
+        }
+        Ok(())
     }
 
     /// `send_raw` with a take-marker: the writer flips it the moment it takes the
@@ -155,6 +178,14 @@ pub trait LaneOpener: Send + Sync {
     /// Lets go of the lane this opener opened with `id`; the lane then goes down
     /// ([`Inbound::LaneDown`]).
     fn close(&self, id: u16);
+    /// Whether the two devices trust each other by now: before that no job goes out.
+    fn paired(&self) -> bool {
+        true
+    }
+    /// Whether the other side tells a run that was left from a job that was cancelled (`CAP_JOB_LEFT`).
+    fn knows_left_runs(&self) -> bool {
+        true
+    }
 }
 
 /// Hands a job's frames to it; runs inside a server when a job arrives for nobody.
@@ -168,14 +199,18 @@ pub trait JobHost: Send + Sync {
     fn accept(&self, link: JobLink, first: Frame, peer: [u8; 32]);
 }
 
-/// One job's two channels. Frames ride a bounded channel so a job that stops reading
-/// slows the reader and the peer sees backpressure, instead of us growing a queue that
-/// holds whole 16 MiB frames; lifecycle events ride their own channel, which can never
-/// be full behind data because a lane change or a session end produces at most one.
+/// Control frames that wait for a job. When they are more, the session's dispatcher waits for the job.
+const CONTROL_DEPTH: usize = 256;
+
+/// One job's queues. Control frames, lane frames and lifecycle events each have their own, so that none waits behind
+/// another: a lane change or a session end is heard whatever else is queued, and a job that writes to a slow drive does
+/// not hold up the session's one dispatcher, with every RPC reply behind it, because lane frames fill its inbox.
 struct JobInbox {
-    /// Data and control frames, each with the generation of the lane it came on (0 for control).
-    data: mpsc::Sender<(Inbound, u64)>,
+    control: mpsc::Sender<Frame>,
+    /// Lane frames, with the lane they came on and its generation. Their bytes are what is bounded ([`Room`]).
+    lanes: mpsc::UnboundedSender<(u16, Frame, u64)>,
     events: mpsc::UnboundedSender<Inbound>,
+    room: Arc<Room>,
     /// This registration's identity, shared with its `Inbox` so a link can prove, when it
     /// lets go, that it is still the current one. Deliberately not a sender clone: an
     /// inbox holding its own sender would keep its channel open, so letting go of the
@@ -183,42 +218,92 @@ struct JobInbox {
     id: Arc<()>,
 }
 
-/// What a job task reads: `Recv`'s items, events first.
+/// The bytes of lane frames that wait for a job, and how many may. A sender never has more on the way than the credit it was
+/// granted, so a peer that does is refused before this side keeps gigabytes for it (SPEC.md §12.4).
+struct Room {
+    most: AtomicU64,
+    waiting: AtomicU64,
+}
+
+impl Room {
+    fn of_credit(credit: u64) -> u64 {
+        // Twice: an earlier run's frames may still come in front of this one's. And one frame, whatever the credit is.
+        credit
+            .saturating_mul(2)
+            .saturating_add(crate::frame::MAX_BODY as u64)
+    }
+}
+
+/// What a job task reads: lifecycle events first, then control frames, then lane frames.
 pub struct Inbox {
-    data: mpsc::Receiver<(Inbound, u64)>,
+    control: mpsc::Receiver<Frame>,
+    lanes: mpsc::UnboundedReceiver<(u16, Frame, u64)>,
     /// The generation of the lane the last `Inbound::Lane` came on (see `lane_gen`).
     lane_gen: u64,
     events: mpsc::UnboundedReceiver<Inbound>,
+    room: Arc<Room>,
     id: Arc<()>,
-    events_done: bool,
+    /// Events, control, lanes: nothing more comes.
+    over: [bool; 3],
+    /// The session's end, held back for the job's own end that arrived before it.
+    ended: Option<Inbound>,
 }
 
 impl Inbox {
     /// `None` once the router has let go of this job and everything queued is read.
     pub async fn recv(&mut self) -> Option<Inbound> {
-        // A `Closed` (or a lane change) behind a full data queue would be invisible, so
-        // events are drained first and never wait on data.
-        if let Ok(ev) = self.events.try_recv() {
-            return Some(ev);
+        if let Some(end) = self.ended.take() {
+            return Some(end);
         }
         loop {
-            if self.events_done {
-                return self.data.recv().await.map(|d| self.took(d));
-            }
             tokio::select! {
                 biased;
-                ev = self.events.recv() => match ev {
-                    Some(i) => return Some(i),
-                    None => self.events_done = true,
+                ev = self.events.recv(), if !self.over[0] => match ev {
+                    Some(ev) => return Some(self.or_the_jobs_end(ev)),
+                    None => self.over[0] = true,
                 },
-                d = self.data.recv() => return d.map(|d| self.took(d)),
+                f = self.control.recv(), if !self.over[1] => match f {
+                    Some(f) => return Some(Inbound::Control(f)),
+                    None => self.over[1] = true,
+                },
+                l = self.lanes.recv(), if !self.over[2] => match l {
+                    Some((lane, frame, gen)) => {
+                        let len = frame.body.len() as u64;
+                        self.room.waiting.fetch_sub(len, Ordering::Relaxed);
+                        self.lane_gen = gen;
+                        return Some(Inbound::Lane { lane, frame });
+                    }
+                    None => self.over[2] = true,
+                },
+                else => return None,
             }
         }
     }
 
-    fn took(&mut self, (ev, gen): (Inbound, u64)) -> Inbound {
-        self.lane_gen = gen;
-        ev
+    /// How the job ended on the other side counts more than that the session ended after it: a `JobDone` or
+    /// `JobCancel` that is here already goes first. What else is queued is of no use without the session.
+    fn or_the_jobs_end(&mut self, ev: Inbound) -> Inbound {
+        if !matches!(ev, Inbound::Closed(_)) {
+            return ev;
+        }
+        match self.jobs_end() {
+            Some(f) => {
+                self.ended = Some(ev);
+                Inbound::Control(f)
+            }
+            None => ev,
+        }
+    }
+
+    /// The `JobDone` or `JobCancel` that waits here, if one does. Only for a job whose session is gone: the frames in front
+    /// of it are dropped.
+    pub(crate) fn jobs_end(&mut self) -> Option<Frame> {
+        while let Ok(f) = self.control.try_recv() {
+            if f.ty == crate::gen::JobDone::TYPE || f.ty == crate::gen::JobCancel::TYPE {
+                return Some(f);
+            }
+        }
+        None
     }
 
     /// The generation of the lane the frame of the last `Inbound::Lane` that `recv` returned
@@ -236,6 +321,8 @@ pub struct Router {
     jobs: Mutex<HashMap<JobId, JobInbox>>,
     lanes: Mutex<BTreeMap<u16, LaneTx>>,
     next_gen: AtomicU64,
+    /// Data frames that came whole, of all jobs.
+    data_frames: AtomicU64,
     closed: Mutex<Option<String>>,
 }
 
@@ -243,8 +330,13 @@ impl Router {
     /// A job's inbox. It first hears about lanes that are already up, and — if it is
     /// registering over its own id (a retry, a resume) — the job it replaces hears why.
     pub fn register(&self, job: JobId) -> Inbox {
-        let (data, rx) = mpsc::channel(DELIVER_DEPTH);
+        let (control, crx) = mpsc::channel(CONTROL_DEPTH);
+        let (lane_frames, lrx) = mpsc::unbounded_channel();
         let (events, erx) = mpsc::unbounded_channel();
+        let room = Arc::new(Room {
+            most: AtomicU64::new(Room::of_credit(64 << 20)),
+            waiting: AtomicU64::new(0),
+        });
         // Lanes, then jobs — the same order every other method takes them — and the closed
         // check happens inside `lanes`, because `close` sets its flag *before* it takes
         // `lanes`: whatever it does with lanes happens after the flag, so an inbox that
@@ -262,8 +354,10 @@ impl Router {
         }
         let id = Arc::new(());
         let inbox = JobInbox {
-            data,
+            control,
+            lanes: lane_frames,
             events,
+            room: room.clone(),
             id: id.clone(),
         };
         let replaced = self.jobs.lock().unwrap().insert(job, inbox);
@@ -274,11 +368,14 @@ impl Router {
             let _ = old.events.send(Inbound::Closed("superseded".into()));
         }
         Inbox {
-            data: rx,
+            control: crx,
+            lanes: lrx,
             lane_gen: 0,
             events: erx,
+            room,
             id,
-            events_done: false,
+            over: [false; 3],
+            ended: None,
         }
     }
 
@@ -306,35 +403,52 @@ impl Router {
     /// — and the connection's own queue behind it — rather than this side growing.
     pub async fn route_control(&self, f: Frame) -> Option<Frame> {
         let job = job_of(&f)?;
-        let Some(tx) = self.jobs.lock().unwrap().get(&job).map(|i| i.data.clone()) else {
+        let Some(tx) = self
+            .jobs
+            .lock()
+            .unwrap()
+            .get(&job)
+            .map(|i| i.control.clone())
+        else {
             return Some(f);
         };
-        match tx.send((Inbound::Control(f), 0)).await {
-            Ok(()) => None,
-            // The job let go between the lookup and the send: the caller decides again.
-            Err(e) => match e.0 .0 {
-                Inbound::Control(f) => Some(f),
-                _ => None,
-            },
+        // Status tells how far the job is, several times a second, whether anybody reads it or not. A job that does not
+        // read for a while (it checks a resumed file, asks for free space) must not have its inbox filled with them:
+        // the session's one dispatcher would wait here, with every RPC reply and every other job behind it.
+        if (f.ignorable() || f.ty == crate::gen::Status::TYPE) && tx.capacity() <= CONTROL_DEPTH / 2
+        {
+            return None;
         }
+        // The job let go between the lookup and the send: the caller decides again.
+        tx.send(f).await.err().map(|e| e.0)
     }
 
-    /// Lane frames for unknown jobs are dropped: credit only exists inside a job. Like
-    /// `route_control`, this waits for the job to make room.
+    /// Lane frames for unknown jobs are dropped: credit only exists inside a job. So is one beyond what its job granted.
     /// The frame is taken to come from the lane up on `lane` now.
     pub async fn route_lane(&self, lane: u16, f: Frame) {
         let gen = self.lanes.lock().unwrap().get(&lane).map_or(0, |t| t.gen);
-        self.route_lane_gen(lane, gen, f).await;
+        self.route_lane_gen(lane, gen, f);
     }
 
-    /// `route_lane` for the task that runs the lane of generation `gen` (from `lane_up`).
-    pub(crate) async fn route_lane_gen(&self, lane: u16, gen: u64, f: Frame) {
-        if let Some(job) = job_of(&f) {
-            let tx = self.jobs.lock().unwrap().get(&job).map(|i| i.data.clone());
-            if let Some(tx) = tx {
-                let _ = tx.send((Inbound::Lane { lane, frame: f }, gen)).await;
-            }
+    /// `route_lane` for the task that runs the lane of generation `gen` (from `lane_up`). `false`: the peer has sent more
+    /// than it was granted, and the frame was dropped; the lane is to be closed (SPEC.md §12.4).
+    pub(crate) fn route_lane_gen(&self, lane: u16, gen: u64, f: Frame) -> bool {
+        let Some(job) = job_of(&f) else {
+            return true;
+        };
+        self.data_frames.fetch_add(1, Ordering::Relaxed);
+        let jobs = self.jobs.lock().unwrap();
+        let Some(inbox) = jobs.get(&job) else {
+            return true;
+        };
+        let (room, len) = (&inbox.room, f.body.len() as u64);
+        let waiting = room.waiting.fetch_add(len, Ordering::Relaxed) + len;
+        if waiting > room.most.load(Ordering::Relaxed) {
+            room.waiting.fetch_sub(len, Ordering::Relaxed);
+            return false;
         }
+        let _ = inbox.lanes.send((lane, f, gen)); // fails when the job has just let go
+        true
     }
 
     pub(crate) fn lane_up(&self, id: u16, outbox: Outbox) -> u64 {
@@ -449,6 +563,10 @@ pub struct JobLink {
     pub rx: Inbox,
     /// Sends on the session's control connection.
     pub control: ConnTx,
+    /// The sequence number of this run's first lane frame, once its sender has said it (`ManifestEnd.first_seq`).
+    pub(crate) first_seq: Option<u32>,
+    /// The number of this attempt (`JobOpen.run`), which its answer repeats.
+    pub(crate) run: Option<u32>,
     router: Arc<Router>,
     opener: Option<Arc<dyn LaneOpener>>,
 }
@@ -461,13 +579,57 @@ impl JobLink {
         opener: Option<Arc<dyn LaneOpener>>,
     ) -> Self {
         let rx = router.register(job_id);
+        let control = ConnTx {
+            outbox: control.outbox,
+            run: Some((Arc::downgrade(&router), job_id, rx.id.clone())),
+        };
         Self {
             job_id,
             rx,
             control,
+            first_seq: None,
+            run: None,
             router,
             opener,
         }
+    }
+
+    /// A device that is not paired yet only claims to be the one it says: it is not told a path or a file's name.
+    pub(crate) fn only_when_paired(&self) -> Result<(), crate::send::SendError> {
+        if self.opener.as_ref().is_none_or(|o| o.paired()) {
+            return Ok(());
+        }
+        Err(crate::send::SendError::Refused {
+            status: crate::gen::ERR_NOT_PAIRED,
+            message: "this device is not paired yet".into(),
+        })
+    }
+
+    /// This attempt's number, for the `JobOpen` that begins it.
+    pub(crate) fn begin(&mut self) -> Option<u32> {
+        static RUNS: AtomicU32 = AtomicU32::new(0);
+        self.run = Some(RUNS.fetch_add(1, Ordering::Relaxed));
+        self.run
+    }
+
+    /// Whether `ack` answers this attempt: not an earlier one that was stopped while the other side still opened it. An
+    /// older node does not say.
+    pub(crate) fn answers(&self, ack: &crate::gen::JobOpenAck) -> bool {
+        ack.run.is_none() || ack.run == self.run
+    }
+
+    /// The lane frame `seq` is of an earlier run of this job on the same session, and was still on its way when this
+    /// one began: it names its files by that run's list (SPEC.md §12.3).
+    pub(crate) fn of_an_earlier_run(&self, seq: u32) -> bool {
+        // The counter wraps: "earlier" is the half of the numbers before it.
+        self.first_seq
+            .is_some_and(|first| seq.wrapping_sub(first) > u32::MAX / 2)
+    }
+
+    /// This side grants its sender `credit` bytes: that much lane data may wait here for the job. Before it is granted.
+    pub(crate) fn expect_credit(&self, credit: u64) {
+        let most = Room::of_credit(credit);
+        self.rx.room.most.store(most, Ordering::Relaxed);
     }
 
     /// The session's lanes that are up right now.
@@ -480,6 +642,14 @@ impl JobLink {
         self.router.lane(id)
     }
 
+    /// Bytes of data frames that came on the lanes that are up, those of frames still arriving included; and how many frames
+    /// have come whole. Of all jobs of the session: whose a frame is shows only when it is here.
+    pub(crate) fn data_rx(&self) -> (u64, u64) {
+        let lanes = self.router.lanes.lock().unwrap();
+        let bytes = lanes.values().map(|l| l.tx.outbox.data_rx()).sum();
+        (bytes, self.router.data_frames.load(Ordering::Relaxed))
+    }
+
     /// The session's router, for work that outlives a borrow of this link.
     pub(crate) fn router(&self) -> Arc<Router> {
         self.router.clone()
@@ -489,6 +659,57 @@ impl JobLink {
     /// opens lanes).
     pub fn opener(&self) -> Option<&Arc<dyn LaneOpener>> {
         self.opener.as_ref()
+    }
+}
+
+/// Tells the other side that nobody runs the job here any more, when the future that ran it is dropped (a timeout, a
+/// `select!`) or fails. It cannot know otherwise: the session lives on, and it would wait for the rest of the job, which keeps
+/// its files open, its destination busy and its share of the memory taken. What it has stays, and the job can be opened again.
+/// The reason is not `ERR_CANCELLED`, which is a user's word: an application that gives a job a time limit begins the next
+/// attempt at once, and what the other side still prepares for this one (a long listing) serves that (SPEC.md §11.7).
+pub(crate) struct Farewell {
+    control: ConnTx,
+    job_id: JobId,
+    router: Arc<Router>,
+    id: Arc<()>,
+    /// The job has ended on both sides: nothing is to be said.
+    pub over: bool,
+    /// The other side would not understand: an older console that still lists a folder for the job takes it for its user's
+    /// word, forgets the listing, and begins it anew for every attempt.
+    mute: bool,
+}
+
+impl Drop for Farewell {
+    fn drop(&mut self) {
+        if !self.over && !self.mute {
+            // Not when another run has taken the job over on this session: its JobOpen has ended this one there, and this
+            // would end the new one. Under the lock its registration takes: a JobOpen behind it comes behind this.
+            let jobs = self.router.jobs.lock().unwrap();
+            if !jobs
+                .get(&self.job_id)
+                .is_some_and(|i| Arc::ptr_eq(&i.id, &self.id))
+            {
+                return;
+            }
+            let gone = crate::gen::JobCancel {
+                job_id: self.job_id,
+                reason: crate::gen::ERR_UNKNOWN_JOB,
+            };
+            let _ = self.control.outbox.try_send(0, &gone);
+        }
+    }
+}
+
+impl JobLink {
+    pub(crate) fn farewell(&self) -> Farewell {
+        Farewell {
+            control: self.control.clone(),
+            job_id: self.job_id,
+            router: self.router.clone(),
+            id: self.rx.id.clone(),
+            over: false,
+            mute: self.opener.as_ref().is_some_and(|o| !o.knows_left_runs()),
+        }
     }
 }
 
@@ -558,7 +779,7 @@ mod tests {
         let router = Router::default();
         let mut inbox = router.register([7; 16]);
         let old = router.lane_up(3, outbox());
-        router.route_lane_gen(3, old, frame_for([7; 16])).await;
+        assert!(router.route_lane_gen(3, old, frame_for([7; 16])));
         router.lane_down(3, old);
         let new = router.lane_up(3, outbox());
         loop {
@@ -580,44 +801,69 @@ mod tests {
         assert_eq!(inbox.lane_gen(), new);
     }
 
+    /// SPEC.md §12.4: what a sender sends beyond its credit is not kept, whether the job reads or not.
     #[tokio::test]
-    async fn a_job_that_stops_reading_slows_the_router_instead_of_queueing_frames() {
-        // SPEC.md §12: every hop is bounded so a slow consumer pushes back to the sender.
-        // A job that stops reading must hold the reader, never grow a queue of frames.
+    async fn lane_frames_beyond_the_credit_are_refused() {
+        let router = Arc::new(Router::default());
+        let (a, _b) = duplex(4096);
+        drop(a);
+        let link = JobLink::new([7; 16], router.clone(), ConnTx::new(outbox()), None);
+        link.expect_credit(1 << 20);
+        let big = || {
+            let mut f = frame_for([7; 16]);
+            f.body.resize(1 << 20, 0);
+            f
+        };
+        let most = Room::of_credit(1 << 20) >> 20;
+        let taken = (0..most + 5)
+            .filter(|_| router.route_lane_gen(1, 1, big()))
+            .count() as u64;
+        assert_eq!(taken, most, "MiB kept for a job that granted 1 MiB");
+        let mut link = link;
+        assert!(matches!(link.rx.recv().await, Some(Inbound::Lane { .. })));
+        assert!(router.route_lane_gen(1, 1, big()), "the job has read one");
+    }
+
+    /// A job that does not read (it checks a file on a slow drive, or waits for an answer itself) does not hold up the
+    /// session: its lane frames wait apart, and the other side's Status, which comes all the time, is not kept at all.
+    #[tokio::test]
+    async fn a_job_that_does_not_read_holds_nobody_up() {
         let router = Router::default();
         let mut inbox = router.register([7; 16]);
-        for _ in 0..DELIVER_DEPTH {
+        for _ in 0..1000 {
             router.route_lane(1, frame_for([7; 16])).await;
         }
-        assert!(
-            timeout(
-                Duration::from_millis(100),
-                router.route_lane(1, frame_for([7; 16]))
-            )
+        let status = || Frame {
+            ty: crate::gen::Status::TYPE,
+            ..frame_for([7; 16])
+        };
+        let done = || Frame {
+            ty: crate::gen::JobDone::TYPE,
+            ..frame_for([7; 16])
+        };
+        for _ in 0..1000 {
+            timeout(Duration::from_secs(1), router.route_control(status()))
+                .await
+                .expect("the dispatcher waits behind a Status");
+        }
+        timeout(Duration::from_secs(1), router.route_control(done()))
             .await
-            .is_err(),
-            "the inbox held more than its bound"
-        );
-        // Reading again makes room, and the held frame lands.
-        assert!(matches!(inbox.recv().await, Some(Inbound::Lane { .. })));
+            .expect("no room for a frame that counts");
+        router.close("gone");
+        // The session's end behind the job's own end: that comes first.
         assert!(
-            timeout(
-                Duration::from_secs(1),
-                router.route_lane(1, frame_for([7; 16]))
-            )
-            .await
-            .is_ok(),
-            "the router kept waiting after the job read"
+            matches!(inbox.recv().await, Some(Inbound::Control(f)) if f.ty == crate::gen::JobDone::TYPE)
         );
+        assert!(matches!(inbox.recv().await, Some(Inbound::Closed(_))));
     }
 
     #[tokio::test]
     async fn a_full_inbox_still_hears_the_session_end() {
-        // Lifecycle events ride their own channel: a `Closed` behind 64 unread frames
+        // Lifecycle events ride their own channel: a `Closed` behind unread frames
         // would leave a job waiting on a session that is gone.
         let router = Router::default();
         let mut inbox = router.register([8; 16]);
-        for _ in 0..DELIVER_DEPTH {
+        for _ in 0..64 {
             router.route_lane(1, frame_for([8; 16])).await;
         }
         router.close("done");

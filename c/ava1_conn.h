@@ -58,6 +58,7 @@ typedef struct {
     uint32_t idle_ms;     /* a read with no byte for this long fails (AVA1_E_TIMEOUT); 0 = none */
     uint32_t min_rate;    /* bytes/s floor for one frame, after an idle_ms grace; 0 = none */
     uint64_t last_rx_ms;  /* monotonic time of the last byte received */
+    uint64_t *rx_count;   /* while set, the bytes received are added to it (atomic). Reader thread only */
     /* While a read waits it calls tick at least every tick_ms (a due Ping, a stop check);
      * nonzero from tick ends the read with AVA1_E_CLOSED. Reader thread only. */
     int (*tick)(void *arg);
@@ -88,6 +89,7 @@ typedef struct {
 #define AVA1_BROKE_SEND_ERROR 2 /* a send failed (broke_errno) */
 #define AVA1_BROKE_QUEUE_FULL 3 /* the post queue filled: the peer is not draining */
 #define AVA1_BROKE_NONCE 4      /* the nonce space is spent */
+#define AVA1_BROKE_NO_MEMORY 5  /* a frame could not be made or queued (ava1_conn_give_up) */
 
 /* CLOCK_MONOTONIC in milliseconds. */
 uint64_t ava1_now_ms(void);
@@ -97,7 +99,11 @@ void ava1_conn_init(ava1_conn_t *c, int fd);
  * close fd — close it only after this returns, so the writer cannot touch an fd
  * number that has been reused. */
 void ava1_conn_destroy(ava1_conn_t *c);
+/* A frame that cannot be sent ends the connection, whatever the reason (no memory too): the peer waits for it, and
+ * after a reconnect both sides start again from what they know. */
 int ava1_conn_send(ava1_conn_t *c, uint8_t type, uint32_t channel, const uint8_t *body, size_t len);
+/* The same for a frame its caller could not even make. AVA1_E_IO. */
+int ava1_conn_give_up(ava1_conn_t *c);
 /* Like send, with frame flags of the caller's choosing. */
 int ava1_conn_send_flags(ava1_conn_t *c, uint8_t type, uint8_t flags, uint32_t channel,
                          const uint8_t *body, size_t len);

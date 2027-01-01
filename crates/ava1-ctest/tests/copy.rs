@@ -193,10 +193,14 @@ async fn reaper_keeps_a_running_copy_and_ages_a_finished_one() {
     );
     assert_eq!(wait_finished(&s, id).await.state, Some(1));
     srv.knob("park_ms", 250);
-    let reference = JobRef { job_id: id }.to_bytes().unwrap();
     for _ in 0..40 {
-        let reply = s.rpc(gen::METHOD_JOB_STATUS, &reference).await.unwrap();
-        if reply.status == gen::ERR_UNKNOWN_JOB {
+        if ava1_ctest::c_job_count() == 0 {
+            // Its client, back after longer than that, still hears how it ended: from the journal.
+            let st = status(&s, id).await;
+            assert_eq!(
+                (st.state, st.files_done, st.bytes_durable),
+                (Some(1), 3000, 3000 * 1024)
+            );
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

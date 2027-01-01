@@ -2,7 +2,7 @@
 //! written by both the engine and the console, so either can resume a job the other started.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use crate::gen::{
@@ -121,6 +121,8 @@ pub struct Journal {
     f: File,
     dir: PathBuf,
     len: u64,
+    /// Its length after the last compaction: what cannot be made shorter.
+    least: u64,
 }
 
 impl Journal {
@@ -165,6 +167,7 @@ impl Journal {
             f,
             dir: dir.to_path_buf(),
             len: all.len() as u64,
+            least: 0,
         })
     }
 
@@ -179,6 +182,7 @@ impl Journal {
             f,
             dir: dir.to_path_buf(),
             len: at as u64,
+            least: 0,
         };
         j.seek_end()?;
         Ok((j, recs))
@@ -188,6 +192,30 @@ impl Journal {
     /// writes it (`open` would cut a record that run is appending).
     pub fn read(dir: &Path) -> io::Result<Vec<Record>> {
         Ok(Self::replay(&dir.join("journal"))?.0)
+    }
+
+    /// The journal's Open alone, without the rest of it. `None`: there is no intact one.
+    pub(crate) fn peek(dir: &Path) -> io::Result<Option<JnlOpen>> {
+        let mut b = Vec::new();
+        File::open(dir.join("journal"))?
+            .take(4096)
+            .read_to_end(&mut b)?;
+        let Some(rec) = b.strip_prefix(MAGIC.as_slice()) else {
+            return Ok(None);
+        };
+        let len = rec
+            .get(..4)
+            .map_or(0, |l| u32::from_le_bytes(l.try_into().unwrap()) as usize);
+        let (Some(body), Some(crc)) = (rec.get(4..4 + len), rec.get(4 + len..8 + len)) else {
+            return Ok(None);
+        };
+        if len == 0 || crate::crc32c::crc32c(body).to_le_bytes() != crc {
+            return Ok(None);
+        }
+        Ok(match Record::decode(body[0], &body[1..]) {
+            Some(Record::Open(o)) => Some(o),
+            _ => None,
+        })
     }
 
     /// Every intact record, and where the last one ends.
@@ -269,7 +297,14 @@ impl Journal {
         sync_dir(&self.dir)?;
         self.f = open_for_append(&self.dir.join("journal"))?;
         self.len = all.len() as u64;
+        self.least = self.len;
         Ok(())
+    }
+
+    /// Long enough to be rewritten: past [`COMPACT_AT`], and twice as long as after the last time (a job of very many
+    /// files keeps a journal longer than that, and would rewrite it at every batch).
+    pub(crate) fn is_long(&self) -> bool {
+        self.len > COMPACT_AT.max(self.least.saturating_mul(2))
     }
 
     /// The journal file's length in bytes, magic included.
@@ -339,6 +374,7 @@ impl State {
                 }
                 for f in from_runs(&b.files) {
                     self.ranges.remove(&f);
+                    self.roots.remove(&f); // nobody asks for it again, and a snapshot would carry it for ever
                 }
                 if let (Some(segment), Some(offset), Some(len)) =
                     (b.pack_segment, b.pack_offset, b.pack_len)
@@ -378,7 +414,12 @@ impl State {
                         .or_default()
                         .insert(x.offset, x.offset.saturating_add(x.len));
                 }
-                self.roots = s.roots.iter().map(|x| (x.file_id, x.root)).collect();
+                self.roots = s
+                    .roots
+                    .iter()
+                    .filter(|x| !self.done.contains(&x.file_id))
+                    .map(|x| (x.file_id, x.root))
+                    .collect();
                 // (Record::decode already refused a snapshot whose streams do not decode.)
                 self.unswept = s
                     .unswept
@@ -801,12 +842,12 @@ mod tests {
         // vacuous about the snapshot's two records fields.
         let extra = Record::Batch(JnlBatch {
             ranges: vec![crate::gen::FileRange {
-                file_id: 9,
+                file_id: 9_000_000,
                 offset: 0,
                 len: 1 << 20,
             }],
             roots: vec![RootItem {
-                file_id: 9,
+                file_id: 9_000_000,
                 root: [0x5a; 32],
             }],
             ..Default::default()

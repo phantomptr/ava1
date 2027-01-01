@@ -154,6 +154,11 @@ static int rpc(uint16_t method, const uint8_t *body, uint32_t body_len, uint8_t 
     if (method == 0x7703) { /* ava1_rpc_text into a 16-byte window: "%s" of the request body */
         return ava1_rpc_text(out, 16, out_len, "%.*s", (int)body_len, (const char *)body);
     }
+    if (method == 0x7704) { /* a drive that answers after body[0] seconds */
+        sleep(body_len ? body[0] : 0);
+        *out_len = 0;
+        return AVA1_STATUS_OK;
+    }
     if (method == 19) return stack_probe(out, cap, out_len); /* a 256 KiB-class method (the data plane's number) */
     if (method != AVA1_METHOD_NODE_INFO) {
         static const char u[] = "unknown method";
@@ -1163,6 +1168,9 @@ static int g_ev_done; /* the recorder has seen JOB_DONE */
 static int g_same_device = 1;
 static ava1_job_t *g_job;
 static uint64_t g_status_rb_left = UINT64_MAX; /* the last Status's readback_left (UINT64_MAX: absent) */
+static uint64_t g_done_bytes, g_statuses; /* the last JobDone's bytes; Status frames seen */
+uint64_t ava1_test_apply_done_bytes(void) { return __atomic_load_n(&g_done_bytes, __ATOMIC_SEQ_CST); }
+uint64_t ava1_test_apply_statuses(void) { return __atomic_load_n(&g_statuses, __ATOMIC_SEQ_CST); }
 static uint8_t TEST_JOB[16] = { 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7 };
 static const uint8_t TEST_OWNER[32] = { 1 };
 static int g_trace;           /* record hook points as events */
@@ -1491,6 +1499,12 @@ static uint32_t g_rb_held;     /* live reads waiting there now */
 static uint64_t g_rb_reads[2]; /* reads seen: [0] the commit's, [1] live */
 static uint64_t g_credit_sent; /* Credit bytes the apply job returned to its "sender" (rec_emit) */
 static uint32_t g_rb_delay_ms; /* every live read first waits this long: a read-back slower than the writes */
+static uint32_t g_rb_commit_delay_ms; /* every read of a commit's read-back first waits this long: a slow drive */
+/* Waits as long as the knob says, and no longer once it is turned back. */
+static void wait_knob(const uint32_t *ms) {
+    uint32_t i;
+    for (i = 0; i < __atomic_load_n(ms, __ATOMIC_SEQ_CST); i += 5) ava1_platform_sleep_ms(5);
+}
 static void t_rb_hook(ava1_job_t *j, uint32_t id, uint64_t off, uint64_t len, int fd, int live) {
     uint64_t at = __atomic_load_n(&g_rbc_at, __ATOMIC_SEQ_CST);
     uint32_t delay = __atomic_load_n(&g_rb_delay_ms, __ATOMIC_SEQ_CST);
@@ -1504,6 +1518,7 @@ static void t_rb_hook(ava1_job_t *j, uint32_t id, uint64_t off, uint64_t len, in
         }
     }
     if (live && delay) ava1_platform_sleep_ms(delay);
+    if (!live) wait_knob(&g_rb_commit_delay_ms);
     if (live && __atomic_load_n(&g_rb_hold, __ATOMIC_SEQ_CST)) {
         __atomic_add_fetch(&g_rb_held, 1, __ATOMIC_SEQ_CST);
         while (__atomic_load_n(&g_rb_hold, __ATOMIC_SEQ_CST) && !j->stopping)
@@ -1654,6 +1669,40 @@ void ava1_test_prealloc_reopen_swap(uint32_t id) { __atomic_store_n(&g_reopen_sw
 uint32_t ava1_test_apply_pre_reopens(void) { return __atomic_load_n(&g_job->pre_reopens, __ATOMIC_SEQ_CST); }
 /* ava1_apply_compact's answer now (0 compacted, -1 skipped). */
 int ava1_test_apply_compact(void) { return ava1_apply_compact(g_job); }
+/* `n` bytes of valid, harmless records (empty batches) on the job's journal: what other files' batches and
+ * commits add to it while one commit runs. */
+int ava1_test_apply_grow_journal(uint32_t n) {
+    uint32_t done = 0;
+    while (done < n) {
+        ava1_jnl_batch_t b;
+        uint8_t *body = malloc(70000), *roots = malloc(66000);
+        ava1_w_t rw, w;
+        uint32_t i;
+        ava1_root_item_t r;
+        int rc;
+        if (!body || !roots) return -1;
+        memset(&r, 0, sizeof r);
+        r.file_id = 0x7fffffff; /* no file: a replay skips it */
+        ava1_w_init(&rw, roots, 66000);
+        for (i = 0; i < 1500; i++) (void)ava1_root_item_append(&rw, &r);
+        memset(&b, 0, sizeof b);
+        b.roots = roots;
+        b.roots_len = (uint32_t)rw.len;
+        ava1_w_init(&w, body, 70000);
+        rc = ava1_jnl_batch_encode(&b, &w);
+        if (rc == 0) rc = ava1_apply_jnl_append(g_job, AVA1_JNL_BATCH, body, w.len);
+        done += (uint32_t)w.len;
+        free(body);
+        free(roots);
+        if (rc) return rc;
+    }
+    return 0;
+}
+/* batches, compactions, microseconds in them (the periodic line resets them only when timing is on). */
+void ava1_test_apply_compactions(uint64_t out[3]) {
+    out[0] = g_job->st_batches, out[1] = g_job->st_compacts, out[2] = g_job->st_compact_us;
+}
+uint64_t ava1_test_apply_jnl_len(void) { return ava1_jnl_len(&g_job->jnl); }
 /* Commits queued or running. */
 uint32_t ava1_test_apply_commits_inflight(void) {
     uint32_t n;
@@ -1673,8 +1722,10 @@ void ava1_test_sweep_fail(int n) { __atomic_store_n(&g_sweep_fail_n, n, __ATOMIC
 static int g_batch_alloc_fail;
 void ava1_test_apply_fail_batch_alloc(int on) { __atomic_store_n(&g_batch_alloc_fail, on, __ATOMIC_SEQ_CST); }
 
+static uint32_t g_sweep_delay_ms; /* making one small file durable in place takes this long: a slow drive's fsync */
 static int t_fault(ava1_job_t *j, int point, uint32_t id) {
     (void)j;
+    if (point == AVA1_HOOK_SWEEP_FILE && __atomic_load_n(&g_sweep_delay_ms, __ATOMIC_SEQ_CST)) ava1_platform_sleep_ms(g_sweep_delay_ms);
     if (point == AVA1_HOOK_SWEEP_FILE) {
         int n = __atomic_load_n(&g_sweep_fail_n, __ATOMIC_SEQ_CST);
         while (n != 0) {
@@ -1800,6 +1851,7 @@ static void rec_emit(ava1_job_t *j, uint8_t type, uint8_t flags, const uint8_t *
     } else if (type == AVA1_TYPE_JOB_DONE) {
         ava1_job_done_t d;
         if (ava1_job_done_decode(body, len, &d) != 0) return;
+        __atomic_store_n(&g_done_bytes, d.bytes, __ATOMIC_SEQ_CST);
         /* one ev_add: a waiter released by the done flag also sees the message */
         if (d.has_message)
             snprintf(line, sizeof line, "%sdone %u\nmsg %.*s\n", d.has_settling && d.settling ? "settling\n" : "", d.status,
@@ -1811,6 +1863,7 @@ static void rec_emit(ava1_job_t *j, uint8_t type, uint8_t flags, const uint8_t *
         ava1_status_t st;
         static uint16_t last_code;
         if (ava1_status_decode(body, len, &st) != 0) return;
+        __atomic_add_fetch(&g_statuses, 1, __ATOMIC_SEQ_CST);
         __atomic_store_n(&g_status_rb_left, st.has_readback_left ? st.readback_left : UINT64_MAX, __ATOMIC_SEQ_CST);
         if (st.has_code && st.code && st.code != last_code) { /* a receiver-side failure the sender must see */
             snprintf(line, sizeof line, "status code=%u unswept=%u\n", st.code, st.has_unswept ? st.unswept : 0);
@@ -1951,6 +2004,19 @@ int ava1_test_apply_chunk(uint32_t id, uint64_t off, const uint8_t *d, size_t le
         return -2;
     }
     return ava1_apply_chunk(g_job, own, len, id, off, own, len);
+}
+
+/* a chunk with what its sender hashed each block to (32 bytes each). */
+int ava1_test_apply_chunk_cvs(uint32_t id, uint64_t off, const uint8_t *d, size_t len, const uint8_t *cvs, size_t cvs_len) {
+    uint8_t *own = malloc(len + cvs_len + 1);
+    if (!own) return -1;
+    memcpy(own, d, len);
+    memcpy(own + len, cvs, cvs_len);
+    if (ava1_apply_reserve(g_job, len + cvs_len) != 0) {
+        free(own);
+        return -2;
+    }
+    return ava1_apply_chunk_checked(g_job, own, len + cvs_len, 0, id, off, own, len, own + len, cvs_len);
 }
 
 int ava1_test_apply_record(uint32_t id, const uint8_t *d, size_t len, const uint8_t root[32]) {
@@ -2320,6 +2386,7 @@ int ava1_test_server_start_data(const uint8_t secret[32], const char *peers_path
     dc.fsync_delay_us = fsync_delay_us;
     apply_opts(&dc);
     dc.workers_start = dc.workers_min = dc.workers_max = workers;
+    if (getenv("AUDIT_CUTOFF")) dc.cutoff = (uint32_t)atoi(getenv("AUDIT_CUTOFF"));
     ava1_test_set_same_device(1);
     __atomic_store_n(&ava1_send_test_fail_sends, 0, __ATOMIC_SEQ_CST); /* the download sender's knobs */
     __atomic_store_n(&ava1_send_test_fail_writer_starts, 0, __ATOMIC_SEQ_CST);
@@ -2327,6 +2394,8 @@ int ava1_test_server_start_data(const uint8_t secret[32], const char *peers_path
     __atomic_store_n(&ava1_send_test_walk_gap_ms, 0, __ATOMIC_SEQ_CST);
     ava1_send_walk_slow_ms = 1000;
     ava1_send_walk_keep_ms = 60000;
+    ava1_send_silent_ms = 600000;
+    ava1_send_silent_first_ms = 3600000;
     ava1_send_walk_again_ms = 10000;
     __atomic_store_n(&ava1_send_test_read_gap_ms, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&ava1_send_test_small_reads, 0, __ATOMIC_SEQ_CST);
@@ -2638,6 +2707,8 @@ int ava1_test_data_knob(const char *name, uint32_t v) {
     else if (!strcmp(name, "feed_check_delay_ms")) ava1_data_test_feed_check_delay_ms = v;
     else if (!strcmp(name, "reprep_delay_ms")) ava1_data_test_reprep_delay_ms = v;
     else if (!strcmp(name, "remap_delay_ms")) ava1_data_test_remap_delay_ms = v;
+    else if (!strcmp(name, "ack_delay_ms")) ava1_data_test_ack_delay_ms = v;
+    else if (!strcmp(name, "attach_delay_ms")) ava1_data_test_attach_delay_ms = v;
     else if (!strcmp(name, "rename_fail")) __atomic_store_n(&g_rename_fail, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "store_save_delay_ms"))
         __atomic_store_n(&ava1_store_test_save_delay_ms, v, __ATOMIC_SEQ_CST);
@@ -2675,6 +2746,8 @@ int ava1_test_data_knob(const char *name, uint32_t v) {
     else if (!strcmp(name, "walk_slow_ms")) ava1_send_walk_slow_ms = v; /* these three before a job is opened */
     else if (!strcmp(name, "walk_again_ms")) ava1_send_walk_again_ms = v;
     else if (!strcmp(name, "walk_keep_ms")) ava1_send_walk_keep_ms = v;
+    else if (!strcmp(name, "silent_ms")) ava1_send_silent_ms = v;
+    else if (!strcmp(name, "silent_first_ms")) ava1_send_silent_first_ms = v;
     else if (!strcmp(name, "walks")) __atomic_store_n(&ava1_send_test_walks, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "walk_gap_ms")) __atomic_store_n(&ava1_send_test_walk_gap_ms, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "read_gap_ms")) __atomic_store_n(&ava1_send_test_read_gap_ms, v, __ATOMIC_SEQ_CST);
@@ -2690,6 +2763,12 @@ int ava1_test_data_knob(const char *name, uint32_t v) {
     else if (!strcmp(name, "read_bytes")) __atomic_store_n(&ava1_send_test_read_bytes, v, __ATOMIC_SEQ_CST);
     else if (!strcmp(name, "forget_hashes")) ava1_send_forget_hashes();
     else if (!strcmp(name, "chunk_bytes")) __atomic_store_n(&ava1_send_test_chunk_bytes, v, __ATOMIC_SEQ_CST);
+    else if (!strcmp(name, "rb_commit_delay_ms")) {
+        __atomic_store_n(&g_rb_commit_delay_ms, v, __ATOMIC_SEQ_CST);
+        if (v) ava1_apply_rb_hook = t_rb_hook;
+    }
+    else if (!strcmp(name, "sweep_delay_ms")) __atomic_store_n(&g_sweep_delay_ms, v, __ATOMIC_SEQ_CST);
+    else if (!strcmp(name, "rb_never_live")) ava1_test_disk(v ? "rb_defer=2" : ""); /* as once a job's read-back has fallen behind */
     else if (ava1_test_hooks.knob) return ava1_test_hooks.knob(name, v);
     else return -1;
     return 0;
@@ -2860,6 +2939,13 @@ void ava1_test_job_state(const uint8_t id[16]) {
     ava1_job_put(j);
 }
 
+static int closing_there(const char *root) {
+    static const uint8_t NOBODY[16] = { 0x92 };
+    ava1_place_t at;
+    ava1_place_of(root, &at);
+    return ava1_job_root_retiring(NOBODY, root, &at);
+}
+
 /* An upload that left the table while somebody still holds it: its files are open, so its destination counts as in
  * use until it is destroyed, and its folder is known without its journal. 0, or the failed step. */
 int ava1_test_closing_upload_holds_its_root(void) {
@@ -2867,7 +2953,7 @@ int ava1_test_closing_upload_holds_its_root(void) {
     char root[AVA1_PATH_CAP];
     ava1_data_cfg_t dc;
     ava1_job_t *j;
-    int rc = 0;
+    int rc = 0, copy = 0;
     memset(&dc, 0, sizeof dc);
     snprintf(dc.jobs_dir, sizeof dc.jobs_dir, "%s", "/tmp/ava1-closing-unused");
     if (ava1_data_start(&dc) != 0) return -100;
@@ -2877,15 +2963,15 @@ int ava1_test_closing_upload_holds_its_root(void) {
     }
     j->kind = AVA1_JOB_UPLOAD;
     snprintf(j->root, sizeof j->root, "%s", "/tmp/ava1-closing/g");
-    if (ava1_job_root_retiring("/tmp/ava1-closing/g")) rc = -1; /* listed: root_in_use sees it there */
+    if (closing_there("/tmp/ava1-closing/g")) rc = -1; /* listed: root_in_use sees it there */
     ava1_job_free_one(ID);
-    if (!rc && !ava1_job_root_retiring("/tmp/ava1-closing/g")) rc = -2;
-    if (!rc && !ava1_job_root_retiring("/tmp/ava1-closing/g/inside")) rc = -3;
-    if (!rc && ava1_job_root_retiring("/tmp/ava1-closing/other")) rc = -4;
-    if (!rc && (!ava1_job_root_of(ID, root, sizeof root) || strcmp(root, "/tmp/ava1-closing/g") != 0)) rc = -5;
+    if (!rc && !closing_there("/tmp/ava1-closing/g")) rc = -2;
+    if (!rc && !closing_there("/tmp/ava1-closing/g/inside")) rc = -3;
+    if (!rc && closing_there("/tmp/ava1-closing/other")) rc = -4;
+    if (!rc && (!ava1_job_root_of(ID, &copy, root, sizeof root) || strcmp(root, "/tmp/ava1-closing/g") != 0)) rc = -5;
     ava1_job_put(j);
-    if (!rc && ava1_job_root_retiring("/tmp/ava1-closing/g")) rc = -6;
-    if (!rc && ava1_job_root_of(ID, root, sizeof root)) rc = -7;
+    if (!rc && closing_there("/tmp/ava1-closing/g")) rc = -6;
+    if (!rc && ava1_job_root_of(ID, &copy, root, sizeof root)) rc = -7;
     ava1_data_stop();
     return rc;
 }

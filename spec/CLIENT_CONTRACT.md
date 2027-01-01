@@ -143,8 +143,8 @@ so its unswept cap is soft (one credit window past `unswept_max`).
 
 Failure paths: a failed sweep is retried with a backoff and, after five failures, reported in `Status`
 (`code`/`current`); the Rust sender fails the upload on it, or reports a warning when it stops waiting (30 s, or a
-cancel). Housekeeping recovers parked, reaped and crashed job directories that hold a log; the C node's job GC never
-touches one. The Rust job GC (`journal::gc`) does not special-case pack files: a Rust download settles everything
+cancel). Housekeeping recovers parked, reaped and crashed job directories that hold a log; the C node's job GC gives one
+up only a week past the normal age, when three starts of the node have agreed on it. The Rust job GC (`journal::gc`) does not special-case pack files: a Rust download settles everything
 before it ends, so a directory it left behind promised nothing to anyone.
 
 Sweep content check (done): the sweep's first pass compares the file's BLAKE3 with its log record's before it

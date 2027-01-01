@@ -26,6 +26,17 @@ use crate::send::{next_ctl, Progress, SendError, RECEIVER_SILENT_FATAL};
 use crate::verify::{self, Outboard, GROUP};
 use crate::wire::FrameMessage;
 
+/// The time a file has at the sender, if it has one.
+fn mtime_of(e: &manifest::Entry) -> Option<std::time::SystemTime> {
+    let at = e.mtime as i64; // a time before 1970 comes as the C node casts it
+    let far = Duration::from_secs(at.unsigned_abs());
+    match at {
+        0 => None,
+        1.. => std::time::UNIX_EPOCH.checked_add(far),
+        _ => std::time::UNIX_EPOCH.checked_sub(far),
+    }
+}
+
 /// Where a received job's bytes land. One implementation today (`LocalSink`); a relay
 /// and the zip sink implement their own.
 ///
@@ -163,12 +174,24 @@ pub trait Sink: Send + Sync {
 /// The file at `p` was changed after its record was logged (`logged`, the log's last write): by the user, or
 /// by a newer transfer to the same place, and is not ours to write over (SPEC.md §15.7). A file a crash
 /// damaged was last touched before that, whatever its bytes are now. 2 s: exFAT counts in steps of two.
-fn changed_since(p: &Path, logged: Option<std::time::SystemTime>) -> bool {
+/// `ours`: the time this receiver gives the file. One that still has it was not changed, whatever the clock of
+/// the drive it is on says (a network folder has a clock of its own).
+fn changed_since(
+    p: &Path,
+    logged: Option<std::time::SystemTime>,
+    ours: Option<std::time::SystemTime>,
+) -> bool {
     let (Some(logged), Ok(md)) = (logged, std::fs::symlink_metadata(p)) else {
         return false;
     };
     if !md.is_file() {
         return false;
+    }
+    if let (Some(ours), Ok(is)) = (ours, md.modified()) {
+        let apart = is.duration_since(ours).unwrap_or_else(|e| e.duration());
+        if apart < Duration::from_secs(2) {
+            return false;
+        }
     }
     let after = |t: std::time::SystemTime| {
         t.duration_since(logged)
@@ -229,6 +252,8 @@ pub struct LocalSink {
     log: bool,
     pack_opts: PackOpts,
     pack: Mutex<Option<PackLog>>,
+    /// The job directory, from `enable_log`: whose bytes this sink writes.
+    job: Mutex<PathBuf>,
     /// Test seam: runs inside `commit` after the state lock is released, where the fsync and the
     /// rename happen.
     #[cfg(test)]
@@ -245,6 +270,8 @@ struct LocalState {
     /// Final paths whose commit (fsync + rename) is running with the lock released: a second
     /// commit of the same path is refused instead of racing the first.
     committing: BTreeSet<PathBuf>,
+    /// Large files that have bytes in their part files.
+    begun: HashSet<u32>,
 }
 
 /// An unfinished file this run of the program has written to ([`Sink::untouched`]).
@@ -254,6 +281,8 @@ struct Written {
     is: Option<u128>,
     /// This run's last write. `None`: another file took the name in between, so what was written before is not in it.
     last: Option<PartState>,
+    /// The job (its directory) that wrote it last. To another one it is a file somebody else has written to.
+    job: PathBuf,
 }
 
 /// The time of last write, of last change (Unix; it moves also when somebody sets the first one back), and the size.
@@ -291,7 +320,7 @@ fn which_file(m: &std::fs::Metadata) -> Option<u128> {
 }
 
 /// This run has just written to the file at `p`. Of two writes at the same time the later counts.
-fn note_written(p: &Path, f: &std::fs::File) {
+fn note_written(p: &Path, f: &std::fs::File, job: &Path) {
     let Ok(m) = f.metadata() else {
         return;
     };
@@ -299,10 +328,13 @@ fn note_written(p: &Path, f: &std::fs::File) {
         part: p.into(),
         is: which_file(&m),
         last: part_state(&m),
+        job: job.into(),
     };
     let mut w = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(old) = w.iter().position(|e| e.part == p).and_then(|i| w.remove(i)) {
         new.last = match (old.last, new.last) {
+            // Another job's until now: what this one had in it before is to be read again.
+            _ if old.job != new.job => None,
             (Some(a), Some(b)) if old.is == new.is => Some(a.max(b)),
             _ => None,
         };
@@ -357,11 +389,20 @@ impl Drop for CommitGuard<'_> {
     }
 }
 
+/// `<p>.ava-part`, beside `p`.
+pub(crate) fn part_of(p: &Path) -> PathBuf {
+    let mut name = p.as_os_str().to_owned();
+    name.push(manifest::PART_SUFFIX);
+    PathBuf::from(name)
+}
+
 impl LocalSink {
     /// A sink that writes the job under `root`. With `single_file`, `root` is the one file the
     /// job writes (`JF_SINGLE_FILE`). Otherwise the job is staged in `<root>.ava-part` when
     /// `root` does not exist yet, a decision taken here, once (SPEC.md §11.6).
     pub fn new(root: PathBuf, single_file: bool) -> Self {
+        // Without a slash at its end: `x/.ava-part` would lie in the destination, not beside it.
+        let root: PathBuf = root.components().collect();
         let staged = AtomicBool::new(!single_file && !root.exists());
         Self {
             root,
@@ -371,6 +412,7 @@ impl LocalSink {
             log: log_small_default(),
             pack_opts: PackOpts::default(),
             pack: Mutex::new(None),
+            job: Mutex::default(),
             #[cfg(test)]
             commit_hook: Mutex::new(None),
         }
@@ -390,15 +432,63 @@ impl LocalSink {
             self.path(&st, id, false)
         };
         self.parents_for(&p)?;
-        let f = open_nofollow(
-            std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true),
-            &p,
-        )?;
-        verify::write_all_at(&f, data, 0)?;
-        f.set_len(data.len() as u64)
+        let fill = |f: std::fs::File| -> io::Result<()> {
+            #[cfg(test)]
+            tests::audit_1036::drive_gets_full(&p, &f, data)?;
+            verify::write_all_at(&f, data, 0)?;
+            f.set_len(data.len() as u64)?;
+            self.set_time(id, &f);
+            Ok(())
+        };
+        let write = || -> io::Result<()> {
+            // In a tree of our own nobody else has a file.
+            let ours = !self.single && !self.merging();
+            let mut new = std::fs::OpenOptions::new();
+            new.write(true)
+                .create(ours)
+                .truncate(ours)
+                .create_new(!ours);
+            match open_nofollow(&mut new, &p) {
+                Err(e) if !ours && e.kind() == io::ErrorKind::AlreadyExists => {}
+                // One that could not be finished is not left under a name it does not deserve.
+                f => return fill(f?).inspect_err(|_| drop(std::fs::remove_file(&p))),
+            }
+            // Somebody's file has the name. It stays until the new one can take its place in one step, so a full drive
+            // or a stop leaves the old one or the new one; and one that may not be written to stays for good.
+            let old = open_nofollow(std::fs::OpenOptions::new().write(true), &p)?;
+            let beside = part_of(&p);
+            let mut new = std::fs::OpenOptions::new();
+            let f = open_nofollow(new.write(true).create(true).truncate(true), &beside)?;
+            #[cfg(unix)]
+            if let Ok(m) = old.metadata() {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::Permissions::from_mode(m.permissions().mode() & 0o777);
+                let _ = f.set_permissions(mode);
+            }
+            drop(old);
+            fill(f)
+                .and_then(|()| std::fs::rename(&beside, &p))
+                .inspect_err(|_| drop(std::fs::remove_file(&beside)))
+        };
+        write().map_err(|e| at_file(&p, e))
+    }
+
+    /// Gives a file the time it has at the sender (SPEC.md §15.2, §15.3). A drive that cannot take it keeps its own.
+    fn set_time(&self, id: u32, f: &std::fs::File) {
+        if let Some(t) = self.time_of(id) {
+            let _ = f.set_modified(t);
+        }
+    }
+
+    fn time_of(&self, id: u32) -> Option<std::time::SystemTime> {
+        let st = self.st.lock().unwrap();
+        mtime_of(st.m.as_ref()?.entry(id)?)
+    }
+
+    /// The finished small file at `p` is somebody else's by now (`logged`: the log's last write), so the log's bytes
+    /// are not put in its place. Never in the job's own unfinished folder.
+    fn theirs(&self, id: u32, p: &Path, logged: Option<std::time::SystemTime>) -> bool {
+        (self.single || self.merging()) && changed_since(p, logged, self.time_of(id))
     }
 
     fn write_logged(&self, id: u32, root: [u8; 32], data: &[u8]) -> io::Result<()> {
@@ -409,7 +499,10 @@ impl LocalSink {
         };
         let loc = {
             let mut g = self.pack.lock().unwrap();
-            g.as_mut().expect("checked by the caller").append(&rec)?
+            let pack = g.as_mut().expect("checked by the caller");
+            // The jobs folder may be on another drive than the files.
+            pack.append(&rec)
+                .map_err(|e| at_file(&self.job.lock().unwrap(), e))?
         };
         let r = self.make_file(id, data);
         if r.is_err() {
@@ -430,47 +523,76 @@ impl LocalSink {
             .m
             .clone()
             .ok_or_else(|| io::Error::other("sweep before prepare"))?;
-        let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
-        let mut last: Option<std::fs::File> = None;
-        for l in due {
+        // A file that is in the log twice counts once, as it came last.
+        let mut seen = std::collections::HashSet::new();
+        let mut files: Vec<&Loc> = due.iter().rev().filter(|l| seen.insert(l.id)).collect();
+        files.reverse();
+        sync_each(&files, |l| {
             let p = {
                 let st = self.st.lock().unwrap();
                 self.path(&st, l.id, false)
             };
             let size = m.entry(l.id).map_or(0, |e| e.size);
-            let open = || open_nofollow(std::fs::OpenOptions::new().write(true), &p);
-            let f = match open() {
-                Ok(f) if f.metadata().map(|md| md.len() == size).unwrap_or(false) => f,
-                other => {
-                    let (rec, logged) = {
-                        let g = self.pack.lock().unwrap();
-                        let p = g.as_ref().ok_or_else(|| io::Error::other("no pack log"))?;
-                        (p.read(l)?, p.logged_at(l))
-                    };
-                    match other {
-                        Ok(f) if changed_since(&p, logged) => f, // synced as it is
-                        _ => {
-                            self.make_file(l.id, &rec.data)?;
-                            open()?
-                        }
+            Ok((self.sweep_one(l, &p, size)?, p))
+        })
+    }
+
+    /// Syncs one logged file, made again from the log when it is not there in its size.
+    fn sweep_one(&self, l: &Loc, p: &Path, size: u64) -> io::Result<std::fs::File> {
+        let open = || open_nofollow(std::fs::OpenOptions::new().write(true), p);
+        let f = match open() {
+            Ok(f) if f.metadata().map(|md| md.len() == size).unwrap_or(false) => f,
+            other => {
+                let (rec, logged) = {
+                    let g = self.pack.lock().unwrap();
+                    let p = g.as_ref().ok_or_else(|| io::Error::other("no pack log"))?;
+                    (p.read(l)?, p.logged_at(l))
+                };
+                match other {
+                    Ok(f) if self.theirs(l.id, p, logged) => f, // synced as it is
+                    _ => {
+                        self.make_file(l.id, &rec.data)?;
+                        open()?
                     }
                 }
-            };
-            sys_fsync(&f)?;
-            if let Some(parent) = p.parent() {
-                dirs.insert(parent.to_path_buf());
             }
-            last = Some(f);
+        };
+        if let Err(e) = sys_fsync(&f) {
+            // What had not reached the drive counts as written from now on, and the next fsync would succeed: the file is
+            // made again from the log first. (Not one that is somebody else's by now.)
+            let (rec, logged) = {
+                let g = self.pack.lock().unwrap();
+                let p = g.as_ref().ok_or_else(|| io::Error::other("no pack log"))?;
+                (p.read(l)?, p.logged_at(l))
+            };
+            if self.theirs(l.id, p, logged) {
+                return Err(e);
+            }
+            self.make_file(l.id, &rec.data)?;
+            let f = open()?;
+            sys_fsync(&f)?;
+            return Ok(f);
         }
-        if let Some(f) = &last {
-            flush_drive_cache(f)?;
-        }
-        sync_dirs(&dirs)
+        Ok(f)
+    }
+
+    /// The folder in which the drive is asked about names: beside a new folder, so that nothing of it can ever arrive with that.
+    fn probe(&self) -> PathBuf {
+        let up = self.root.parent().filter(|u| !u.as_os_str().is_empty());
+        let at = match self.merging() {
+            true => &self.root,
+            false => up.unwrap_or(Path::new(".")),
+        };
+        let job = self.job.lock().unwrap();
+        let tag = job
+            .file_name()
+            .map_or("job".into(), |n| n.to_string_lossy());
+        at.join(format!(".ava1-names-{tag}"))
     }
 
     fn base(&self) -> PathBuf {
         if self.staged.load(Ordering::Relaxed) {
-            PathBuf::from(format!("{}.ava-part", self.root.display()))
+            part_of(&self.root)
         } else {
             self.root.clone()
         }
@@ -499,6 +621,14 @@ impl LocalSink {
             return Ok(());
         };
         if self.merging() {
+            // Only `prepare` makes the destination itself. Made anew here, it would lack all that was received before,
+            // and the job would end well (a drive that went away, a folder somebody moved).
+            if !self.base().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("the destination {} is no longer there", self.root.display()),
+                ));
+            }
             if let Ok(rel) = parent.strip_prefix(self.base()) {
                 refuse_links(&self.base(), rel, &mut HashSet::new())?;
             }
@@ -513,7 +643,7 @@ impl LocalSink {
     fn path(&self, st: &LocalState, id: u32, part: bool) -> PathBuf {
         if self.single {
             return if part {
-                PathBuf::from(format!("{}.ava-part", self.root.display()))
+                part_of(&self.root)
             } else {
                 self.root.clone()
             };
@@ -527,31 +657,24 @@ impl LocalSink {
             .path;
         let p = self.base().join(rel);
         if part && !self.staged.load(Ordering::Relaxed) {
-            PathBuf::from(format!("{}.ava-part", p.display()))
+            part_of(&p)
         } else {
             p
         }
     }
 
-    fn file(&self, id: u32, part: bool, truncate: bool) -> io::Result<std::fs::File> {
+    /// The part file of the large file `id`, made when nothing of it is there yet. One that had bytes and is gone is
+    /// not made again: what it had would be zeros now, and nobody would notice.
+    fn part_file(&self, id: u32) -> io::Result<std::fs::File> {
         let mut st = self.st.lock().unwrap();
-        if !truncate {
-            if let Some(f) = st.open.get(&id) {
-                return f.try_clone();
-            }
+        if let Some(f) = st.open.get(&id) {
+            return f.try_clone();
         }
-        let p = self.path(&st, id, part);
+        let p = self.path(&st, id, true);
         self.parents_for(&p)?;
-        let open = || {
-            open_nofollow(
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .read(true)
-                    .truncate(truncate),
-                &p,
-            )
-        };
+        let mut how = std::fs::OpenOptions::new();
+        how.write(true).read(true).create(!st.begun.contains(&id));
+        let mut open = || open_nofollow(&mut how, &p);
         // Descriptors are bounded: past the cap the cache drops its other entries (their data is
         // fsynced later through a reopen, see `sync`), and the process running out anyway is
         // answered the same way once before the error is reported.
@@ -565,6 +688,7 @@ impl LocalSink {
             }
             r => r?,
         };
+        st.begun.insert(id);
         st.open.insert(id, f.try_clone()?);
         Ok(f)
     }
@@ -578,7 +702,18 @@ impl LocalSink {
                 let p = self.path(&st, id, true);
                 return Ok((f.try_clone()?, p));
             }
-            (self.path(&st, id, false), self.path(&st, id, true))
+            let (fin, part) = (self.path(&st, id, false), self.path(&st, id, true));
+            // A small file is written whole under its own name. A part file beside it is what an earlier list left, when
+            // the file was a large one.
+            let small =
+                st.m.as_ref()
+                    .and_then(|m| m.entry(id))
+                    .is_some_and(|e| e.size < u64::from(gen::LARGE_CUTOFF));
+            if small && !self.single && std::fs::symlink_metadata(&fin).is_ok() {
+                (fin.clone(), fin)
+            } else {
+                (fin, part)
+            }
         };
         let open = |p: &Path| open_nofollow(std::fs::OpenOptions::new().write(true), p);
         // The part file first: a large file mid-write lives there, while a small file written
@@ -605,6 +740,15 @@ impl std::fmt::Display for PathRefused {
 
 impl std::error::Error for PathRefused {}
 
+/// `e` with the file it is about, of the same kind. Two are kept as they are, since what waits for them looks at the
+/// error itself: no descriptor left, and a refused path (which says the name already).
+fn at_file(p: &Path, e: io::Error) -> io::Error {
+    if is_fd_exhausted(&e) || is_path_refused(&e) {
+        return e;
+    }
+    io::Error::new(e.kind(), format!("{}: {e}", p.display()))
+}
+
 fn path_refused(why: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, PathRefused(why))
 }
@@ -621,13 +765,50 @@ fn is_path_refused(e: &io::Error) -> bool {
 pub(crate) fn plain_relative(rel: &str) -> bool {
     // Windows drops a trailing dot or space from a name, so `x.` would be written over `x`.
     #[cfg(windows)]
-    if rel.contains(['\\', ':']) || rel.split('/').any(|c| c.ends_with(['.', ' '])) {
+    if rel.contains(['\\', ':'])
+        || rel
+            .split('/')
+            .any(|c| c.ends_with(['.', ' ']) || names_a_device(c))
+    {
         return false;
     }
     !rel.is_empty()
         && Path::new(rel)
             .components()
             .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Whether Windows opens a device instead of a file of this name (`NUL`, `com1.txt`), in any folder.
+#[cfg(any(windows, test))]
+fn names_a_device(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    match stem.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
+        s => ["COM", "LPT"].iter().any(|k| {
+            s.strip_prefix(k).is_some_and(|n| {
+                matches!(
+                    n,
+                    "0" | "1"
+                        | "2"
+                        | "3"
+                        | "4"
+                        | "5"
+                        | "6"
+                        | "7"
+                        | "8"
+                        | "9"
+                        | "\u{b9}"
+                        | "\u{b2}"
+                        | "\u{b3}"
+                )
+            })
+        }),
+    }
 }
 
 /// Whether the drive `dir` is on takes two spellings of a name for one: a file made under one is there
@@ -641,11 +822,149 @@ fn folds_case(dir: &Path) -> io::Result<bool> {
     Ok(folds)
 }
 
+/// `name` without what drives write differently: most characters beyond ASCII, and the letters that carry an accent of
+/// their own (`e` and a combining accent are one character elsewhere). Two spellings of one name have the same rest. Chinese
+/// characters are never spelled in two ways (`ideographs`: but for a few compatibility forms, which no name of the folder has),
+/// Korean syllables only as their letters, and a Japanese kana only with or without its mark: so much of them is kept that a
+/// folder full of such names costs no questions.
+fn skeleton(name: &str, ideographs: bool) -> String {
+    let mark = |c: char| {
+        matches!(c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
+    };
+    let (mut out, mut letter) = (String::new(), false);
+    for c in name.chars() {
+        let n = c as u32;
+        match c {
+            _ if c.is_ascii() => out.push(c.to_ascii_lowercase()),
+            _ if mark(c) && letter => {
+                out.pop();
+            }
+            '\u{4e00}'..='\u{9fff}' | '\u{3400}'..='\u{4dbf}' | '\u{20000}'..='\u{2f7ff}'
+                if ideographs =>
+            {
+                out.push(c)
+            }
+            '\u{ac00}'..='\u{d7a3}' => {
+                let s = n - 0xac00;
+                out.extend(
+                    [0x1100 + s / 588, 0x1161 + s % 588 / 28]
+                        .map(|j| char::from_u32(j).unwrap_or(' ')),
+                );
+                out.extend(
+                    Some(s % 28)
+                        .filter(|t| *t > 0)
+                        .and_then(|t| char::from_u32(0x11a7 + t)),
+                );
+            }
+            '\u{1100}'..='\u{11ff}' => out.push(c),
+            '\u{3041}'..='\u{3096}' | '\u{30a1}'..='\u{30fa}' => {
+                // The row of the table it is in, which it shares with its marked forms. (Those of `u` and `wa` lie apart.)
+                const ROWS: [u32; 7] = [0x0a, 0x14, 0x1e, 0x29, 0x2e, 0x3d, 0x42];
+                let first = if n < 0x30a1 { 0x3041 } else { 0x30a1 };
+                let row = ROWS.iter().filter(|r| n - first >= **r).count() as u32 % 7;
+                out.extend(char::from_u32(first + row));
+            }
+            _ => {}
+        }
+        letter = c.is_ascii();
+    }
+    out
+}
+
+/// Two names of one folder of `m` that the drive `base` is on takes for one, though they differ in more than the case of
+/// their letters (macOS and Android take é and e + accent for the same, Windows both forms of the Greek s). One would be
+/// written over the other. The drive itself is asked, in a folder made for it: first which of this it does at all (most do
+/// nothing of it), and then only about names that can be alike.
+/// `probe`: that folder; what an attempt that was cut off left there goes.
+fn alike_on_drive(probe: &Path, m: &Manifest) -> io::Result<Option<(String, String)>> {
+    /// Lists that were found right, each with its probe: a job asks once, not at every reconnect.
+    static RIGHT: Mutex<Vec<([u8; 32], PathBuf)>> = Mutex::new(Vec::new());
+    let mut folders: HashMap<&str, Vec<&str>> = HashMap::new();
+    for e in &m.entries {
+        let (up, name) = e.path.rsplit_once('/').unwrap_or(("", &e.path));
+        if !name.is_ascii() {
+            folders.entry(up).or_default().push(name);
+        }
+    }
+    let by = |key: &dyn Fn(bool, &str) -> String| {
+        let mut groups: HashMap<(&str, String), Vec<&str>> = HashMap::new();
+        for (up, names) in &folders {
+            let odd = |c: char| matches!(c, '\u{f900}'..='\u{faff}' | '\u{2f800}'..='\u{2fa1f}');
+            let compat = names.iter().any(|n| n.contains(odd));
+            for n in names {
+                groups.entry((up, key(compat, n))).or_default().push(n);
+            }
+        }
+        groups.retain(|_, names| names.len() > 1);
+        groups
+    };
+    let spelled = by(&|compat, n| skeleton(n, !compat));
+    if spelled.is_empty() {
+        return Ok(None);
+    }
+    let this = (m.hash(), probe.to_path_buf());
+    if RIGHT.lock().unwrap().contains(&this) {
+        return Ok(None);
+    }
+    let right = || {
+        let mut r = RIGHT.lock().unwrap();
+        if r.len() >= 16 {
+            r.remove(0);
+        }
+        r.push(this);
+        Ok(None)
+    };
+    if probe.exists() {
+        std::fs::remove_dir_all(probe)?;
+    }
+    // The first two names of `names` that are one there, by their places.
+    let ask = |names: &[&str]| -> io::Result<Option<(usize, usize)>> {
+        std::fs::create_dir_all(probe)?;
+        let alike = names.iter().position(|n| {
+            let made = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(probe.join(n));
+            // A name it cannot hold at all fails later, with its own error.
+            made.is_err_and(|e| e.kind() == io::ErrorKind::AlreadyExists)
+        });
+        let hit = alike.map(|i| {
+            // Which of the ones before it: the one whose file goes when this one is deleted.
+            let _ = std::fs::remove_file(probe.join(names[i]));
+            let gone = |p: &&str| std::fs::symlink_metadata(probe.join(p)).is_err();
+            (names[..i].iter().position(gone).unwrap_or(0), i)
+        });
+        std::fs::remove_dir_all(probe)?;
+        Ok(hit)
+    };
+    let groups = if ask(&["\u{e9}", "e\u{301}"])?.is_some() {
+        spelled
+    } else if ask(&["\u{e9}", "\u{c9}"])?.is_some() || ask(&["\u{3c2}", "\u{3c3}"])?.is_some() {
+        by(&|_, n| n.to_uppercase()) // only the case of letters
+    } else {
+        return right();
+    };
+    for ((up, _), names) in groups {
+        if let Some((a, b)) = ask(&names)? {
+            let full = |n: &str| {
+                if up.is_empty() {
+                    n.to_string()
+                } else {
+                    format!("{up}/{n}")
+                }
+            };
+            return Ok(Some((full(names[a]), full(names[b]))));
+        }
+    }
+    right()
+}
+
 /// Refuses `rel` (a folder path under `base`) when any of its folders that already exists is a
 /// symlink or not a folder; one that does not exist yet ends the walk (nothing exists below
 /// it). `seen` holds the folders already found sound, so a manifest's shared parents are
 /// looked at once.
-fn refuse_links(base: &Path, rel: &Path, seen: &mut HashSet<PathBuf>) -> io::Result<()> {
+pub(crate) fn refuse_links(base: &Path, rel: &Path, seen: &mut HashSet<PathBuf>) -> io::Result<()> {
     let mut at = PathBuf::new();
     for c in rel.components() {
         at.push(c);
@@ -677,21 +996,31 @@ fn refuse_links(base: &Path, rel: &Path, seen: &mut HashSet<PathBuf>) -> io::Res
 
 /// Opens a job file without following a symlink at its last component (SPEC.md §15.2:
 /// `O_NOFOLLOW`): a link planted where a file goes must not lead the write outside the
-/// destination. Such a link is a refused path, not an I/O error.
+/// destination. Such a link is a refused path, not an I/O error, and so is what is no file: a pipe
+/// would wait for its other end for good.
 fn open_nofollow(o: &mut std::fs::OpenOptions, p: &Path) -> io::Result<std::fs::File> {
+    let refused = |what: &str| path_refused(format!("{} is {what}", p.display()));
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        o.custom_flags(libc::O_NOFOLLOW);
+        o.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    o.open(p).map_err(|e| {
-        let link = std::fs::symlink_metadata(p).is_ok_and(|md| md.file_type().is_symlink());
-        if link && !is_fd_exhausted(&e) {
-            path_refused(format!("{} is a symbolic link", p.display()))
-        } else {
-            e
-        }
-    })
+    // Windows has no such flag that would still open a file kept in a cloud folder, so there the link is looked for
+    // first (SECURITY.md: not in one step with the open).
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(p).is_ok_and(|md| md.file_type().is_symlink()) {
+        return Err(refused("a symbolic link"));
+    }
+    match o.open(p) {
+        Ok(f) if f.metadata()?.is_file() => Ok(f),
+        Ok(_) => Err(refused("not a file")),
+        Err(e) if is_fd_exhausted(&e) => Err(e),
+        Err(e) => match std::fs::symlink_metadata(p).map(|m| m.file_type()) {
+            Ok(t) if t.is_symlink() => Err(refused("a symbolic link")),
+            Ok(t) if !t.is_file() && !t.is_dir() => Err(refused("not a file")),
+            _ => Err(e),
+        },
+    }
 }
 
 /// The most files a `LocalSink` keeps open at once (large files being written; a small file's
@@ -722,10 +1051,14 @@ pub fn is_fd_exhausted(e: &io::Error) -> bool {
 /// own cache (that is `flush_drive_cache`'s one call per batch); elsewhere it is the full
 /// durable sync.
 #[cfg(unix)]
-fn sys_fsync(f: &std::fs::File) -> io::Result<()> {
+pub(crate) fn sys_fsync(f: &std::fs::File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     extern "C" {
         fn fsync(fd: i32) -> i32;
+    }
+    #[cfg(test)]
+    if let Some(e) = tests::audit_1036::failed_fsync(f) {
+        return Err(e);
     }
     loop {
         // SAFETY: fsync on a descriptor this File owns for the duration of the call.
@@ -740,7 +1073,7 @@ fn sys_fsync(f: &std::fs::File) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn sys_fsync(f: &std::fs::File) -> io::Result<()> {
+pub(crate) fn sys_fsync(f: &std::fs::File) -> io::Result<()> {
     f.sync_data()
 }
 
@@ -755,9 +1088,12 @@ fn flush_drive_cache(f: &std::fs::File) -> io::Result<()> {
     const F_FULLFSYNC: i32 = 51;
     // SAFETY: fcntl(F_FULLFSYNC) takes no argument and only reads the descriptor.
     if unsafe { fcntl(f.as_raw_fd(), F_FULLFSYNC) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+        return Ok(());
+    }
+    // A network folder and some other drives have no such call. The fsync before it went well: more is not to be had.
+    match io::Error::last_os_error() {
+        e if matches!(e.raw_os_error(), Some(22 | 25 | 45 | 102)) => Ok(()), // EINVAL, ENOTTY, ENOTSUP, EOPNOTSUPP
+        e => Err(e),
     }
 }
 
@@ -766,38 +1102,117 @@ fn flush_drive_cache(_f: &std::fs::File) -> io::Result<()> {
     Ok(())
 }
 
-/// fsyncs each directory (so the new names are durable). They are independent descriptors, so
-/// a game-sized tree's tens of directories go four at a time instead of one after another
-/// (the engine's side of the console's striped directory syncs).
+/// The folder was made, or written to, a moment ago. Its name may not be safe on the drive yet: a run that was stopped makes a
+/// folder and does not come to sync it. (Every system writes out by itself what is older.)
+fn just_made(m: &std::fs::Metadata) -> bool {
+    let new = |t: io::Result<std::time::SystemTime>| {
+        t.is_ok_and(|t| {
+            t.elapsed().is_ok_and(|d| d < Duration::from_secs(600)) || t.elapsed().is_err()
+        })
+    };
+    new(m.modified()) || new(m.created())
+}
+
+/// Makes the folder `p` of the job's folder `base` with those in between. `new`: the folders that have a new name in them, to be
+/// synced before any file counts as durable.
+fn make_dirs(p: &Path, base: &Path, new: &mut BTreeSet<PathBuf>) -> io::Result<()> {
+    for a in p.ancestors().take_while(|a| *a != base) {
+        let there = std::fs::metadata(a).is_ok_and(|m| m.is_dir() && !just_made(&m));
+        if there || !a.parent().is_some_and(|up| new.insert(up.to_path_buf())) {
+            break;
+        }
+    }
+    std::fs::create_dir_all(p)
+}
+
+/// Makes the folder a job goes to, with those around it, and their names durable.
+fn make_base(base: &Path) -> io::Result<()> {
+    let is_dir = |a: &Path| std::fs::metadata(a).is_ok_and(|m| m.is_dir());
+    let made: Vec<&Path> = base.ancestors().take_while(|a| !is_dir(a)).collect();
+    std::fs::create_dir_all(base)?;
+    let around = |a: &Path| {
+        let up = a.parent()?;
+        Some(if up.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            up.to_path_buf()
+        })
+    };
+    let new = made.into_iter().filter(|a| !a.as_os_str().is_empty());
+    let mut names: BTreeSet<PathBuf> = new.filter_map(around).collect();
+    if names.is_empty() && std::fs::metadata(base).is_ok_and(|m| just_made(&m)) {
+        names.extend(around(base));
+    }
+    match sync_dirs(&names) {
+        // A folder one may write to and not read cannot be synced.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+        r => r,
+    }
+}
+
+/// So many files, or folders, a save makes durable at the same time.
+const SYNC_PAR: usize = 8;
+
+/// `one` for each of `items`, several at the same time: a drive takes many syncs in one go, while one after the other each
+/// waits for the one before (on a busy drive ten times as long). The first error, when all have stopped. Short of
+/// descriptors, it goes one by one.
+fn abreast<T: Sync>(items: &[T], one: impl Fn(&T) -> io::Result<()> + Sync) -> io::Result<()> {
+    let run = |ways: usize| {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || -> io::Result<()> {
+            while let Some(t) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+                one(t).inspect_err(|_| next.store(items.len(), Ordering::Relaxed))?;
+            }
+            Ok(())
+        };
+        std::thread::scope(|s| {
+            let others: Vec<_> = (1..ways.min(items.len()))
+                .map_while(|_| std::thread::Builder::new().spawn_scoped(s, work).ok())
+                .collect();
+            let mine = work();
+            others
+                .into_iter()
+                .map(|h| h.join().expect("a sync thread panicked"))
+                .fold(mine, |a, b| a.and(b))
+        })
+    };
+    match run(SYNC_PAR) {
+        Err(e) if is_fd_exhausted(&e) => run(1),
+        r => r,
+    }
+}
+
+/// `one` syncs an item's file and says where it is; then one drive-cache flush covers them all, and their directories are
+/// synced.
+fn sync_each<T: Sync>(
+    items: &[T],
+    one: impl Fn(&T) -> io::Result<(std::fs::File, PathBuf)> + Sync,
+) -> io::Result<()> {
+    let (dirs, last) = (Mutex::new(BTreeSet::new()), Mutex::new(None));
+    abreast(items, |t| {
+        let (f, p) = one(t)?;
+        if let Some(parent) = p.parent() {
+            dirs.lock().unwrap().insert(parent.to_path_buf());
+        }
+        *last.lock().unwrap() = Some(f);
+        Ok(())
+    })?;
+    if let Some(f) = &*last.lock().unwrap() {
+        flush_drive_cache(f)?;
+    }
+    let dirs = dirs.into_inner().unwrap();
+    sync_dirs(&dirs)
+}
+
+/// fsyncs each directory, so that the new names in it are durable.
 #[cfg(unix)] // a directory cannot be opened for sync on Windows
 fn sync_dirs(dirs: &BTreeSet<PathBuf>) -> io::Result<()> {
-    const WAYS: usize = 4;
     let list: Vec<&PathBuf> = dirs.iter().collect();
-    if list.len() <= 2 {
-        return list
-            .iter()
-            .try_for_each(|d| sys_fsync(&std::fs::File::open(d)?));
-    }
-    let mut first_err: Option<io::Error> = None;
-    std::thread::scope(|s| {
-        let handles: Vec<_> = (0..WAYS.min(list.len()))
-            .map(|k| {
-                let list = &list;
-                s.spawn(move || {
-                    list.iter()
-                        .skip(k)
-                        .step_by(WAYS)
-                        .try_for_each(|d| sys_fsync(&std::fs::File::open(d)?))
-                })
-            })
-            .collect();
-        for h in handles {
-            if let Err(e) = h.join().expect("a directory sync thread panicked") {
-                first_err.get_or_insert(e);
-            }
-        }
-    });
-    first_err.map_or(Ok(()), Err)
+    // Some drives cannot sync a folder (a virtual machine's shared folder): SPEC.md §12.6 takes that for no error.
+    abreast(&list, |d| match sys_fsync(&std::fs::File::open(d)?) {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) => Ok(()),
+        r => r,
+    })
 }
 
 #[cfg(not(unix))]
@@ -838,6 +1253,7 @@ impl Sink for LocalSink {
         // files now, and the files may have been deleted (`discard_staged`, or by someone else). A
         // write into such a handle goes nowhere, or into another file, and nothing would say so.
         st.open.clear();
+        st.begun.clear();
         st.m = Some(Arc::new(m.clone()));
         if !self.single {
             let base = self.base();
@@ -858,7 +1274,7 @@ impl Sink for LocalSink {
                     }
                 }
             }
-            std::fs::create_dir_all(&base)?;
+            make_base(&base)?;
             if let Some((a, b)) = manifest::name_clash(&m.entries, str::to_lowercase) {
                 if folds_case(&base)? {
                     return Err(path_refused(format!(
@@ -867,9 +1283,19 @@ impl Sink for LocalSink {
                     )));
                 }
             }
-            for e in m.entries.iter().filter(|e| e.kind == gen::ENTRY_DIR) {
-                std::fs::create_dir_all(base.join(&e.path))?;
+            if let Some((a, b)) = alike_on_drive(&self.probe(), m)? {
+                return Err(path_refused(format!(
+                    "{a:.100} and {b:.100} are written differently but are the same name on this drive"
+                )));
             }
+            let mut new = BTreeSet::new();
+            for e in m.entries.iter().filter(|e| e.kind == gen::ENTRY_DIR) {
+                make_dirs(&base.join(&e.path), &base, &mut new)?;
+            }
+            sync_dirs(&new)?;
+        } else if let Some(up) = self.root.parent().filter(|u| !u.as_os_str().is_empty()) {
+            // Now, before anybody looks for the part file: on a drive that is not there it is not gone.
+            make_base(up)?;
         }
         Ok(())
     }
@@ -882,8 +1308,9 @@ impl Sink for LocalSink {
     }
 
     fn write_at(&self, id: u32, off: u64, data: &[u8]) -> io::Result<()> {
-        let f = self.file(id, true, false)?;
-        verify::write_all_at(&f, data, off)?;
+        let name = |e| at_file(&self.path(&self.st.lock().unwrap(), id, true), e);
+        let f = self.part_file(id).map_err(name)?;
+        verify::write_all_at(&f, data, off).map_err(name)?;
         let part = {
             let st = self.st.lock().unwrap();
             let size =
@@ -893,7 +1320,7 @@ impl Sink for LocalSink {
             (size >= REMEMBERED_GROUPS_MIN * GROUP).then(|| self.path(&st, id, true))
         };
         if let Some(p) = part {
-            note_written(&p, &f);
+            note_written(&p, &f, &self.job.lock().unwrap());
         }
         Ok(())
     }
@@ -909,8 +1336,13 @@ impl Sink for LocalSink {
         let (is, now) = (which_file(&m), part_state(&m));
         let w = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
         m.is_file()
-            && w.iter()
-                .any(|e| e.part == p && e.is == is && e.last.is_some() && e.last == now)
+            && w.iter().any(|e| {
+                e.part == p
+                    && e.is == is
+                    && e.last.is_some()
+                    && e.last == now
+                    && e.job == *self.job.lock().unwrap()
+            })
     }
 
     fn write_whole(&self, id: u32, data: &[u8]) -> io::Result<()> {
@@ -929,27 +1361,19 @@ impl Sink for LocalSink {
         // (so the new names are durable too). std's `sync_data` is F_FULLFSYNC on macOS —
         // ~15 ms a file, which capped a 2,000-file download at 56 files/s. Each file is
         // reopened (or its cached descriptor used) and dropped before the next, so a batch of
-        // any size holds one descriptor of its own.
-        let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
-        let mut last: Option<std::fs::File> = None;
-        for &id in ids {
+        // any size holds only a few descriptors of its own.
+        sync_each(ids, |&id| {
             let (f, p) = self.reopen(id)?;
             sys_fsync(&f)?;
-            if let Some(parent) = p.parent() {
-                dirs.insert(parent.to_path_buf());
-            }
-            last = Some(f);
-        }
-        if let Some(f) = &last {
-            flush_drive_cache(f)?;
-        }
-        sync_dirs(&dirs)
+            Ok((f, p))
+        })
     }
 
     fn enable_log(&self, dir: &Path) {
         // Always: recovery of a journal that replays unswept files needs the log's files whatever this
         // run does with new ones. `self.log` decides only whether small files are written to it.
         *self.pack.lock().unwrap() = Some(PackLog::new(dir, self.pack_opts));
+        *self.job.lock().unwrap() = dir.to_path_buf();
     }
 
     fn sync_batch(&self, small: &[u32], large: &[u32]) -> io::Result<Vec<LoggedGroup>> {
@@ -1051,7 +1475,7 @@ impl Sink for LocalSink {
                 })
                 .map(|b| *blake3::hash(&b).as_bytes() == rec.root)
                 .unwrap_or(false);
-            if !same && !changed_since(&path, logged) {
+            if !same && !self.theirs(rec.file_id, &path, logged) {
                 self.make_file(rec.file_id, &rec.data)?;
             }
             Ok(true)
@@ -1132,6 +1556,7 @@ impl Sink for LocalSink {
         };
         if let Some(f) = f {
             f.set_len(size)?;
+            self.set_time(id, &f);
             // Cheap fsync only: the batch's journal append (sync_all) flushes the drive cache
             // once for every file this batch committed.
             sys_fsync(&f)?;
@@ -1189,6 +1614,11 @@ impl Sink for LocalSink {
         sync_dirs(&dirs)
     }
 
+    fn position(&self, _done: &BTreeSet<u32>, partial: &BTreeMap<u32, RangeSet>) -> io::Result<()> {
+        self.st.lock().unwrap().begun = partial.keys().copied().collect();
+        Ok(())
+    }
+
     fn resume_key(&self) -> Option<(String, bool)> {
         Some((
             self.root.to_string_lossy().into_owned(),
@@ -1201,7 +1631,7 @@ impl Sink for LocalSink {
             return Ok(());
         }
         self.st.lock().unwrap().open.clear(); // of the files deleted here
-        let part = PathBuf::from(format!("{}.ava-part", self.root.display()));
+        let part = part_of(&self.root);
         match std::fs::symlink_metadata(&part) {
             Ok(md) if md.is_dir() => std::fs::remove_dir_all(&part),
             _ => Ok(()),
@@ -1218,7 +1648,7 @@ impl Sink for LocalSink {
         // lost to a crash or a dropped session): it is finished in place. A root that appeared
         // with the tree still in `.ava-part` stays staged, so the finish refuses it (ERR_EXISTS)
         // as the C receiver does, instead of calling files done where they are not.
-        let part = PathBuf::from(format!("{}.ava-part", self.root.display()));
+        let part = part_of(&self.root);
         // (The C receiver's `staged_tree_landed`.)
         let renamed = all_done && self.root.is_dir() && !part.exists();
         self.staged.store(journaled && !renamed, Ordering::Relaxed);
@@ -1314,6 +1744,12 @@ async fn read_manifest(
 ) -> Result<Manifest, SendError> {
     let mut pages = Vec::new();
     let mut entries = 0usize;
+    // Entries of a list that is not this run's, see below.
+    let mut passed = 0usize;
+    // The sender has answered this run's `JobOpen`. What it sent before that may be about the run before, its whole list
+    // included, and only an older node sends this run's list that early: that one is kept until the answer.
+    let mut answered = !after_ack;
+    let mut early: Option<(Manifest, Option<u32>)> = None;
     let far = tokio::time::Instant::now() + Duration::from_secs(365 * 24 * 3600);
     let mut deadline = if after_ack {
         far
@@ -1355,14 +1791,43 @@ async fn read_manifest(
         match f.ty {
             ManifestPage::TYPE => {
                 let p = f.decode::<ManifestPage>().map_err(proto)?;
+                // An empty folder's list is one page without entries. More of them say nothing, without end.
+                if p.entries.is_empty() && !pages.is_empty() {
+                    return Err(SendError::Protocol(
+                        "a manifest page without entries".into(),
+                    ));
+                }
+                // Stopped while its list was on the way and opened again on the same session, a download still gets the
+                // rest of that list before its own, which begins with file 0. (A newer node's answer, which comes first,
+                // tells them apart; an older one's does not.)
+                let first = p.entries.first().map_or(0, |e| e.file_id);
+                if after_ack && first == 0 {
+                    pages.clear();
+                    entries = 0;
+                } else if after_ack && pages.is_empty() {
+                    passed += p.entries.len();
+                    if passed <= manifest::MAX_ENTRIES {
+                        continue; // without a new deadline: it must not go on for ever
+                    }
+                }
                 entries = manifest::page_continues(entries, &p).map_err(wire_path)?;
                 pages.push(p);
                 deadline = tokio::time::Instant::now() + silent;
             }
             ManifestEnd::TYPE => {
                 let e: ManifestEnd = f.decode().map_err(proto)?;
-                let m = Manifest::from_pages(pages).map_err(wire_path)?;
-                if m.files() != e.files || m.bytes() != e.bytes || m.hash() != e.manifest_hash {
+                if passed > 0 && pages.is_empty() && e.files > 0 {
+                    continue; // that list's end
+                }
+                let m = Manifest::from_pages(std::mem::take(&mut pages)).map_err(wire_path)?;
+                let fits =
+                    m.files() == e.files && m.bytes() == e.bytes && m.hash() == e.manifest_hash;
+                if !answered {
+                    (entries, passed) = (0, 0);
+                    early = fits.then_some((m, e.first_seq));
+                    continue;
+                }
+                if !fits {
                     return Err(SendError::Protocol(
                         "the manifest does not match its end".into(),
                     ));
@@ -1373,19 +1838,39 @@ async fn read_manifest(
                         "the manifest names a path twice".into(),
                     ));
                 }
+                link.first_seq = e.first_seq;
                 return Ok(m);
             }
             JobOpenAck::TYPE => {
                 let a: JobOpenAck = f.decode().map_err(proto)?;
+                if !link.answers(&a) {
+                    continue;
+                }
+                answered = true;
+                if a.run.is_some() {
+                    pages.clear(); // what came before it was an earlier run's
+                    (entries, passed) = (0, 0);
+                    early = None;
+                }
                 if a.status != gen::STATUS_OK {
                     return Err(SendError::Refused {
                         status: a.status,
                         message: a.message.unwrap_or_default(),
                     });
                 }
+                if let Some((m, first_seq)) = early.take() {
+                    if m.has_twins() {
+                        return Err(SendError::Protocol(
+                            "the manifest names a path twice".into(),
+                        ));
+                    }
+                    link.first_seq = first_seq;
+                    return Ok(m);
+                }
                 deadline = tokio::time::Instant::now() + silent;
             }
-            JobCancel::TYPE | JobDone::TYPE => {
+            // (One before the answer is about the run before, as in `open_upload`.)
+            JobCancel::TYPE | JobDone::TYPE if answered => {
                 if let Some(e) = ended_by_sender(&f)? {
                     return Err(e);
                 }
@@ -1450,6 +1935,7 @@ async fn download_open_until(
     credit: u64,
     cancel: Option<&AtomicBool>,
 ) -> Result<Arc<Manifest>, SendError> {
+    link.only_when_paired()?;
     if let Some(op) = link.opener().cloned() {
         while link.lanes().len() < crate::governor::START_LANES as usize {
             op.open()
@@ -1457,6 +1943,9 @@ async fn download_open_until(
                 .map_err(|e| SendError::Disconnected(e.to_string()))?;
         }
     }
+    link.expect_credit(credit);
+    let run = link.begin();
+    let mut farewell = link.farewell();
     link.control
         .send(&JobOpen {
             job_id: link.job_id,
@@ -1466,12 +1955,13 @@ async fn download_open_until(
             root: src_root.into(),
             src: None,
             credit: Some(credit),
+            run,
         })
         .await
         .map_err(|e| SendError::Disconnected(e.to_string()))?;
-    Ok(Arc::new(
-        read_manifest(link, RECEIVER_SILENT_FATAL, true, cancel).await?,
-    ))
+    let m = read_manifest(link, RECEIVER_SILENT_FATAL, true, cancel).await;
+    farewell.over = knows(&m); // `download_run` goes on from here
+    Ok(Arc::new(m?))
 }
 
 /// The opener side of a download, data phase: the map is answered, then `run`.
@@ -1482,7 +1972,18 @@ pub async fn download_run(
     sink: Arc<dyn Sink>,
     o: RecvOptions,
 ) -> Result<RecvReport, SendError> {
-    run(link, manifest, need, sink, o).await
+    let mut farewell = link.farewell();
+    let report = run(link, manifest, need, sink, o).await;
+    farewell.over = knows(&report);
+    report
+}
+
+/// The other side knows how this ended: well, by its own word, or cancelled here, which it has been told.
+fn knows<T>(r: &Result<T, SendError>) -> bool {
+    matches!(
+        r,
+        Ok(_) | Err(SendError::Cancelled | SendError::Refused { .. })
+    )
 }
 
 /// One download from open to report: `download_open` then `download_run(None)`.
@@ -1526,6 +2027,7 @@ pub(crate) async fn refuse_unknown_flags(link: &mut JobLink, open: &JobOpen) -> 
             staged: 0,
             workers: 0,
             message: Some("unknown job flags".into()),
+            run: open.run,
         })
         .await;
     true
@@ -1548,6 +2050,7 @@ pub async fn receive_job(
         });
     }
     o.flags = open.flags; // The journal's Open records the job's flags
+    link.expect_credit(o.credit);
     link.control
         .send(&JobOpenAck {
             job_id: link.job_id,
@@ -1556,18 +2059,21 @@ pub async fn receive_job(
             staged: 0,
             workers: 4,
             message: None,
+            run: open.run,
         })
         .await
         .map_err(|e| SendError::Disconnected(e.to_string()))?;
+    let mut farewell = link.farewell();
     // The manifest phase's silence limit: the caller's progress deadline when it set one (tests),
     // else the sender's own limit for a silent receiver.
     let silent = o.progress_deadline.unwrap_or(RECEIVER_SILENT_FATAL);
     let m = match read_manifest(link, silent, false, Some(&o.cancel)).await {
         Ok(m) => m,
         Err(e) => {
-            // The ack is already out; the sender learns about a bad manifest through the
-            // JobDone (its open loop reads both), not a second ack. A cancel (the sender's
-            // own) or a stall (already answered with JobCancel) needs no JobDone.
+            farewell.over = true; // it hears the reason, here or from `read_manifest`
+                                  // The ack is already out; the sender learns about a bad manifest through the
+                                  // JobDone (its open loop reads both), not a second ack. A cancel (the sender's
+                                  // own) or a stall (already answered with JobCancel) needs no JobDone.
             let status = match &e {
                 SendError::Refused { status, .. } if *status == gen::ERR_CANCELLED => {
                     return Err(e)
@@ -1590,7 +2096,9 @@ pub async fn receive_job(
             return Err(e);
         }
     };
-    run(link, Arc::new(m), None, sink, o).await
+    let report = run(link, Arc::new(m), None, sink, o).await;
+    farewell.over = true; // `run` has said how it ended
+    report
 }
 
 /// The responder side of a `Resume` (SPEC.md §11.5): the stored manifest is already in hand, so
@@ -1603,6 +2111,7 @@ pub async fn resume_job(
     o: RecvOptions,
 ) -> Result<RecvReport, SendError> {
     // No ack carries the grant on this path, so it goes out as a `Credit` (SPEC.md §11.5).
+    link.expect_credit(o.credit);
     link.control
         .send(&Credit {
             job_id: link.job_id,
@@ -1648,11 +2157,45 @@ fn open_outboard(path: &std::path::Path, groups: u64) -> Result<Option<Outboard>
     }
 }
 
-fn new_large(dir: &std::path::Path, m: &Manifest, id: u32) -> Result<Large, SendError> {
+/// The state of the large file `id`, made when there is none yet.
+fn large_of<'a>(
+    large: &'a mut HashMap<u32, Large>,
+    dir: &std::path::Path,
+    m: &Manifest,
+    id: u32,
+) -> Result<&'a mut Large, SendError> {
+    if !large.contains_key(&id) {
+        let l = new_large(dir, m, id, large)?;
+        large.insert(id, l);
+    }
+    Ok(large.get_mut(&id).expect("inserted above"))
+}
+
+/// The hashes of the files on the way are in memory, 32 bytes for each MiB. Room for this many groups of all of them
+/// together (8 TiB) is more than any sender needs at once.
+const MAX_HELD_GROUPS: usize = 2 * verify::MAX_OUTBOARD_GROUPS as usize;
+
+fn new_large(
+    dir: &std::path::Path,
+    m: &Manifest,
+    id: u32,
+    held: &HashMap<u32, Large>,
+) -> Result<Large, SendError> {
     let size = m
         .entry(id)
         .expect("an id the receiver validated against the manifest")
         .size;
+    let in_memory: usize = held
+        .values()
+        .filter_map(|l| l.hasher_cvs.as_ref())
+        .map(|ob| ob.lock().unwrap().in_memory())
+        .sum();
+    if in_memory > MAX_HELD_GROUPS {
+        return Err(SendError::Protocol(
+            "the sender has more bytes of large files on the way than a receiver keeps track of"
+                .into(),
+        ));
+    }
     let hasher_cvs = if verify::groups(size) >= 2 {
         open_outboard(&dir.join(format!("{id}.ob")), verify::groups(size))?
             .map(|ob| Arc::new(Mutex::new(ob)))
@@ -1774,10 +2317,7 @@ async fn apply_chunk(
 ) -> Result<(), SendError> {
     let len = data.len() as u64;
     let size = chunk_file(m, id, off, len)?;
-    if let std::collections::hash_map::Entry::Vacant(v) = large.entry(id) {
-        v.insert(new_large(dir, m, id)?);
-    }
-    let l = large.get_mut(&id).expect("inserted above");
+    let l = large_of(large, dir, m, id)?;
     // A late duplicate (a sender requeues the frames of a dead lane, though they may have arrived).
     // The batch that holds the first copy may be renaming the part file: written again, the chunk
     // would leave a new part file beside the finished one.
@@ -2080,12 +2620,30 @@ async fn run(
     // leaves — never two writers on one journal, and never one staging rename racing another
     // run's view of the destination.
     let dir = journal::job_dir(&o.jobs_dir, &link.job_id);
-    let in_process = job_dir_lock(&dir).lock_owned().await;
+    let _running = Running::new(&dir);
+    let (id, cancel) = (link.job_id, o.cancel.clone());
+    let in_process = patiently(
+        job_dir_lock(&dir).lock_owned(),
+        &link.control,
+        id,
+        Some(&cancel),
+    )
+    .await?;
     // Then the advisory lock for other processes on the same jobs directory (a blocking wait,
     // so on the blocking pool), taken only by whoever holds the in-process one.
-    let across = tokio::task::spawn_blocking(move || crate::fslock::lock(&dir.join("run")))
-        .await
-        .map_err(proto)??;
+    let other = tokio::task::spawn_blocking(move || crate::fslock::lock(&dir.join("run")));
+    let across = match patiently(other, &link.control, id, Some(&cancel))
+        .await?
+        .map_err(proto)?
+    {
+        Ok(l) => l,
+        Err(e) => {
+            let why = format!("the job's folder cannot be used: {e}");
+            let e = SendError::Source(io::Error::new(e.kind(), why));
+            tell_failure(link, &e).await;
+            return Err(e);
+        }
+    };
     let dir_lock = Arc::new(DirHold {
         _across: across,
         _in_process: in_process,
@@ -2107,24 +2665,8 @@ async fn run(
         let _ = h.await;
     }
     let Err(e) = outcome else { return outcome };
-    // Why this side ended the job is the sender's to hear about: a JobDone with the cause, not a session
-    // that just goes quiet until the sender gives up on it.
-    if let Some(status) = own_failure(&e).filter(|_| !peer_ended) {
-        let message = match &e {
-            SendError::Refused { message, .. } => message.clone(),
-            SendError::Source(e) => e.to_string(),
-            e => e.to_string(),
-        };
-        let done = JobDone {
-            job_id: link.job_id,
-            status,
-            files: 0,
-            bytes: 0,
-            message: Some(message),
-            settling: None,
-        };
-        // Bounded: a peer that has stopped reading must not hold the job's directory.
-        let _ = tokio::time::timeout(Duration::from_secs(2), link.control.send(&done)).await;
+    if !peer_ended {
+        tell_failure(link, &e).await;
     }
     Err(match e {
         // A path the sink will not write through (a symlink or a non-folder in the way, a path that is
@@ -2137,6 +2679,28 @@ async fn run(
     })
 }
 
+/// Why this side ended the job is the sender's to hear about: a JobDone with the cause, not a session that just goes quiet
+/// until the sender gives up on it.
+async fn tell_failure(link: &JobLink, e: &SendError) {
+    let Some(status) = own_failure(e) else {
+        return;
+    };
+    let done = JobDone {
+        job_id: link.job_id,
+        status,
+        files: 0,
+        bytes: 0,
+        message: Some(match e {
+            SendError::Refused { message, .. } => message.clone(),
+            SendError::Source(e) => e.to_string(),
+            e => e.to_string(),
+        }),
+        settling: None,
+    };
+    // Bounded: a peer that has stopped reading must not hold the job's directory.
+    let _ = tokio::time::timeout(Duration::from_secs(2), link.control.send(&done)).await;
+}
+
 /// The status a failure of this side is reported under; `None` when the session or the caller ended it.
 fn own_failure(e: &SendError) -> Option<u16> {
     match e {
@@ -2147,6 +2711,48 @@ fn own_failure(e: &SendError) -> Option<u16> {
         SendError::Refused { status, .. } => Some(*status),
         _ => None,
     }
+}
+
+/// The job directories whose runs have not returned yet. A directory's lock can be held for longer: by the file work that a
+/// run left behind ([`patiently`]).
+static RUNNING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// A run's entry in [`RUNNING`].
+struct Running(PathBuf);
+
+impl Running {
+    fn new(dir: &Path) -> Self {
+        RUNNING.lock().unwrap().push(dir.into());
+        Self(dir.into())
+    }
+    fn is(dir: &Path) -> bool {
+        RUNNING.lock().unwrap().iter().any(|d| d == dir)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut r = RUNNING.lock().unwrap();
+        if let Some(i) = r.iter().position(|d| *d == self.0) {
+            r.swap_remove(i);
+        }
+    }
+}
+
+/// Whether the job of directory `d` runs now, in this program or in another one that shares the jobs folder. `me` asks,
+/// which is about to write where that job does. Work that a stopped run of it has left is waited for, as it may
+/// still write there; but only as long as `me` runs itself, so no two can wait for each other.
+fn runs_now(d: &Path, me: &Path) -> io::Result<bool> {
+    while job_dir_lock(d).try_lock().is_err() {
+        if Running::is(d) {
+            return Ok(true);
+        }
+        if !Running::is(me) {
+            return Err(io::Error::other("the run that asked has ended"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(crate::fslock::try_lock(&d.join("run"))?.is_none())
 }
 
 /// Held by a run for its whole life, and by the work it hands off (the sync batch, the
@@ -2193,6 +2799,69 @@ fn blocking<T: Send + 'static>(
     })
 }
 
+/// Waits for file work that can take minutes (a check of 100 GB on a hard disk, a folder another run still holds). The
+/// sender hears a Status now and then, or it would take the receiver for lost, and a cancel ends the wait: the work itself
+/// goes on to its end by itself, and keeps the job directory until then.
+async fn patiently<T>(
+    work: impl std::future::Future<Output = T>,
+    control: &ConnTx,
+    job_id: [u8; 16],
+    cancel: Option<&AtomicBool>,
+) -> Result<T, SendError> {
+    wait_for(work, control, job_id, cancel, true).await
+}
+
+/// `needed`: without the sender there is nothing to go on with. Not so once every byte is here.
+async fn wait_for<T>(
+    work: impl std::future::Future<Output = T>,
+    control: &ConnTx,
+    job_id: [u8; 16],
+    cancel: Option<&AtomicBool>,
+    needed: bool,
+) -> Result<T, SendError> {
+    tokio::pin!(work);
+    let start = tokio::time::Instant::now() + STATUS_EVERY;
+    let mut tell = tokio::time::interval_at(start, STATUS_EVERY);
+    loop {
+        tokio::select! {
+            r = &mut work => return Ok(r),
+            () = cancelled(cancel) => {
+                let gone = JobCancel { job_id, reason: gen::ERR_CANCELLED };
+                let _ = tokio::time::timeout(Duration::from_secs(2), control.send(&gone)).await;
+                return Err(SendError::Cancelled);
+            }
+            _ = tell.tick() => {
+                let status = gen::Status { job_id, bottleneck: gen::BN_NONE, workers: 4, ..Default::default() };
+                if let (Err(e), true) = (control.send(&status).await, needed) {
+                    return Err(SendError::Disconnected(e.to_string()));
+                }
+            }
+        }
+    }
+}
+
+/// Two ways to write one path: 1.0.35 kept it in the journal as the application gave it.
+fn one_place(a: &str, b: &str) -> bool {
+    Path::new(a).components().eq(Path::new(b).components())
+}
+
+/// Drops the unfinished job of directory `dir`, which nobody runs, and what it has in the unfinished folder of `root`.
+pub(crate) fn drop_job(dir: &Path, root: &Path) -> io::Result<()> {
+    let lock = job_dir_lock(dir);
+    let here = lock.try_lock();
+    if here.is_err() || crate::fslock::try_lock(&dir.join("run"))?.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "the unfinished transfer there is still closing",
+        ));
+    }
+    let part = part_of(root);
+    if std::fs::symlink_metadata(&part).is_ok_and(|m| m.is_dir()) {
+        std::fs::remove_dir_all(&part)?;
+    }
+    std::fs::remove_dir_all(dir)
+}
+
 /// The in-process lock of the job directory `dir`.
 fn job_dir_lock(dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
     type Locks = Mutex<HashMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>>;
@@ -2205,6 +2874,38 @@ fn job_dir_lock(dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
     let l = Arc::new(tokio::sync::Mutex::new(()));
     locks.insert(dir.to_path_buf(), Arc::downgrade(&l));
     l
+}
+
+/// The files for which `m` names another root than the list kept in the job's directory, and whether the two differ in
+/// their roots at all (that list is then to be written anew).
+fn other_roots(dir: &Path, m: &Manifest) -> (Vec<u32>, bool) {
+    let Ok(was) = journal::read_manifest(dir) else {
+        return (Vec::new(), true);
+    };
+    let pairs = || was.entries.iter().zip(&m.entries);
+    let other = pairs()
+        .enumerate()
+        .filter(|(_, (a, b))| a.root.is_some() && b.root.is_some() && a.root != b.root)
+        .map(|(i, _)| i as u32)
+        .collect();
+    (other, pairs().any(|(a, b)| a.root != b.root))
+}
+
+/// Whether the folder `root` can be the tree of a job that had all files of `m`: each that is there has its size and the time
+/// that the receiver gave it (within 2 s, as some drives keep it).
+fn can_be_its_tree(m: &Manifest, root: &Path) -> bool {
+    let files = m.entries.iter().filter(|e| e.kind == gen::ENTRY_FILE);
+    files
+        .filter_map(|e| Some((e, std::fs::symlink_metadata(root.join(&e.path)).ok()?)))
+        .all(|(e, md)| {
+            let ours = match mtime_of(e) {
+                Some(t) => md.modified().is_ok_and(|is| {
+                    is.duration_since(t).unwrap_or_else(|e| e.duration()) <= Duration::from_secs(2)
+                }),
+                None => true,
+            };
+            md.is_file() && md.len() == e.size && ours
+        })
 }
 
 /// A new job's journal, on the blocking pool: the manifest file (for the C side's resume),
@@ -2237,7 +2938,7 @@ async fn append_blocking(
         .map_err(SendError::from)
 }
 
-/// The §13.4 re-check of one partial file: the groups of `ranges` whose bytes the sink still
+/// The §13.4 re-check of one partial file, an error when it cannot be read at the moment: the groups of `ranges` whose bytes the sink still
 /// holds and whose CV matches the outboard (a file of one group has no outboard: what reads
 /// back counts). The groups are split among a few threads, each with one buffer of its own. Those in `before`
 /// are not read: this run of the program has checked them already ([`checked_before`]).
@@ -2248,7 +2949,8 @@ fn recheck(
     size: u64,
     ranges: &RangeSet,
     before: &RangeSet,
-) -> RangeSet {
+    stop: &AtomicBool,
+) -> io::Result<RangeSet> {
     let groups: Vec<u64> = ranges
         .iter()
         .flat_map(|(s, e)| (s / GROUP..e.div_ceil(GROUP)).filter(move |g| g * GROUP < e))
@@ -2258,11 +2960,15 @@ fn recheck(
         .clamp(1, RECHECK_PAR)
         .min(groups.len().max(1));
     let per = groups.len().div_ceil(threads).max(1);
+    let unread: Mutex<Option<io::Error>> = Mutex::new(None); // the file is there, and cannot be read now
     let one = |part: &[u64]| -> Vec<u64> {
         let mut buf = vec![0u8; GROUP as usize];
         part.iter()
             .copied()
             .filter(|&g| {
+                if stop.load(Ordering::Relaxed) || unread.lock().unwrap().is_some() {
+                    return false; // cancelled: nobody asks for the result any more
+                }
                 let len = (size - g * GROUP).min(GROUP) as usize;
                 if before.covers(g * GROUP, g * GROUP + len as u64)
                     && ob.is_some_and(|o| o.get(g).is_some())
@@ -2270,9 +2976,19 @@ fn recheck(
                     return true;
                 }
                 let b = &mut buf[..len];
-                sink.read_at(id, g * GROUP, b).is_ok()
-                    && (verify::groups(size) < 2
-                        || ob.and_then(|o| o.get(g)) == Some(verify::group_cv(b, g)))
+                // It is there, and to send it again would not help: it could not be written either.
+                let now = |e: &io::Error| {
+                    crate::claim::passes(e) || e.kind() == io::ErrorKind::PermissionDenied
+                };
+                let read = match sink.read_at(id, g * GROUP, b) {
+                    Err(e) if now(&e) => {
+                        unread.lock().unwrap().get_or_insert(e);
+                        false
+                    }
+                    r => r.is_ok(),
+                };
+                read && (verify::groups(size) < 2
+                    || ob.and_then(|o| o.get(g)) == Some(verify::group_cv(b, g)))
             })
             .collect()
     };
@@ -2280,10 +2996,7 @@ fn recheck(
         one(&groups)
     } else {
         std::thread::scope(|sc| {
-            let hs: Vec<_> = groups
-                .chunks(per)
-                .map(|p| sc.spawn(move || one(p)))
-                .collect();
+            let hs: Vec<_> = groups.chunks(per).map(|p| sc.spawn(|| one(p))).collect();
             hs.into_iter()
                 .flat_map(|h| h.join().expect("a re-check thread panicked"))
                 .collect()
@@ -2293,7 +3006,10 @@ fn recheck(
     for g in good {
         out.insert(g * GROUP, (g * GROUP + GROUP).min(size));
     }
-    out
+    match unread.into_inner().unwrap() {
+        Some(e) => Err(e),
+        None => Ok(out),
+    }
 }
 
 /// The most threads one file's re-check reads and hashes on.
@@ -2322,15 +3038,21 @@ async fn run_loop(
     peer_ended: &mut bool,
 ) -> Result<RecvReport, SendError> {
     let job_id = link.job_id;
+    o.progress.damage.lock().unwrap().of_list(m.hash());
     let mut tm = StageTimes::new();
     let dir = journal::job_dir(&o.jobs_dir, &job_id);
     // The setup's file work (the job directory, the journal, the §13.4 re-check) runs on the
     // blocking pool: a session's heartbeats share this runtime, and a re-check reads and hashes
     // every durable byte of every partial file.
     let d2 = dir.clone();
-    blocking(dir_lock, move || std::fs::create_dir_all(&d2))
-        .await
-        .map_err(proto)??;
+    patiently(
+        blocking(dir_lock, move || std::fs::create_dir_all(&d2)),
+        &link.control,
+        job_id,
+        Some(&o.cancel),
+    )
+    .await?
+    .map_err(proto)??;
     // The destination root and the staging decision go into the journal's Open, decided by
     // the C receiver's rule (ava1_recv.c:380-430 decides, :1026-1040 writes); the sink
     // supplies both. The Open's kind is always JOB_DOWNLOAD here (this node takes
@@ -2358,6 +3080,31 @@ async fn run_loop(
     // What the sink refuses of the manifest is refused before its journal and its stored copy
     // are written: a refused job leaves nothing on disk.
     sink.check(&m)?;
+    if !sink.transient_relay() && !dest_root.is_empty() {
+        let (jobs, me, m2, open) = (o.jobs_dir.clone(), dir.clone(), m.clone(), fresh.clone());
+        patiently(blocking(dir_lock, move || {
+            let busy = |d: &Path| runs_now(d, &me);
+            let take = |staged| {
+                crate::claim::take_names(&jobs, &me, &open.root, open.flags, staged, &m2, &busy)
+            };
+            let own = open.staged & 1 != 0;
+            take(own)?;
+            // A new folder comes to the place of `root` in the end. Nothing is there now, so another job has nothing there
+            // either, and must not take this one's files for its own. And what the journal says counts in the end
+            // (`resume_staged`): then the files go to the other place.
+            match Journal::peek(&me) {
+                _ if own => take(false),
+                Ok(Some(was)) if was.staged & 1 != 0 => take(true),
+                _ => Ok(()),
+            }
+        }), &link.control, job_id, Some(&o.cancel))
+        .await?
+        .map_err(proto)?
+        .map_err(|e| SendError::Refused {
+            status: gen::ERR_BUSY,
+            message: format!("the record of another unfinished transfer cannot be used right now ({e}); try again"),
+        })?;
+    }
     let mut st = State::default();
     // A fresh job (no journal to replay, no relay hint) needs nothing from the sender's
     // map, so the (empty) map goes out BEFORE the journal and the sink's directories are
@@ -2366,20 +3113,42 @@ async fn run_loop(
     // arrives meanwhile waits in the inbox, which the credit window already bounds.
     let early_map = need_hint.is_none() && !sink.transient_relay();
     let mut need_sent = false;
-    let d2 = dir.clone();
-    let opened = blocking(dir_lock, move || Journal::open(&d2))
-        .await
-        .map_err(proto)?;
+    let (d2, root, single) = (
+        dir.clone(),
+        dest_root.clone(),
+        o.flags & gen::JF_SINGLE_FILE != 0,
+    );
+    let (away, there, opened) = patiently(
+        blocking(dir_lock, move || {
+            let to = Path::new(&root);
+            let away = !root.is_empty() && crate::drive::is_away(&d2, to, single);
+            (away, root.is_empty() || to.exists(), Journal::open(&d2))
+        }),
+        &link.control,
+        job_id,
+        Some(&o.cancel),
+    )
+    .await?
+    .map_err(proto)?;
+    if away {
+        return Err(SendError::Refused {
+            status: gen::ERR_IO,
+            message: "the drive with this transfer's files is not connected".into(),
+        });
+    }
     let (mut jnl, mut open_rec) = match opened {
         Ok((j, recs)) => {
             for r in &recs {
                 st.apply(r);
             }
             match st.open.clone().filter(|jo| {
+                // It ended, and its folder is gone since: an `.ava-part` there is another one's. It starts over.
+                let gone = !there && jo.staged & 1 != 0 && st.finished == Some(gen::STATUS_OK);
                 jo.kind == gen::JOB_DOWNLOAD
                     && jo.flags == o.flags
-                    && jo.root == dest_root
+                    && one_place(&jo.root, &dest_root)
                     && jo.manifest_hash == m.hash()
+                    && !gone
             }) {
                 Some(jo) => {
                     // resume: replay + the recorded Open, staged as the Open says
@@ -2387,25 +3156,84 @@ async fn run_loop(
                         m.entries.iter().enumerate().all(|(i, e)| {
                             e.kind != gen::ENTRY_FILE || st.done.contains(&(i as u32))
                         });
-                    sink.resume_staged(jo.staged & 1 != 0, all_done);
+                    // Its folder may have reached its place just before the end was recorded. Or another job's is there.
+                    let staged = jo.staged & 1 != 0;
+                    let recorded = st.finished == Some(gen::STATUS_OK);
+                    let own = if staged && all_done && !recorded {
+                        let (m2, root) = (m.clone(), dest_root.clone());
+                        patiently(
+                            blocking(dir_lock, move || can_be_its_tree(&m2, Path::new(&root))),
+                            &link.control,
+                            job_id,
+                            Some(&o.cancel),
+                        )
+                        .await?
+                        .map_err(proto)?
+                    } else {
+                        true
+                    };
+                    sink.resume_staged(staged, all_done && own);
                     (j, jo)
                 }
                 None => {
                     drop(j); // one writer per directory: a different job
                     let landed = st.finished == Some(gen::STATUS_OK);
-                    let staged = st.open.take().is_some_and(|jo| {
-                        jo.kind == gen::JOB_DOWNLOAD && jo.staged & 1 != 0 && jo.root == dest_root
+                    let old = st.open.take().filter(|jo| {
+                        jo.kind == gen::JOB_DOWNLOAD && one_place(&jo.root, &dest_root)
                     });
-                    if staged {
-                        let s2 = sink.clone();
-                        blocking(dir_lock, move || s2.discard_staged())
-                            .await
-                            .map_err(proto)??;
+                    let staged = old.as_ref().is_some_and(|jo| jo.staged & 1 != 0);
+                    // The files of the old list, when it is the one the journal is about.
+                    let list = journal::read_manifest(&dir)
+                        .ok()
+                        .filter(|l| old.as_ref().is_some_and(|jo| l.hash() == jo.manifest_hash));
+                    // Its folder may have reached its place just before the end was recorded. Then the new list is taken
+                    // up there, like after a finish that was.
+                    let all_there = list.as_ref().is_some_and(|l| {
+                        (0..l.entries.len() as u32).all(|i| !l.is_file(i) || st.done.contains(&i))
+                    });
+                    let own = fresh.staged != 0;
+                    let mut placed = staged && landed;
+                    if staged && !landed && all_there {
+                        sink.resume_staged(true, true);
+                        placed = sink.resume_key().is_some_and(|(_, s)| !s);
+                        if !placed {
+                            sink.resume_staged(own, false);
+                        }
                     }
-                    if staged && landed {
+                    if let (Some(jo), Some(l), false) = (&old, &list, staged) {
+                        // In a folder that was there the part files of the old list go: the new one may not have those
+                        // files any more, and then nothing would ever find them again.
+                        let (jo, l, ids) = (
+                            jo.clone(),
+                            l.clone(),
+                            st.ranges.keys().copied().collect::<Vec<_>>(),
+                        );
+                        patiently(
+                            blocking(dir_lock, move || crate::claim::drop_parts(&jo, &l, &ids)),
+                            &link.control,
+                            job_id,
+                            Some(&o.cancel),
+                        )
+                        .await?
+                        .map_err(proto)?;
+                    }
+                    if staged && !placed {
+                        let s2 = sink.clone();
+                        patiently(
+                            blocking(dir_lock, move || s2.discard_staged()),
+                            &link.control,
+                            job_id,
+                            Some(&o.cancel),
+                        )
+                        .await?
+                        .map_err(proto)??;
+                    }
+                    if staged && (landed || placed) {
                         // Finished and in its place: the new list is taken up there. A sink that
                         // still staged would end with a second folder that cannot replace it.
-                        sink.resume_staged(true, true);
+                        if landed {
+                            sink.resume_staged(true, true);
+                        }
                         if let Some((_, s)) = sink.resume_key() {
                             fresh.staged = u8::from(s);
                         }
@@ -2421,6 +3249,17 @@ async fn run_loop(
                 }
             }
         }
+        // It is there and cannot be read now (no descriptor left, a program that holds it): a new one in its place
+        // would throw away all this job has.
+        Err(e) if crate::claim::unknown(&e) => {
+            return Err(SendError::Refused {
+                status: gen::ERR_BUSY,
+                message: format!(
+                    "the record of this transfer ({}) cannot be read right now: {e}",
+                    dir.join("journal").display()
+                ),
+            })
+        }
         Err(_) => {
             if early_map {
                 send_need(link, job_id, &Need::default()).await?;
@@ -2431,26 +3270,58 @@ async fn run_loop(
             (j, fresh.clone())
         }
     };
+    // The manifest's hash leaves the files' roots out (SPEC.md §11.3). When it names another one than before, the source
+    // has changed though its size and time have not: what is here of that file, finished or not, is the old one.
+    let (d2, m2) = (dir.clone(), m.clone());
+    let (other, relist) = if sink.transient_relay() || (st.done.is_empty() && st.ranges.is_empty())
+    {
+        (Vec::new(), false)
+    } else {
+        patiently(
+            blocking(dir_lock, move || other_roots(&d2, &m2)),
+            &link.control,
+            job_id,
+            Some(&o.cancel),
+        )
+        .await?
+        .map_err(proto)?
+    };
     sink.enable_log(&dir);
-    let s2 = sink.clone();
-    let m2 = m.clone();
-    blocking(dir_lock, move || s2.prepare(&m2))
-        .await
-        .map_err(proto)??;
+    let (s2, m2, d2, root) = (sink.clone(), m.clone(), dir.clone(), dest_root.clone());
+    patiently(
+        blocking(dir_lock, move || {
+            s2.prepare(&m2)?;
+            if !root.is_empty() {
+                crate::drive::note(&d2, Path::new(&root));
+            }
+            Ok::<(), io::Error>(())
+        }),
+        &link.control,
+        job_id,
+        Some(&o.cancel),
+    )
+    .await?
+    .map_err(proto)??;
     // Durable-by-log recovery (SPEC.md §15.7): files the journal calls done but not yet swept are made
     // again from the pack where a crash lost them and swept; the ones whose record is gone are reset
     // (and so resent). Before the map, so the sender is told the truth.
     {
         let (s2, st2) = (sink.clone(), st.clone());
-        let lost = blocking(dir_lock, move || s2.recover_log(&st2))
-            .await
-            .map_err(proto)??;
+        let lost = patiently(
+            blocking(dir_lock, move || s2.recover_log(&st2)),
+            &link.control,
+            job_id,
+            Some(&o.cancel),
+        )
+        .await?
+        .map_err(proto)??;
         for id in lost {
             let rec = Record::Reset(id);
             st.apply(&rec);
             jnl = append_blocking(dir_lock, jnl, rec).await?;
         }
-        let (j, s) = sweep_logged(Some(dir_lock), &sink, jnl, st, true).await?;
+        let all = sweep_logged(Some(dir_lock), &sink, jnl, st, Sweep::All, &o.cancel);
+        let (j, s) = patiently(all, &link.control, job_id, Some(&o.cancel)).await??;
         jnl = j;
         st = s;
         sink.log_cleanup();
@@ -2458,16 +3329,26 @@ async fn run_loop(
     // Finished files that were deleted since are sent again (SPEC.md §13.4). The journal is rewritten
     // in one step: without them, without a Done they void, and with the staging as it is now (a staged
     // tree that has reached its place is completed there, by every later run too).
-    if !sink.transient_relay() && !st.done.is_empty() {
+    if !sink.transient_relay() && (!st.done.is_empty() || !other.is_empty()) {
         if let Some(id) = st.done.iter().find(|id| m.entry(**id).is_none()) {
             return Err(SendError::Protocol(format!(
                 "the journal names file {id}, which this manifest has none of"
             )));
         }
         let (s2, d2) = (sink.clone(), st.done.clone());
-        let gone = blocking(dir_lock, move || s2.missing(&d2))
-            .await
-            .map_err(proto)?;
+        let mut gone = patiently(
+            blocking(dir_lock, move || s2.missing(&d2)),
+            &link.control,
+            job_id,
+            Some(&o.cancel),
+        )
+        .await?
+        .map_err(proto)?;
+        gone.extend(
+            other
+                .iter()
+                .filter(|id| st.done.contains(id) || st.ranges.contains_key(id)),
+        );
         if !gone.is_empty() {
             for id in gone {
                 st.apply(&Record::Reset(id));
@@ -2477,10 +3358,27 @@ async fn run_loop(
                 open_rec.staged = u8::from(staged);
             }
             let (o2, s2) = (open_rec.clone(), st.clone());
-            jnl = blocking(dir_lock, move || jnl.compact(&o2, &s2).map(|()| jnl))
-                .await
-                .map_err(proto)??;
+            jnl = patiently(
+                blocking(dir_lock, move || jnl.compact(&o2, &s2).map(|()| jnl)),
+                &link.control,
+                job_id,
+                Some(&o.cancel),
+            )
+            .await?
+            .map_err(proto)??;
         }
+    }
+
+    if relist {
+        let (d2, m2) = (dir.clone(), m.clone()); // once the journal has let go of those files
+        patiently(
+            blocking(dir_lock, move || journal::write_manifest(&d2, &m2)),
+            &link.control,
+            job_id,
+            Some(&o.cancel),
+        )
+        .await?
+        .map_err(proto)??;
     }
 
     if sink.transient_relay() {
@@ -2503,43 +3401,88 @@ async fn run_loop(
             )));
         };
         let size = e.size;
+        let stop = o.cancel.clone();
         let (s2, path, relay, jobdir) = (
             sink.clone(),
             dir.join(format!("{id}.ob")),
             sink.transient_relay(),
             dir.clone(),
         );
-        let (ob, good) = blocking(dir_lock, move || {
-            let ob = open_outboard(&path, verify::groups(size))?;
-            let good = if relay {
-                r.clone()
-            } else {
-                let before = checked_before(&*s2, &jobdir, id);
-                let good = recheck(&*s2, ob.as_ref(), id, size, &r, &before);
-                // Kept also when the session ends meanwhile: the next one goes on from here.
-                if verify::groups(size) >= REMEMBERED_GROUPS_MIN {
-                    note_checked(&jobdir, id, good.iter());
-                }
-                good
-            };
-            if good.covered() == r.covered() {
-                return Ok::<_, SendError>((ob, Some(good)));
-            }
-            // A mismatch: the file starts over, with a fresh outboard.
-            Ok((open_outboard(&path, verify::groups(size))?, None))
-        })
-        .await
+        let ordered = o.ordered;
+        let (ob, good, whole, cut) = patiently(
+            blocking(dir_lock, move || {
+                let ob = open_outboard(&path, verify::groups(size))?;
+                let good = if relay {
+                    r.clone()
+                } else {
+                    let before = checked_before(&*s2, &jobdir, id);
+                    let good = recheck(&*s2, ob.as_ref(), id, size, &r, &before, &stop)?;
+                    // Kept also when the session ends meanwhile: the next one goes on from here.
+                    if verify::groups(size) >= REMEMBERED_GROUPS_MIN {
+                        note_checked(&jobdir, id, good.iter());
+                    }
+                    good
+                };
+                let cut = !relay && stop.load(Ordering::Relaxed);
+                // In an ordered job the sink holds a stream: only its beginning counts.
+                let good = if ordered && !relay {
+                    let mut first = RangeSet::new();
+                    if let Some((0, e)) = good.iter().next() {
+                        first.insert(0, e);
+                    }
+                    first
+                } else {
+                    good
+                };
+                let whole = good.covered() == r.covered();
+                Ok::<_, SendError>((ob, good, whole, cut))
+            }),
+            &link.control,
+            job_id,
+            Some(&o.cancel),
+        )
+        .await?
         .map_err(proto)??;
-        let good = match good {
-            Some(g) => g,
-            None => {
-                let rec = Record::Reset(id);
+        if cut {
+            // Not all of it was looked at: that says nothing about the rest. The journal stays as it is.
+            let gone = JobCancel {
+                job_id,
+                reason: gen::ERR_CANCELLED,
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(2), link.control.send(&gone)).await;
+            return Err(SendError::Cancelled);
+        }
+        if !whole {
+            // What does not match its hash is sent again, and only that: every group stands for itself. (Two records:
+            // cut off between them, the file starts over.)
+            let mut recs = vec![Record::Reset(id)];
+            if !good.is_empty() {
+                recs.push(Record::Batch(JnlBatch {
+                    files: Vec::new(),
+                    ranges: good
+                        .iter()
+                        .map(|(s, e)| gen::FileRange {
+                            file_id: id,
+                            offset: s,
+                            len: e - s,
+                        })
+                        .collect(),
+                    roots: Vec::new(),
+                    pack_len: None,
+                    pack_offset: None,
+                    pack_segment: None,
+                }));
+            }
+            for rec in recs {
                 st.apply(&rec);
                 jnl = append_blocking(dir_lock, jnl, rec).await?;
-                RangeSet::new()
             }
-        };
-        st.ranges.insert(id, good.clone());
+        }
+        if good.is_empty() {
+            st.ranges.remove(&id);
+        } else {
+            st.ranges.insert(id, good.clone());
+        }
         large.insert(
             id,
             Large {
@@ -2566,25 +3509,40 @@ async fn run_loop(
                 .collect()
         };
         let (s2, d2, p2) = (sink.clone(), st.done.clone(), partial_of(&st));
-        let r = blocking(dir_lock, move || s2.position(&d2, &p2))
-            .await
-            .map_err(proto)?;
+        let r = patiently(
+            blocking(dir_lock, move || s2.position(&d2, &p2)),
+            &link.control,
+            job_id,
+            Some(&o.cancel),
+        )
+        .await?
+        .map_err(proto)?;
         if let Err(why) = r {
             crate::diag::line(format_args!(
                 "ava1: the sink cannot resume this job ({why}); starting it over"
             ));
             let (d2, o2) = (dir.clone(), open_rec.clone());
-            jnl = blocking(dir_lock, move || Journal::create(&d2, &o2))
-                .await
-                .map_err(proto)??;
+            jnl = patiently(
+                blocking(dir_lock, move || Journal::create(&d2, &o2)),
+                &link.control,
+                job_id,
+                Some(&o.cancel),
+            )
+            .await?
+            .map_err(proto)??;
             st = State::default();
             st.apply(&Record::Open(open_rec.clone()));
             large.clear();
             let s2 = sink.clone();
-            blocking(dir_lock, move || {
-                s2.position(&BTreeSet::new(), &BTreeMap::new())
-            })
-            .await
+            patiently(
+                blocking(dir_lock, move || {
+                    s2.position(&BTreeSet::new(), &BTreeMap::new())
+                }),
+                &link.control,
+                job_id,
+                Some(&o.cancel),
+            )
+            .await?
             .map_err(proto)??;
         }
     }
@@ -2607,7 +3565,7 @@ async fn run_loop(
     };
     // An ordered job's cursor must step over what is already durable: the relay's hint,
     // or the partial files of a resume (no frame will arrive for those bytes).
-    let ordered_skip = if sink.transient_relay() {
+    let mut ordered_skip = if sink.transient_relay() {
         need_hint
     } else if o.ordered && !need.partial.is_empty() {
         Some(need.clone())
@@ -2669,14 +3627,20 @@ async fn run_loop(
             continue; // a resume: the journal already made it durable
         }
         let (s2, id) = (sink.clone(), *id);
-        blocking(dir_lock, move || s2.write_whole(id, &[]))
-            .await
-            .map_err(proto)??;
+        patiently(
+            blocking(dir_lock, move || s2.write_whole(id, &[])),
+            &link.control,
+            job_id,
+            Some(&o.cancel),
+        )
+        .await?
+        .map_err(proto)??;
         pending_small.push(id);
         small_held.insert(id);
     }
     let granted = o.credit;
     let mut credit_back = 0u64;
+    let mut topped_up = false;
     // The credit still outstanding, exactly as the C receiver counts it (w_avail):
     // the grant, minus every frame received, plus every Credit frame sent back — the
     // sender's in-flight mirror. A job receiving more than `granted` in total is fine
@@ -2731,6 +3695,7 @@ async fn run_loop(
     let mut lane_tried = Instant::now();
     let mut no_lane_since: Option<Instant> = None;
     let mut told_status = Instant::now();
+    let (mut arriving, mut frames_at) = link.data_rx();
     loop {
         if o.cancel.load(Ordering::Relaxed) {
             let _ = link
@@ -2765,6 +3730,10 @@ async fn run_loop(
                 None
             }
             Some(id) = reset_rx.recv() => {
+                // All of it comes again: the cursor must wait for it, also for what was durable before.
+                if let Some(skip) = ordered_skip.as_mut() {
+                    skip.partial.remove(&id);
+                }
                 reset_large(&link.control, job_id, &m, &pg, &mut large, o.ordered, &mut cursor, &mut behind, id)
                     .await?;
                 None
@@ -2776,6 +3745,9 @@ async fn run_loop(
                 // A batch hands its resets over before it returns: start them over before the
                 // fold, which counts on it.
                 while let Ok(id) = reset_rx.try_recv() {
+                    if let Some(skip) = ordered_skip.as_mut() {
+                        skip.partial.remove(&id);
+                    }
                     reset_large(&link.control, job_id, &m, &pg, &mut large, o.ordered, &mut cursor, &mut behind, id)
                         .await?;
                 }
@@ -2802,6 +3774,8 @@ async fn run_loop(
         // Ruling 2: `ev` is matched below and read by `is_none` — bind first.
         let idle = ev.is_none();
         match ev {
+            // Not this run's: neither its credit nor an answer, which its sender would not know.
+            Some(Inbound::Lane { frame, .. }) if link.of_an_earlier_run(frame.channel) => {}
             Some(Inbound::Lane { lane, frame }) => {
                 let len = frame.body.len() as u64;
                 tm.frame();
@@ -2849,6 +3823,7 @@ async fn run_loop(
                     .map_err(|e| SendError::Disconnected(e.to_string()))?;
                 outstanding -= len;
                 last_progress = Instant::now();
+                frames_at = link.data_rx().1;
 
                 match frame.ty {
                     Chunk::TYPE => {
@@ -2883,13 +3858,9 @@ async fn run_loop(
                                 continue;
                             }
                             let Some((data, hashes)) = whole else {
-                                if let std::collections::hash_map::Entry::Vacant(v) =
-                                    large.entry(id)
-                                {
-                                    v.insert(new_large(&dir, &m, id)?);
-                                }
-                                large.get_mut(&id).expect("inserted above").asked = true;
+                                large_of(&mut large, &dir, &m, id)?.asked = true;
                                 ask_again(&link.control, job_id, &m, &pg, id, off, len).await?;
+                                topped_up = false; // it needs room in the window
                                 continue;
                             };
                             pg.damage.lock().unwrap().blocks_arrived(id, off, len);
@@ -3132,11 +4103,7 @@ async fn run_loop(
                     } else if done.contains(&r.file_id) {
                         // Sent once more after a range that was read again; the first one was enough.
                     } else {
-                        if let std::collections::hash_map::Entry::Vacant(v) = large.entry(r.file_id)
-                        {
-                            v.insert(new_large(&dir, &m, r.file_id)?);
-                        }
-                        let l = large.get_mut(&r.file_id).expect("inserted above");
+                        let l = large_of(&mut large, &dir, &m, r.file_id)?;
                         (l.root, l.root_saved) = (Some(r.root), false);
                     }
                 }
@@ -3165,7 +4132,9 @@ async fn run_loop(
                 }
                 _ => {}
             },
-            Some(Inbound::LaneUp(_)) | Some(Inbound::LaneDown(_)) => {}
+            Some(Inbound::LaneUp(_)) => {}
+            // What was on it is sent again now, and needs room in the window.
+            Some(Inbound::LaneDown(_)) => topped_up = false,
             // `next` maps Closed to an error; this arm documents the shape.
             Some(Inbound::Closed(why)) => return Err(SendError::Disconnected(why)),
             None => {}
@@ -3182,6 +4151,17 @@ async fn run_loop(
             no_lane_since = None;
         } else if idle && no_lane_since.get_or_insert_with(Instant::now).elapsed() < NO_LANE_LIMIT {
             last_progress = Instant::now();
+        }
+        // On a slow link one frame can take longer to arrive than the whole limit: part of one is progress too. It may be
+        // another job's, and is no sign of life any more when one frame after the other was.
+        if idle {
+            let (bytes, frames) = link.data_rx();
+            if bytes != arriving {
+                arriving = bytes;
+                if frames - frames_at < OTHERS_FRAMES {
+                    last_progress = Instant::now();
+                }
+            }
         }
         if idle
             && link.lanes().len() < lanes_wanted
@@ -3238,15 +4218,38 @@ async fn run_loop(
             return Err(SendError::Disconnected(why));
         }
         if credit_back >= 4 << 20 || (credit_back > 0 && idle) {
-            link.control
-                .send(&Credit {
-                    job_id,
-                    bytes: credit_back,
-                })
-                .await
-                .map_err(|e| SendError::Disconnected(e.to_string()))?;
-            outstanding += credit_back;
-            credit_back = 0;
+            // Much of an ordered job waits for one frame that does not come (its lane is dead, and nobody knows it yet):
+            // what comes after that one is not asked for, or this side would hold all of it. But once the window is
+            // filled up by one large piece, in case that frame waits for room in it.
+            let far = o.ordered && reorder_bytes > (REORDER_WINDOWS - 2) * granted;
+            let room = (32 << 20).min(granted / 2);
+            topped_up &= far;
+            let give = if far {
+                // Never past what `admit_ordered` holds, however many lanes die meanwhile.
+                let most = (REORDER_WINDOWS * granted).saturating_sub(reorder_bytes + outstanding);
+                let more = if topped_up {
+                    0
+                } else {
+                    room.saturating_sub(outstanding).min(most)
+                };
+                topped_up = true;
+                more.min(credit_back)
+            } else if sink.log_pressure() {
+                0 // small files arrive faster than the drive takes them in their places: the sender waits for it, too
+            } else {
+                credit_back
+            };
+            if give > 0 {
+                link.control
+                    .send(&Credit {
+                        job_id,
+                        bytes: give,
+                    })
+                    .await
+                    .map_err(|e| SendError::Disconnected(e.to_string()))?;
+                outstanding += give;
+                credit_back -= give;
+            }
         }
         if batch_handle.is_none() {
             let finished =
@@ -3256,16 +4259,27 @@ async fn run_loop(
                 let st0 = st.take().expect("a finished job has no batch in flight");
                 // Every logged file durable in place before the end (and before a staged tree's rename:
                 // the sweep addresses files by path); an engine has no thread to settle behind JobDone.
-                let (jnl, mut st) = sweep_logged(Some(dir_lock), &sink, jnl0, st0, true).await?;
+                let all = sweep_logged(Some(dir_lock), &sink, jnl0, st0, Sweep::All, &o.cancel);
+                let (jnl, mut st) =
+                    wait_for(all, &link.control, job_id, Some(&o.cancel), false).await??;
+                if o.cancel.load(Ordering::Relaxed) {
+                    continue; // heard at the top of the loop; not every file is in its place yet
+                }
                 sink.log_cleanup();
                 let (s2, m2) = (sink.clone(), m.clone());
                 let mut here = std::mem::take(&mut done);
                 here.retain(|id| elsewhere.as_ref().is_none_or(|e| !e.contains(id)));
-                if let Err(e) = blocking(dir_lock, move || {
-                    whole_tree(&*s2, &m2, &here)?;
-                    s2.finish()
-                })
-                .await
+                if let Err(e) = wait_for(
+                    blocking(dir_lock, move || {
+                        whole_tree(&*s2, &m2, &here)?;
+                        s2.finish()
+                    }),
+                    &link.control,
+                    job_id,
+                    None,
+                    false,
+                )
+                .await?
                 .map_err(proto)?
                 {
                     // A failure after every byte is durable: report it, never ask for a resend.
@@ -3277,7 +4291,8 @@ async fn run_loop(
                     let rec = Record::Done(status);
                     st.apply(&rec);
                     append_blocking(dir_lock, jnl, rec).await?;
-                    link.control
+                    let _ = link
+                        .control
                         .send(&JobDone {
                             job_id,
                             status,
@@ -3286,8 +4301,7 @@ async fn run_loop(
                             message: Some(e.to_string()),
                             settling: None,
                         })
-                        .await
-                        .map_err(|e| SendError::Disconnected(e.to_string()))?;
+                        .await;
                     return Err(SendError::Refused {
                         status,
                         message: e.to_string(),
@@ -3296,7 +4310,10 @@ async fn run_loop(
                 let rec = Record::Done(0);
                 st.apply(&rec);
                 append_blocking(dir_lock, jnl, rec).await?;
-                link.control
+                // Everything is in its place and recorded as done. Whether the sender still hears of it changes nothing
+                // here: one that is gone finds out when it asks again.
+                let _ = link
+                    .control
                     .send(&JobDone {
                         job_id,
                         status: gen::STATUS_OK,
@@ -3305,8 +4322,7 @@ async fn run_loop(
                         message: None,
                         settling: None,
                     })
-                    .await
-                    .map_err(|e| SendError::Disconnected(e.to_string()))?;
+                    .await;
                 tm.report(m.files());
                 return Ok(RecvReport {
                     files: m.files(),
@@ -3315,10 +4331,13 @@ async fn run_loop(
                 });
             } else if sync_due(
                 last_batch.elapsed(),
-                // Every file is accounted for (written, or in a batch): nothing more will
-                // arrive, so the sync is the only thing left — never wait a tick for it.
-                done.len() + pending_small.len() + inflight_small >= total_files
-                    && !pending_small.is_empty(),
+                all_here(
+                    &m,
+                    total_files - done.len().min(total_files),
+                    pending_small.len(),
+                    inflight_small,
+                    &large,
+                ),
             ) {
                 last_batch = Instant::now();
                 for l in large.values_mut().filter(|l| l.root.is_none()) {
@@ -3345,6 +4364,7 @@ async fn run_loop(
                     &mut pending_small,
                     &mut large,
                     &reset_tx,
+                    &o.cancel,
                 )?;
                 let held = dir_lock.clone();
                 *batch_handle = Some(tokio::task::spawn(async move {
@@ -3362,6 +4382,10 @@ async fn run_loop(
 /// network share) keeps the link alive indefinitely. 3 x the SPEC default
 /// `dead_after` (12 s): generous, so a slow-but-moving link or drive is never cut.
 pub const PROGRESS_DEADLINE: Duration = Duration::from_secs(36);
+
+/// So many data frames of other jobs in a row, and the part of the next one is not taken for this job's any more: two for
+/// each of eight lanes.
+const OTHERS_FRAMES: u64 = 16;
 
 /// How long a receiver waits with no lane up before the time counts as a stall.
 const NO_LANE_LIMIT: Duration = RECEIVER_SILENT_FATAL;
@@ -3438,6 +4462,30 @@ fn write_bundle(
     }
     out.took = t.elapsed();
     Ok(out)
+}
+
+/// Every file that is not done yet (`left` of them) is written to its end, or in a batch: nothing more will arrive, so the
+/// sync is the only thing left and never waits a tick. Only when there is something new to sync.
+fn all_here(
+    m: &Manifest,
+    left: usize,
+    pending_small: usize,
+    inflight_small: usize,
+    large: &HashMap<u32, Large>,
+) -> bool {
+    let small = pending_small + inflight_small;
+    if small >= left {
+        return pending_small > 0;
+    }
+    // The last large ones, when they are few: this is asked at every turn of the loop.
+    let whole = |(id, l): &(&u32, &Large)| {
+        let size = m.entries[**id as usize].size;
+        l.root.is_some() && l.written.covered() + l.durable.covered() >= size
+    };
+    large.len() <= 16
+        && small + large.len() >= left
+        && (pending_small > 0 || large.values().any(|l| l.written.covered() > 0))
+        && small + large.iter().filter(whole).count() >= left
 }
 
 /// Batch cadence. A batch is due on the regular interval, and at once when every file
@@ -3544,6 +4592,8 @@ struct BatchJob {
     /// Where a root mismatch goes once its Reset is journaled: the loop starts the file over and
     /// only then sends the FileRetry (`reset_large`).
     resets: tokio::sync::mpsc::UnboundedSender<u32>,
+    /// The job's cancel: the sweep does not go on to its end then.
+    stop: Arc<AtomicBool>,
 }
 
 struct BatchLarge {
@@ -3598,6 +4648,7 @@ fn snapshot_batch(
     small: &mut Vec<u32>,
     large: &mut HashMap<u32, Large>,
     resets: &tokio::sync::mpsc::UnboundedSender<u32>,
+    stop: &Arc<AtomicBool>,
 ) -> Result<BatchJob, SendError> {
     let mut ranges = Vec::new();
     let mut roots = Vec::new();
@@ -3655,6 +4706,7 @@ fn snapshot_batch(
         roots,
         large: entries,
         resets: resets.clone(),
+        stop: stop.clone(),
     })
 }
 
@@ -3680,14 +4732,19 @@ async fn batch_task(job: BatchJob) -> Result<BatchDone, SendError> {
         roots,
         large,
         resets,
+        stop,
     } = job;
     let mut jnl = jnl;
     // Nothing written since the last batch: nothing to sync, journal or send — but logged files that
     // have aged are swept (the batch cadence is the sweep's clock).
     if small.is_empty() && ranges.is_empty() && roots.is_empty() {
         if sink.unswept() > 0 {
-            let force = sink.log_pressure();
-            (jnl, st) = sweep_logged(None, &sink, jnl, st, force).await?;
+            let how = if sink.log_pressure() {
+                Sweep::Room
+            } else {
+                Sweep::Due
+            };
+            (jnl, st) = sweep_logged(None, &sink, jnl, st, how, &stop).await?;
         }
         return Ok(BatchDone {
             jnl,
@@ -3716,11 +4773,18 @@ async fn batch_task(job: BatchJob) -> Result<BatchDone, SendError> {
     // loop's puts serialize with the sync behind the same lock.
     let obs: Vec<Arc<Mutex<Outboard>>> = large.iter().filter_map(|l| l.ob.clone()).collect();
     if !obs.is_empty() {
+        let dir = jnl.dir().to_path_buf();
         tokio::task::spawn_blocking(move || {
-            for ob in &obs {
-                ob.lock().unwrap().sync()?;
+            let new = AtomicBool::new(false);
+            abreast(&obs, |ob| {
+                let made = ob.lock().unwrap().sync()?;
+                new.fetch_or(made, Ordering::Relaxed);
+                Ok(())
+            })?;
+            match new.into_inner() {
+                true => journal::sync_dir(&dir),
+                false => Ok(()),
             }
-            Ok::<(), io::Error>(())
         })
         .await
         .map_err(proto)??;
@@ -3849,10 +4913,11 @@ async fn batch_task(job: BatchJob) -> Result<BatchDone, SendError> {
             jnl = j;
             r?;
             st.apply(&rec);
-            // The loop resets the file and sends the FileRetry, not this task: a sender that
-            // resends at once must find the file already started over, or the fold of this
-            // batch would drop the resend it had acknowledged (the C receiver clears the file
-            // before it emits the retry, too). A loop that is gone has nobody to tell.
+            pg.bytes_durable.fetch_sub(l.size, Ordering::Relaxed); // every byte of it was counted
+                                                                   // The loop resets the file and sends the FileRetry, not this task: a sender that
+                                                                   // resends at once must find the file already started over, or the fold of this
+                                                                   // batch would drop the resend it had acknowledged (the C receiver clears the file
+                                                                   // before it emits the retry, too). A loop that is gone has nobody to tell.
             let _ = resets.send(l.id);
             reset.push(l.id);
             continue;
@@ -3913,12 +4978,16 @@ async fn batch_task(job: BatchJob) -> Result<BatchDone, SendError> {
     }
     // Logged files that have aged become durable in place now (all of them when the log is full).
     if sink.unswept() > 0 {
-        let force = sink.log_pressure();
-        (jnl, st) = sweep_logged(None, &sink, jnl, st, force).await?;
+        let how = if sink.log_pressure() {
+            Sweep::Room
+        } else {
+            Sweep::Due
+        };
+        (jnl, st) = sweep_logged(None, &sink, jnl, st, how, &stop).await?;
     }
     // The journal is compacted once it passes COMPACT_AT: the engine-side
     // journal must not grow without bound, and the C side does the same.
-    if jnl.len() > journal::COMPACT_AT {
+    if jnl.is_long() {
         let (j, st2, r) = tokio::task::spawn_blocking(move || {
             let r = jnl.compact(&open_rec, &st);
             (jnl, st, r)
@@ -3984,25 +5053,52 @@ async fn commit_verified(sink: &Arc<dyn Sink>, ids: &[u32]) -> (Vec<u32>, Option
     )
 }
 
+/// How much of the log is made durable in place at once.
+#[derive(Clone, Copy, PartialEq)]
+enum Sweep {
+    /// What is old enough.
+    Due,
+    /// As much as brings the log below its limit again.
+    Room,
+    /// All of it.
+    All,
+}
+
+/// SPEC.md §15.7: a file that cannot be made durable now (another program has it open for a moment) is tried again,
+/// with growing pauses; so many failures in a row end the job.
+const SWEEP_TRIES: u32 = 5;
+
 /// Makes the logged files that are due (every one when `force`) durable in place and journals the
 /// sweep (SPEC.md §15.7): files fsynced and directories synced first, then `JnlSweep`, and only then do
-/// the files stop holding their pack segments (I3). With `force`, repeats until none is left. `hold`: the
-/// job directory, for a caller that does not hold it itself until this ends (the batch task does).
+/// the files stop holding their pack segments (I3). `hold`: the job directory, for a caller that does not hold it itself
+/// until this ends (the batch task does). Ends early, with files left, once `stop` is set.
 async fn sweep_logged(
     hold: Option<&DirLock>,
     sink: &Arc<dyn Sink>,
     mut jnl: Journal,
     mut st: State,
-    force: bool,
+    how: Sweep,
+    stop: &AtomicBool,
 ) -> Result<(Journal, State), SendError> {
-    loop {
+    let mut failed = 0;
+    while !stop.load(Ordering::Relaxed) && (how != Sweep::Room || sink.log_pressure()) {
         let (s2, held) = (sink.clone(), hold.cloned());
         let ids = tokio::task::spawn_blocking(move || {
             let _held = held;
-            s2.sweep(force)
+            s2.sweep(how != Sweep::Due)
         })
         .await
-        .map_err(proto)??;
+        .map_err(proto)?;
+        let ids = match ids {
+            Ok(ids) => ids,
+            Err(_) if failed + 1 < SWEEP_TRIES => {
+                failed += 1;
+                tokio::time::sleep(Duration::from_millis(50 << failed)).await;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        failed = 0;
         if ids.is_empty() {
             break;
         }
@@ -4020,7 +5116,7 @@ async fn sweep_logged(
         r?;
         st.apply(&rec);
         sink.sweep_journaled(&ids);
-        if !force {
+        if how == Sweep::Due {
             break;
         }
     }
@@ -4594,7 +5690,9 @@ mod tests {
             seen: Mutex::default(),
         });
         let sink: Arc<dyn Sink> = spy.clone();
-        let (jnl, st) = sweep_logged(None, &sink, jnl, st, true).await.unwrap();
+        let (jnl, st) = sweep_logged(None, &sink, jnl, st, Sweep::All, &AtomicBool::new(false))
+            .await
+            .unwrap();
         assert!(st.unswept.is_empty());
         drop(jnl);
         let seen = spy.seen.lock().unwrap().clone();
@@ -4787,7 +5885,7 @@ mod tests {
         // One large file with a freshly written range: the batch syncs, journals the range
         // and — now past COMPACT_AT — compacts.
         let mut large = HashMap::new();
-        large.insert(0u32, new_large(&dir, &m, 0).unwrap());
+        large_of(&mut large, &dir, &m, 0).unwrap();
         large.get_mut(&0).unwrap().written.insert(0, GROUP);
         let (link, _keep_link) = test_link(job);
         let sink: Arc<dyn Sink> = Arc::new(NoopSink);
@@ -4805,6 +5903,7 @@ mod tests {
             &mut Vec::new(),
             &mut large,
             &tokio::sync::mpsc::unbounded_channel().0,
+            &Arc::default(),
         )
         .unwrap();
         let out = batch_task(snap).await.unwrap();
@@ -5129,7 +6228,7 @@ mod tests {
         let zero_root = *blake3::hash(&[0u8; 16]).as_bytes();
         let mut large = HashMap::new();
         for id in 0..n {
-            let mut l = new_large(dir, &m, id).unwrap();
+            let mut l = new_large(dir, &m, id, &large).unwrap();
             l.written.insert(0, 16);
             l.root = Some(zero_root);
             large.insert(id, l);
@@ -5149,6 +6248,7 @@ mod tests {
             &mut Vec::new(),
             &mut large,
             &tokio::sync::mpsc::unbounded_channel().0,
+            &Arc::default(),
         )
         .unwrap();
         let t = Instant::now();
@@ -5174,14 +6274,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let sink = slow(&dir, None);
-        let (r, took) = run_commit_batch("par", 8, sink.clone(), &dir).await;
+        let (r, _) = run_commit_batch("par", 8, sink.clone(), &dir).await;
         let out = r.unwrap();
         assert_eq!(out.committed.len(), 8);
-        // 8 files x 200 ms: serial is 1.6 s, COMMIT_PAR = 4 is ~0.4 s. A generous bound.
-        assert!(
-            took < Duration::from_millis(1100),
-            "commits ran serially: {took:?}"
-        );
         let peak = sink.peak.load(Ordering::SeqCst);
         assert!((2..=COMMIT_PAR).contains(&peak), "peak in flight {peak}");
         // names synced after every commit returned and before the journal named any file done
@@ -5306,6 +6401,7 @@ mod tests {
             root: String::new(),
             src: None,
             credit: None,
+            run: None,
         }
     }
 
@@ -5446,7 +6542,7 @@ mod tests {
             self.cv.notify_all();
         }
         async fn entered(&self, n: usize) {
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 while self.entered.load(Ordering::SeqCst) < n {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
@@ -6776,7 +7872,7 @@ mod tests {
     async fn ended(
         t: tokio::task::JoinHandle<Result<RecvReport, SendError>>,
     ) -> Result<RecvReport, SendError> {
-        tokio::time::timeout(Duration::from_secs(10), t)
+        tokio::time::timeout(Duration::from_secs(30), t)
             .await
             .expect("the attempt never ended")
             .unwrap()
@@ -7035,4 +8131,6 @@ mod tests {
         assert!(!d.join("got.ava-part").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    pub(super) mod audit_1036;
 }

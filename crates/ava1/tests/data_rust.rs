@@ -147,6 +147,7 @@ async fn open_and_map(
             root: root.into(),
             src: None,
             credit: None,
+            run: None,
         })
         .await
         .unwrap();
@@ -161,6 +162,7 @@ async fn open_and_map(
             files: m.files(),
             bytes: m.bytes(),
             manifest_hash: m.hash(),
+            first_seq: None,
         })
         .await
         .unwrap();
@@ -353,6 +355,7 @@ async fn a_download_of_a_path_outside_the_share_is_refused_too() {
             root: "../x".into(),
             src: None,
             credit: Some(1 << 20),
+            run: None,
         })
         .await
         .unwrap();
@@ -398,6 +401,7 @@ async fn a_host_refuses_job_flags_it_does_not_know() {
                 root: "x".into(),
                 src: None,
                 credit: Some(1 << 20),
+                run: None,
             })
             .await
             .unwrap();
@@ -1356,6 +1360,7 @@ async fn a_flood_of_job_opens_is_bounded_with_err_busy() {
                 root: format!("in{n}"),
                 src: None,
                 credit: None,
+                run: None,
             })
             .await
             .unwrap();
@@ -1376,6 +1381,7 @@ async fn a_flood_of_job_opens_is_bounded_with_err_busy() {
             root: "over".into(),
             src: None,
             credit: None,
+            run: None,
         })
         .await
         .unwrap();
@@ -1396,6 +1402,7 @@ async fn a_flood_of_job_opens_is_bounded_with_err_busy() {
             files: 0,
             bytes: 0,
             manifest_hash: m.hash(),
+            first_seq: None,
         })
         .await
         .unwrap();
@@ -1417,6 +1424,7 @@ async fn a_flood_of_job_opens_is_bounded_with_err_busy() {
             root: "over".into(),
             src: None,
             credit: None,
+            run: None,
         })
         .await
         .unwrap();
@@ -1437,6 +1445,7 @@ async fn a_flood_of_job_opens_is_bounded_with_err_busy() {
                 root: "over".into(),
                 src: None,
                 credit: None,
+                run: None,
             })
             .await
             .unwrap();

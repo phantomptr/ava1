@@ -865,7 +865,7 @@ fn directories_that_cannot_be_recovered_do_not_starve_the_ones_that_can() {
 }
 
 #[test]
-fn a_jobopen_during_a_recovery_pass_is_told_to_retry_and_then_resumes() {
+fn a_jobopen_during_a_recovery_pass_takes_the_job_over() {
     let t = tmp("openrace");
     let jobs = t.join("jobs");
     std::fs::create_dir_all(&jobs).unwrap();
@@ -885,7 +885,6 @@ fn a_jobopen_during_a_recovery_pass_is_told_to_retry_and_then_resumes() {
     )
     .unwrap();
     let dest = t.join("dest1");
-    let (mut busy, mut other, mut ticks_in_pass) = (0, vec![], 0);
     let t0 = std::time::Instant::now();
     // housekeeping's pass has started once a sweep of the recovery has failed (and is being retried)
     while sweep_failures_left() == 4 {
@@ -895,42 +894,28 @@ fn a_jobopen_during_a_recovery_pass_is_told_to_retry_and_then_resumes() {
         );
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    loop {
-        assert!(
-            t0.elapsed().as_secs() < 30,
-            "never resumed: busy {busy} other {other:?}"
-        );
-        assert_eq!(
-            r.unswept_total(),
-            0,
-            "a recovery throwaway's bytes count against the cap"
-        );
-        match probe_open(1, &dest) {
-            0 => break,
-            s if s == gen::ERR_BUSY as i32 => {
-                if busy == 0 {
-                    ticks_in_pass = house_ticks();
-                }
-                busy += 1;
-            }
-            s => other.push(s),
-        }
-        std::thread::sleep(std::time::Duration::from_millis(15));
+    assert_eq!(
+        r.unswept_total(),
+        0,
+        "a recovery throwaway's bytes count against the cap"
+    );
+    // The sender does not wait for that recovery, which may take minutes: it lets go, and the job goes on itself.
+    let t1 = std::time::Instant::now();
+    assert_eq!(probe_open(1, &dest), 0);
+    assert!(t1.elapsed().as_millis() < 600, "{:?}", t1.elapsed());
+    r.fail_sweeps(0);
+    while !std::fs::read_dir(job_dir(&jobs, &[1; 16]))
+        .unwrap()
+        .all(|e| {
+            !e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("pack.")
+        })
+    {
+        assert!(t0.elapsed().as_secs() < 30, "its log never settled");
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    assert!(
-        other.is_empty(),
-        "a JobOpen in the window was answered {other:?}, not BUSY"
-    );
-    assert!(
-        busy > 0,
-        "the window was never seen (the recovery pass was too quick)"
-    );
-    // the reaper kept running while recovery did (recovery has its own thread)
-    assert!(
-        house_ticks() - ticks_in_pass >= 4,
-        "housekeeping stalled behind the recovery pass ({} ticks since it began)",
-        house_ticks() - ticks_in_pass
-    );
     all_files(&dest, 10);
     drop(r);
 }

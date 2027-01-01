@@ -339,8 +339,8 @@ pub enum SendError {
     /// retries like a BUSY answer, within the same bound.
     #[error("the console did not answer the job open within {0:?}")]
     OpenTimeout(Duration),
-    /// An I/O error, such as a failed read of the source.
-    #[error("reading the source: {0}")]
+    /// An I/O error of a file on this side: a read of the source, or on the receiving side a write to the destination.
+    #[error("a file on this side: {0}")]
     Source(#[from] std::io::Error),
     /// The receiver sent a frame that does not decode, or the job's state is inconsistent.
     #[error("protocol: {0}")]
@@ -439,23 +439,30 @@ fn small_first(plan: Vec<Piece>, left: &AtomicU32) -> Vec<Piece> {
     out
 }
 
-/// The file root (`ext root`) the outboard `<id>.ob` was made for, kept beside it. An outboard is only as good
+/// Where the hashes of a large file are kept in `dir`: under its path, not its number in the list, which another file has
+/// as soon as one before it is added or deleted.
+pub(crate) fn outboard_file(dir: &std::path::Path, path: &str) -> PathBuf {
+    let name = blake3::hash(path.as_bytes());
+    dir.join(format!("{}.ob", crate::hex::encode(&name.as_bytes()[..16])))
+}
+
+/// The file root (`ext root`) its outboard was made for, kept beside it. An outboard is only as good
 /// as the source it was hashed from: with hashes of an older source of the same size, the root sent for a
 /// file would match what the receiver kept of that one, and a mix of the two would pass its check.
-fn outboard_root(dir: &std::path::Path, id: u32) -> PathBuf {
-    dir.join(format!("{id}.src"))
+fn outboard_root(dir: &std::path::Path, path: &str) -> PathBuf {
+    outboard_file(dir, path).with_extension("src")
 }
 
 /// The manifest names the file's root, and the outboard kept for it is not known to be of that content.
-fn outboard_stale(dir: &std::path::Path, id: u32, e: &crate::manifest::Entry) -> bool {
+fn outboard_stale(dir: &std::path::Path, e: &crate::manifest::Entry) -> bool {
     e.root.is_some_and(|r| {
-        std::fs::read(outboard_root(dir, id)).ok().as_deref() != Some(r.as_slice())
+        std::fs::read(outboard_root(dir, &e.path)).ok().as_deref() != Some(r.as_slice())
     })
 }
 
-/// Before anything reads the outboards of a job: those of another source go. All of them with
-/// `JF_REVERIFY` (the source moved, so hashes kept of the old one say nothing about it), else the ones
-/// whose file has another root now. The removals are on the drive before a new root vouches for a file.
+/// Before anything reads the outboards of a job: those of another source go, the ones whose file has another root
+/// now. With `JF_REVERIFY` (the source may be another copy) also those of a file whose root is not named: nothing says
+/// what they are of. The removals are on the drive before a new root vouches for a file.
 fn drop_stale_outboards(
     dir: &std::path::Path,
     m: &Manifest,
@@ -464,21 +471,20 @@ fn drop_stale_outboards(
 ) -> std::io::Result<()> {
     let mut named = Vec::new();
     let mut removed = false;
-    for (i, e) in m.entries.iter().enumerate() {
+    for e in &m.entries {
         if e.kind != gen::ENTRY_FILE || e.size < cutoff {
             continue;
         }
-        let id = i as u32;
-        let stale = outboard_stale(dir, id, e);
-        if stale || reverify {
-            match std::fs::remove_file(dir.join(format!("{id}.ob"))) {
+        let stale = outboard_stale(dir, e);
+        if stale || (reverify && e.root.is_none()) {
+            match std::fs::remove_file(outboard_file(dir, &e.path)) {
                 Ok(()) => removed = true,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
         }
         if stale {
-            named.extend(e.root.map(|r| (id, r)));
+            named.extend(e.root.map(|r| (&e.path, r)));
         }
     }
     if named.is_empty() {
@@ -488,8 +494,8 @@ fn drop_stale_outboards(
     if removed {
         crate::journal::sync_dir(dir)?;
     }
-    for (id, r) in named {
-        std::fs::write(outboard_root(dir, id), r)?;
+    for (path, r) in named {
+        std::fs::write(outboard_root(dir, path), r)?;
     }
     Ok(())
 }
@@ -518,9 +524,9 @@ pub fn skip_set(m: &Manifest, durable: &Need, persist: Option<&std::path::Path>)
             continue;
         };
         let ob = persist
-            .filter(|dir| !outboard_stale(dir, id, e))
+            .filter(|dir| !outboard_stale(dir, e))
             .and_then(|dir| {
-                Outboard::open(&dir.join(format!("{id}.ob")), verify::groups(e.size)).ok()
+                Outboard::open(&outboard_file(dir, &e.path), verify::groups(e.size)).ok()
             });
         let Some(ob) = ob else { continue };
         let mut known = RangeSet::new();
@@ -546,7 +552,7 @@ type LaneFrames = HashMap<u16, (u64, BTreeMap<u32, u64>)>;
 /// checked: `sent` refuses a frame larger than the credit instead of underflowing.
 pub struct Window {
     credit: u64,
-    /// The window as first granted: `initial - credit` is what the receiver still holds
+    /// The window as granted, the most of it that was ever free: `initial - credit` is what the receiver still holds
     /// (frames sent and not yet returned as `Credit`).
     initial: u64,
     /// lane -> (unreceived bytes, seq -> frame length)
@@ -629,6 +635,8 @@ impl Window {
     /// `+=` wraps on overflow, which would shrink the window (and panic in debug builds).
     pub fn credit(&mut self, n: u64) {
         self.credit = self.credit.saturating_add(n);
+        // A job taken up again is first granted what is free of its window just then: this is how large it really is.
+        self.initial = self.initial.max(self.credit);
     }
     /// The lane of `lanes` with the fewest unreceived bytes: the one to retire when the
     /// governor wants fewer lanes, since its in-flight frames are requeued and sent again.
@@ -732,6 +740,9 @@ struct OutFrame {
 struct Sched {
     /// The job is over (its future was dropped): lane tasks take nothing more.
     ended: bool,
+    /// The receiver takes the files in their order (`JF_ORDERED`, every file in chunks): it has to hold each frame that
+    /// comes before its turn, so none may overtake another.
+    ordered: bool,
     bundles: VecDeque<OutFrame>,
     chunks: VecDeque<OutFrame>,
     requeue: VecDeque<OutFrame>,
@@ -800,6 +811,8 @@ struct Shared {
     job: [u8; 16],
     /// So many chunks of one group go out before the first larger one (SPEC.md §12.10).
     small_first: AtomicU32,
+    /// Bytes read only to hash them, as the receiver has them (SPEC.md §12.8).
+    hashed_only: AtomicU64,
 }
 
 /// Chunks of one group at the start of a session: a link that is cut every few seconds must get something
@@ -808,8 +821,10 @@ const SMALL_FIRST: u32 = 8;
 
 /// The hashes of large files between sessions, for a sender without a folder for them
 /// ([`SendOptions::persist`]). Without them every session reads again all that the ones before it have sent, for the
-/// file's root, and on a link that is cut more often than that takes nothing new is ever sent (SPEC.md §12.10). A
-/// wrong one costs one more sending of the file, never a wrong file: the receiver compares the root.
+/// file's root, and on a link that is cut more often than that takes nothing new is ever sent (SPEC.md §12.10).
+/// Taken for a version they are not of, they would hide that the file was replaced: what the receiver has of the old one
+/// and these hashes agree. So a file is known by its stamp and its [`ReadAt::identity`], one without a date or identity
+/// not at all, and a few of its blocks are read again before the rest is believed ([`LargeReader::still_same`]).
 static KEPT: Mutex<VecDeque<Kept>> = Mutex::new(VecDeque::new());
 const KEPT_FILES: usize = 8;
 /// A smaller file is read again sooner than looked up.
@@ -820,20 +835,36 @@ const KEPT_GROUPS: usize = 8 * 1024 * 1024 / 32;
 struct Kept {
     job: [u8; 16],
     path: String,
-    stamp: FileStamp,
+    version: Version,
+    /// The root the list named for the file then.
+    root: Option<[u8; 32]>,
     cvs: Vec<Option<[u8; 32]>>,
 }
 
-fn kept_save(job: [u8; 16], path: &str, stamp: FileStamp, cvs: &[Option<[u8; 32]>]) {
+/// What a file is known by between sessions.
+type Version = (FileStamp, Option<[u64; 4]>);
+
+fn version_of(f: &mut dyn ReadAt) -> Option<Version> {
+    let v = (f.stamp()?, f.identity());
+    (v.0.mtime != 0 || v.1.is_some()).then_some(v)
+}
+
+fn kept_save(
+    job: [u8; 16],
+    e: &crate::manifest::Entry,
+    version: Version,
+    cvs: &[Option<[u8; 32]>],
+) {
     if cvs.len() < KEPT_GROUPS_MIN || cvs.len() > KEPT_GROUPS {
         return;
     }
     let mut k = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-    k.retain(|e| e.job != job || e.path != path);
+    k.retain(|o| o.job != job || o.path != e.path);
     k.push_back(Kept {
         job,
-        path: path.into(),
-        stamp,
+        path: e.path.clone(),
+        version,
+        root: e.root,
         cvs: cvs.to_vec(),
     });
     while k.len() > KEPT_FILES || k.iter().map(|e| e.cvs.len()).sum::<usize>() > KEPT_GROUPS {
@@ -841,18 +872,15 @@ fn kept_save(job: [u8; 16], path: &str, stamp: FileStamp, cvs: &[Option<[u8; 32]
     }
 }
 
-fn kept_load(job: [u8; 16], path: &str, stamp: FileStamp, hasher: &mut FileHasher) {
+fn kept_load(
+    job: [u8; 16],
+    e: &crate::manifest::Entry,
+    version: Version,
+) -> Option<Vec<Option<[u8; 32]>>> {
     let k = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(e) = k
-        .iter()
-        .find(|e| e.job == job && e.path == path && e.stamp == stamp)
-    {
-        for (g, cv) in e.cvs.iter().enumerate() {
-            if let Some(cv) = cv {
-                hasher.set_cv(g as u64, *cv);
-            }
-        }
-    }
+    k.iter()
+        .find(|o| o.job == job && o.path == e.path && o.version == version && o.root == e.root)
+        .map(|o| o.cvs.clone())
 }
 
 /// Ranges of large files the receiver found damaged (SPEC.md §13.6). Locked after the large files' queue
@@ -974,6 +1002,24 @@ fn receiver_silent(limit: Duration) -> SendError {
     ))
 }
 
+/// What a `JobCancel` or a failed `JobDone` of the receiver ends the job with.
+fn ended_by_receiver(f: &Frame) -> Result<SendError, SendError> {
+    let bad = |e: crate::Ava1Error| SendError::Protocol(e.to_string());
+    Ok(if f.ty == JobDone::TYPE {
+        let d: JobDone = f.decode().map_err(bad)?;
+        SendError::Refused {
+            status: d.status,
+            message: d.message.unwrap_or_default(),
+        }
+    } else {
+        let c: gen::JobCancel = f.decode().map_err(bad)?;
+        SendError::Refused {
+            status: c.reason,
+            message: "the receiver ended the job".into(),
+        }
+    })
+}
+
 /// Best effort, and bounded: the receiver has gone quiet, so it may not be reading either.
 async fn tell_stalled(link: &JobLink) {
     let cancel = gen::JobCancel {
@@ -1025,7 +1071,10 @@ pub async fn open_upload(
     m: &Manifest,
     o: &SendOptions,
 ) -> Result<(u64, Need), SendError> {
+    link.only_when_paired()?;
     let job_id = link.job_id;
+    let run = link.begin();
+    let mut farewell = link.farewell();
     link.control
         .send(&JobOpen {
             job_id,
@@ -1035,6 +1084,7 @@ pub async fn open_upload(
             root: o.root.clone(),
             src: None,
             credit: None,
+            run,
         })
         .await?;
     // A receiver answers a JobOpen promptly, OK or BUSY. One that stays silent (the open lost behind
@@ -1046,6 +1096,7 @@ pub async fn open_upload(
             // The open may still go through there: without this it would hold the destination.
             let reason = gen::ERR_CANCELLED;
             let _ = link.control.send(&gen::JobCancel { job_id, reason }).await;
+            farewell.over = true;
             return Err(SendError::Cancelled);
         }
         let left = deadline.saturating_duration_since(Instant::now());
@@ -1057,7 +1108,10 @@ pub async fn open_upload(
             Ok(f) => {
                 let f = f?;
                 if f.ty == JobOpenAck::TYPE {
-                    break f.decode().map_err(|e| SendError::Protocol(e.to_string()))?;
+                    let ack = f.decode().map_err(|e| SendError::Protocol(e.to_string()))?;
+                    if link.answers(&ack) {
+                        break ack;
+                    }
                 }
             }
         }
@@ -1077,6 +1131,7 @@ pub async fn open_upload(
             files: m.files(),
             bytes: m.bytes(),
             manifest_hash: m.hash(),
+            first_seq: Some(coming_frame_seq()),
         })
         .await?;
     let mut need = Need::default();
@@ -1095,10 +1150,12 @@ pub async fn open_upload(
                     reason: gen::ERR_CANCELLED,
                 })
                 .await;
+            farewell.over = true;
             return Err(SendError::Cancelled);
         }
         if heard.elapsed() >= silent {
             tell_stalled(link).await;
+            farewell.over = true; // it has been told
             return Err(receiver_silent(silent));
         }
         let Ok(f) =
@@ -1111,10 +1168,18 @@ pub async fn open_upload(
         if f.ty == JobDone::TYPE {
             // A job that failed in prepare: the map carried the status already, or it is this.
             let d: JobDone = f.decode().map_err(|e| SendError::Protocol(e.to_string()))?;
+            if d.status == gen::STATUS_OK {
+                continue; // it ended as the last connection did; the map says so too, about this file list
+            }
             return Err(SendError::Refused {
                 status: d.status,
                 message: d.message.unwrap_or_default(),
             });
+        }
+        if f.ty == gen::JobCancel::TYPE {
+            // (One before the ack may be about the run before.)
+            farewell.over = true;
+            return Err(ended_by_receiver(&f)?);
         }
         if f.ty == Credit::TYPE {
             // M5: a granting receiver may send Credit between the ack and the map —
@@ -1136,6 +1201,7 @@ pub async fn open_upload(
         need.add_page_bounded(&map, m, &mut seen)
             .map_err(SendError::Protocol)?;
         if map.last == 1 {
+            farewell.over = true; // `run_upload` goes on from here
             return Ok((credit, need));
         }
     }
@@ -1184,14 +1250,14 @@ impl Drop for Live {
 const SMALL_TRIES: u32 = 4;
 
 /// Reads a small file whole. One that is written to meanwhile is read again, so that what is sent is
-/// one version of it; the flag says that it never held still.
+/// one version of it; the flag says that it never held still, or is longer than it was listed.
 fn read_small(f: &mut dyn ReadAt, buf: &mut [u8]) -> std::io::Result<(usize, bool)> {
     let mut n = 0;
     for _ in 0..SMALL_TRIES {
         let was = f.stamp();
         n = read_full_at(f, 0, buf)?;
         if n < buf.len() || was.is_none() || f.stamp().is_none_or(|now| Some(now) == was) {
-            return Ok((n, false));
+            return Ok((n, was.is_some_and(|s| s.size > buf.len() as u64)));
         }
     }
     Ok((n, true))
@@ -1279,10 +1345,7 @@ fn spawn_readers(
                     return;
                 }
                 Err(err) => {
-                    let _ = tx.send(Read::Failed(std::io::Error::new(
-                        err.kind(),
-                        format!("{}: {err}", e.path),
-                    )));
+                    let _ = tx.send(Read::Failed(named(&e.path, err)));
                     return;
                 }
             }
@@ -1293,6 +1356,7 @@ fn spawn_readers(
     }
     let r = LargeReader {
         cvs: src.can_reread(),
+        reverify: o.flags & gen::JF_REVERIFY != 0,
         m,
         src,
         sh,
@@ -1326,6 +1390,11 @@ fn spawn_readers(
     handles
 }
 
+/// An error about the source file at `path`.
+fn named(path: &str, e: std::io::Error) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("{path}: {e}"))
+}
+
 /// The thread that reads large files: file by file, piece by piece, and between two pieces the ranges the
 /// receiver asked for again.
 struct LargeReader {
@@ -1339,6 +1408,8 @@ struct LargeReader {
     persist: Option<PathBuf>,
     /// Chunks carry their groups' hashes, so the receiver may ask for a range again (SPEC.md §13.6).
     cvs: bool,
+    /// The source may be another copy than the one before (`JF_REVERIFY`).
+    reverify: bool,
 }
 
 /// The file a [`LargeReader`] is in the middle of.
@@ -1359,20 +1430,21 @@ impl LargeReader {
         false
     }
 
-    fn outboard(&self, id: u32, size: u64) -> Option<Outboard> {
+    fn outboard(&self, e: &crate::manifest::Entry) -> Option<Outboard> {
         let d = self.persist.as_ref()?;
         std::fs::create_dir_all(d).ok()?;
-        Outboard::open(&d.join(format!("{id}.ob")), verify::groups(size)).ok()
+        Outboard::open(&outboard_file(d, &e.path), verify::groups(e.size)).ok()
     }
 
-    /// I2: a piece is never larger than the credit the receiver has already granted.
+    /// I2: a piece is never larger than the window the receiver has granted (a quarter of all of it, so that some are under way at a time;
+    /// pieces cut to what is free just now would all be small).
     /// The window counts frame *body* bytes, so a piece's data leaves room for the message
     /// around it, floored to whole groups — one group minimum (`pieces` floors
     /// again, idempotently). A grant that cannot hold one group leaves the lane-side
     /// stall to fail the job loudly instead of parking forever.
     fn piece_max(&self) -> u64 {
         let chunk = self.sh.chunk.load(Ordering::Relaxed) as u64;
-        let grant = self.sh.window.lock().unwrap().available();
+        let grant = self.sh.window.lock().unwrap().initial / 4;
         let (hdr, group) = if self.cvs {
             (CHUNK_HDR + CHUNK_CVS_HDR, GROUP + 32)
         } else {
@@ -1390,12 +1462,41 @@ impl LargeReader {
             .ok()
     }
 
+    /// The same for the next piece of `o`. An ordered receiver holds all that comes after what it asked for again, and the
+    /// frames that have the permits may not move before that has gone: it is looked for meanwhile.
+    fn budget_or_again(&self, o: &mut OpenFile, len: u64) -> Option<OwnedSemaphorePermit> {
+        if !self.sh.sched.lock().unwrap().ordered {
+            return self.budget(len);
+        }
+        loop {
+            let all = self.sh.bytes_budget.clone();
+            let permits = all.acquire_many_owned((len / 1024 + 1) as u32);
+            let wait = Duration::from_millis(50);
+            match self
+                .rt
+                .block_on(async { tokio::time::timeout(wait, permits).await })
+            {
+                Ok(p) => return p.ok(),
+                Err(_) if self.stopped() || !self.read_again(Some(o)) => return None,
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// For a piece that was asked for again: an ordered one waits for nobody (see `budget_or_again`).
+    fn budget_again(&self, len: u64) -> Option<OwnedSemaphorePermit> {
+        if self.sh.sched.lock().unwrap().ordered {
+            return Arc::new(Semaphore::new(1)).try_acquire_owned().ok();
+        }
+        self.budget(len)
+    }
+
     fn read(&self, f: &mut dyn ReadAt, id: u32, off: u64, len: u64) -> std::io::Result<Vec<u8>> {
         let mut data = vec![0u8; len as usize];
-        if read_full_at(f, off, &mut data)? as u64 != len {
+        let path = self.m.entry(id).map_or("a file", |e| e.path.as_str());
+        if read_full_at(f, off, &mut data).map_err(|e| named(path, e))? as u64 != len {
             return Err(std::io::Error::other(format!(
-                "{} changed while it was being sent",
-                self.m.entry(id).map_or("a file", |e| e.path.as_str())
+                "{path} changed while it was being sent"
             )));
         }
         Ok(data)
@@ -1430,10 +1531,10 @@ impl LargeReader {
             id,
             f: match self.src.open(&e.path) {
                 Ok(f) => f,
-                Err(err) => return self.fail(err),
+                Err(err) => return self.fail(named(&e.path, err)),
             },
             hasher: FileHasher::new(e.size),
-            ob: self.outboard(id, e.size),
+            ob: self.outboard(&e),
         };
         if let Some(ob) = &o.ob {
             for g in 0..verify::groups(e.size) {
@@ -1443,13 +1544,31 @@ impl LargeReader {
             }
         }
         let mut was = o.f.stamp();
-        if let (None, Some(s), true) = (&o.ob, was, durable.covered() > 0) {
-            kept_load(self.sh.job, &e.path, s, &mut o.hasher);
+        let version = version_of(o.f.as_mut());
+        // With `JF_REVERIFY` only the same root vouches for what was kept.
+        let may = durable.covered() > 0 && (e.root.is_some() || !self.reverify);
+        if let (None, Some(v), true) = (&o.ob, version, may) {
+            let kept = kept_load(self.sh.job, &e, v);
+            if let Some(cvs) = kept.filter(|cvs| self.still_same(o.f.as_mut(), e.size, cvs)) {
+                for (g, cv) in cvs.iter().enumerate() {
+                    if let Some(cv) = cv {
+                        o.hasher.set_cv(g as u64, *cv);
+                    }
+                }
+            }
         }
+        // The groups whose hashes are an earlier attempt's word.
+        let believed: HashSet<u64> = durable
+            .iter()
+            .flat_map(|(s, t)| s / GROUP..t.div_ceil(GROUP))
+            .filter(|g| o.hasher.cv(*g).is_some())
+            .collect();
         // Part of it is an earlier attempt's, read when the file was as the manifest has it.
         let mut changed = durable.covered() > 0
             && e.mtime != 0
             && was.is_some_and(|s| s.mtime != 0 && s.mtime != e.mtime);
+        // Or it has grown since it was listed: it arrives cut off there.
+        changed |= was.is_some_and(|s| s.size > e.size);
         // A resumed file (some of it already durable) goes in one-group pieces: on a link
         // that keeps dropping, a whole-chunk piece can be cut every attempt before it is
         // durable, and the job then retries the same tail forever. Smaller pieces make each
@@ -1461,12 +1580,23 @@ impl LargeReader {
         };
         let plan = pieces(e.size, durable, &|g| o.hasher.cv(g).is_some(), chunk);
         let plan = small_first(plan, &self.sh.small_first);
-        let last_piece = plan.len().saturating_sub(1);
-        let whole = self.read_pieces(&mut o, &e, plan, last_piece);
+        let whole = self.read_pieces(&mut o, &e, plan.into());
+        // It is not the root the list names, and hashes of an earlier attempt are in it: they may be of other bytes (the
+        // source was written to after it was listed, or gave other ones then). Those groups are read after all, so that
+        // the root says what the file is now, and the receiver finds what it has of the other.
+        let other = |h: &FileHasher| e.root.is_some_and(|r| h.root().is_some_and(|now| now != r));
+        let whole = whole && {
+            let mut plan = VecDeque::new();
+            if !believed.is_empty() && other(&o.hasher) {
+                let all = pieces(e.size, durable, &|g| !believed.contains(&g), chunk);
+                plan.extend(all.into_iter().filter(|p| !p.send));
+            }
+            plan.is_empty() || self.read_pieces(&mut o, &e, plan)
+        };
         // Kept however it ended: the next session goes on from here.
-        if let (None, Some(before)) = (&o.ob, was) {
-            if !changed && o.f.stamp().is_some_and(|now| now == before) {
-                kept_save(self.sh.job, &e.path, before, o.hasher.cvs());
+        if let (None, Some(before)) = (&o.ob, version) {
+            if !changed && version_of(o.f.as_mut()) == Some(before) {
+                kept_save(self.sh.job, &e, before, o.hasher.cvs());
             }
         }
         if !whole {
@@ -1491,24 +1621,55 @@ impl LargeReader {
         true
     }
 
+    /// Whether the file still has the bytes these hashes are of: the first known group, one in the middle and the last,
+    /// for drives that have no change time of their own (exFAT, a server). Not asked of a source that is read only once.
+    fn still_same(&self, f: &mut dyn ReadAt, size: u64, cvs: &[Option<[u8; 32]>]) -> bool {
+        if !self.src.can_reread() {
+            return true;
+        }
+        let known: Vec<usize> = (0..cvs.len()).filter(|g| cvs[*g].is_some()).collect();
+        let (Some(first), Some(last)) = (known.first(), known.last()) else {
+            return false;
+        };
+        [*first, known[known.len() / 2], *last]
+            .into_iter()
+            .all(|g| {
+                let off = g as u64 * GROUP;
+                let mut data = vec![0u8; (size - off).min(GROUP) as usize];
+                let Ok(n) = read_full_at(f, off, &mut data) else {
+                    return false;
+                };
+                n == data.len() && Some(verify::group_hashes(size, off, &data)[0]) == cvs[g]
+            })
+    }
+
     /// Reads, hashes and sends what the plan says. `false`: the job ended first.
     fn read_pieces(
         &self,
         o: &mut OpenFile,
         e: &crate::manifest::Entry,
-        plan: Vec<Piece>,
-        last_piece: usize,
+        mut plan: VecDeque<Piece>,
     ) -> bool {
         let mut ob_synced = Instant::now();
-        for (pi, p) in plan.into_iter().enumerate() {
+        while let Some(mut p) = plan.pop_front() {
             if self.stopped() || !self.read_again(Some(o)) {
                 return false;
+            }
+            // The plan was made when the file was begun. The link may have turned out slower since: smaller frames then.
+            let most = self.piece_max();
+            if p.send && p.len > most {
+                plan.push_front(Piece {
+                    offset: p.offset + most,
+                    len: p.len - most,
+                    send: true,
+                });
+                p.len = most;
             }
             // The permit is acquired before the read and rides with the frame: only the
             // frame's final drop releases it (correction 1). Hash-only pieces are read
             // into one transient buffer and never enter a queue, so they hold none.
             let budget = if p.send {
-                match self.budget(p.len) {
+                match self.budget_or_again(o, p.len) {
                     Some(b) => Some(b),
                     None => return false,
                 }
@@ -1527,18 +1688,20 @@ impl LargeReader {
                     let _ = ob.put(gi, &cv);
                 }
             }
-            // The outboard is a resume cache: a sync costs a whole-image rewrite, an fsync
-            // (F_FULLFSYNC on macOS, ~10 ms) and a rename, so it runs about once a second and
+            // The outboard is a resume cache, and a sync costs an fsync, so it runs about once a second and
             // at the file's last piece, not once per 4 MiB piece. A crash between syncs only
             // loses the CVs since the last one, which the resume re-hashes.
-            if pi == last_piece || ob_synced.elapsed() >= OUTBOARD_SYNC_EVERY {
+            if plan.is_empty() || ob_synced.elapsed() >= OUTBOARD_SYNC_EVERY {
                 if let Some(ob) = o.ob.as_mut() {
                     let _ = ob.sync();
                 }
                 ob_synced = Instant::now();
             }
-            if let Some(budget) = budget {
-                self.send(o.id, p.offset, data, hashes, budget, false);
+            match budget {
+                Some(budget) => self.send(o.id, p.offset, data, hashes, budget, false),
+                None => {
+                    self.sh.hashed_only.fetch_add(p.len, Ordering::Relaxed);
+                }
             }
         }
         true
@@ -1577,7 +1740,7 @@ impl LargeReader {
                     id,
                     f: match self.src.open(&e.path) {
                         Ok(f) => f,
-                        Err(err) => return self.fail(err),
+                        Err(err) => return self.fail(named(&e.path, err)),
                     },
                     hasher,
                     ob: None, // opened only if a hash changed
@@ -1591,7 +1754,7 @@ impl LargeReader {
             let mut at = off;
             while at < off + len {
                 let n = self.piece_max().min(off + len - at);
-                let Some(budget) = self.budget(n) else {
+                let Some(budget) = self.budget_again(n) else {
                     return false;
                 };
                 let data = match self.read(o.f.as_mut(), id, at, n) {
@@ -1610,7 +1773,7 @@ impl LargeReader {
                     differs |= before.is_some();
                     o.hasher.set_hash(gi, *h);
                     if o.ob.is_none() {
-                        o.ob = self.outboard(id, e.size);
+                        o.ob = self.outboard(e);
                     }
                     if let (Some(ob), Some(cv)) = (o.ob.as_mut(), o.hasher.cv(gi)) {
                         let _ = ob.put(gi, &cv);
@@ -1752,6 +1915,18 @@ fn chunk_frame(
 /// records a stall only for the former.
 fn pick_any(s: &mut Sched, lane: u16, w: &Window, cap: u64) -> Option<OutFrame> {
     let fits = |f: &OutFrame| w.can_send(lane, f.body.len() as u64, cap);
+    if s.ordered {
+        let q = if s.requeue.is_empty() {
+            &mut s.chunks
+        } else {
+            &mut s.requeue
+        };
+        return if q.front().is_some_and(fits) {
+            q.pop_front()
+        } else {
+            None
+        };
+    }
     if !s.requeue.is_empty() {
         if let Some(i) = s.requeue.iter().position(fits) {
             return s.requeue.remove(i);
@@ -1781,6 +1956,10 @@ fn pick_any(s: &mut Sched, lane: u16, w: &Window, cap: u64) -> Option<OutFrame> 
 /// means no lane can send anything (a credit stall); one that fits the window but not
 /// a lane's in-flight cap is that lane's backpressure, never a stall.
 fn smallest_queued(s: &Sched) -> Option<u64> {
+    if s.ordered {
+        let first = s.requeue.front().or(s.chunks.front()); // only this one can go
+        return first.map(|f| f.body.len() as u64);
+    }
     s.requeue
         .iter()
         .chain(s.bundles.iter())
@@ -1820,6 +1999,12 @@ fn next_frame_seq() -> u32 {
             return seq;
         }
     }
+}
+
+/// The number the next lane frame gets, for `ManifestEnd.first_seq`: whatever an earlier run of the job still has on
+/// the lanes has an earlier one. (A run sends no frame before its map, so none of its own can be before this.)
+fn coming_frame_seq() -> u32 {
+    FRAME_SEQ.load(Ordering::Relaxed).wrapping_add(1)
 }
 
 /// A frame a lane took: its seq, type, shared body and take-marker.
@@ -2147,6 +2332,9 @@ fn large_remaining(size: u64, have: &RangeSet) -> Result<u64, SendError> {
     Ok(size - have.covered())
 }
 
+/// The most frames kept while the free-space check runs (a receiver has a few to say then).
+const EARLY_MAX: usize = 1024;
+
 /// The data phase of an upload: what `open_upload` returned (credit, need) in, a report
 /// (or the error that ended the job) out. Every lane task is cancelled and joined before
 /// this returns, on every exit (correction 5).
@@ -2157,8 +2345,22 @@ pub async fn run_upload(
     opts: SendOptions,
     opened: (u64, Need),
 ) -> Result<SendReport, SendError> {
+    let mut farewell = link.farewell();
+    let end = upload_data(link, manifest, source, opts, opened).await;
+    farewell.over = true; // it has said how it ended; only a future that is dropped has not
+    end
+}
+
+async fn upload_data(
+    link: &mut JobLink,
+    manifest: Arc<Manifest>,
+    source: Arc<dyn Source>,
+    mut opts: SendOptions,
+    opened: (u64, Need),
+) -> Result<SendReport, SendError> {
     let (credit, need) = opened;
     let job_id = link.job_id;
+    let mut early: VecDeque<Frame> = VecDeque::new();
     let pg = opts.progress.clone();
     pg.attempts.fetch_add(1, Ordering::Relaxed);
     pg.bytes_total.store(manifest.bytes(), Ordering::Relaxed);
@@ -2170,6 +2372,7 @@ pub async fn run_upload(
     let (mut small_left, mut large_left) = (0u64, 0u64);
     let mut durable_files: HashSet<u32> = need.done.iter().copied().collect();
     pg.keep_changed(&manifest, |id| durable_files.contains(&id));
+    pg.damage.lock().unwrap().of_list(manifest.hash());
     for (i, e) in manifest.entries.iter().enumerate() {
         let id = i as u32;
         if e.kind != gen::ENTRY_FILE || durable_files.contains(&id) {
@@ -2199,7 +2402,9 @@ pub async fn run_upload(
         let mut check = tokio::task::spawn_blocking(move || gate(&figures));
         // A slow check (a drive that answers late) does not hold up a cancel: the flag is
         // polled while it runs, as the data loop does. The check's thread ends on its own and
-        // its answer is dropped.
+        // its answer is dropped. Nor does it stop the reading of what the receiver says: its `Status` frames would
+        // fill the job's queue, and then hold up every answer on the session, the check's own among them.
+        let mut heard = Instant::now();
         let verdict = loop {
             if opts.cancel.load(Ordering::Relaxed) {
                 let _ = link
@@ -2211,9 +2416,24 @@ pub async fn run_upload(
                     .await;
                 return Err(SendError::Cancelled);
             }
-            if let Ok(r) = tokio::time::timeout(Duration::from_millis(100), &mut check).await {
-                break r
-                    .map_err(|e| SendError::Protocol(format!("the space check failed: {e}")))?;
+            tokio::select! {
+                r = &mut check => {
+                    break r.map_err(|e| SendError::Protocol(format!("the space check failed: {e}")))?;
+                }
+                f = next_ctl_heard(link, &mut heard) => {
+                    let f = f?;
+                    if f.ty == gen::JobCancel::TYPE {
+                        return Err(ended_by_receiver(&f)?);
+                    }
+                    if early.len() == EARLY_MAX {
+                        return Err(SendError::Protocol(
+                            "the receiver says too much before it has a byte".into(),
+                        ));
+                    }
+                    // For the loop below, in its turn: a JobDone that says all is there, a file asked for again.
+                    early.push_back(f);
+                }
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {} // the cancel flag again
             }
         };
         if let Err(why) = verdict {
@@ -2244,8 +2464,10 @@ pub async fn run_upload(
     let sh = Arc::new(Shared {
         job: job_id,
         small_first: AtomicU32::new(SMALL_FIRST),
+        hashed_only: AtomicU64::new(0),
         sched: Mutex::new(Sched {
             floor: 4,
+            ordered: opts.flags & gen::JF_ORDERED != 0 && opts.cutoff == 0,
             ..Default::default()
         }),
         window: Mutex::new(Window::new(credit)),
@@ -2301,10 +2523,17 @@ pub async fn run_upload(
     if let Some(dir) = opts.persist.clone() {
         let (m, cutoff) = (manifest.clone(), opts.cutoff);
         let reverify = opts.flags & gen::JF_REVERIFY != 0;
-        tokio::task::spawn_blocking(move || drop_stale_outboards(&dir, &m, cutoff, reverify))
-            .await
-            .map_err(|e| SendError::Protocol(e.to_string()))?
-            .map_err(SendError::Source)?;
+        let dropped =
+            tokio::task::spawn_blocking(move || drop_stale_outboards(&dir, &m, cutoff, reverify))
+                .await
+                .map_err(|e| SendError::Protocol(e.to_string()))?;
+        if let Err(e) = dropped {
+            // Only a cache. But what is in it may be another source's now, so none of it is used.
+            crate::diag::line(format_args!(
+                "[ava1] sender: the folder for hashes cannot be used ({e}): going on without it"
+            ));
+            opts.persist = None;
+        }
     }
     let mut readers = if let Some(seq) = opts.seq.clone() {
         // One decode thread for a forward-only source (SPEC.md §17).
@@ -2315,11 +2544,12 @@ pub async fn run_upload(
             need: need.clone(),
             cutoff: opts.cutoff,
             persist: opts.persist.clone(),
+            reverify: opts.flags & gen::JF_REVERIFY != 0,
             budget: sh.bytes_budget.clone(),
             budget_wait: budget_wait.clone(),
             chunk: Box::new(move || {
                 // I2: never larger than the credit already granted (see the large reader).
-                let grant = chunk_sh.window.lock().unwrap().available();
+                let grant = chunk_sh.window.lock().unwrap().initial / 4;
                 let chunk = chunk_sh.chunk.load(Ordering::Relaxed) as u64;
                 (chunk.min(grant.saturating_sub(CHUNK_HDR)) / GROUP * GROUP).max(GROUP)
             }),
@@ -2382,6 +2612,12 @@ pub async fn run_upload(
     let mut pending_bytes = 0usize;
     let bundle_max = sh.window.lock().unwrap().initial.max(MIN_GRANT) as usize;
     let mut retries: HashMap<u32, u32> = HashMap::new();
+    // What the counters have of each unfinished large file: taken back when it starts over.
+    let mut parts: HashMap<u32, u64> = need
+        .partial
+        .iter()
+        .map(|(id, r)| (*id, r.covered()))
+        .collect();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_tick = Instant::now();
@@ -2581,7 +2817,12 @@ pub async fn run_upload(
                     sh.wake();
                 }
             },
-            ev = link.rx.recv() => match ev {
+            ev = async {
+                match early.pop_front() {
+                    Some(f) => Some(Inbound::Control(f)),
+                    None => link.rx.recv().await,
+                }
+            } => match ev {
                 None => break Err(SendError::Disconnected("the session ended".into())),
                 Some(Inbound::Closed(why)) => break Err(SendError::Disconnected(why)),
                 Some(Inbound::LaneUp(id)) => {
@@ -2672,6 +2913,7 @@ pub async fn run_upload(
                             let mut s = sh.sched.lock().unwrap();
                             for id in d.files.iter().flat_map(|r| r.first..r.first + r.count) {
                                 if durable_files.insert(id) {
+                                    parts.remove(&id);
                                     let size = manifest.entry(id).map_or(0, |e| e.size);
                                     pg.damage.lock().unwrap().file_done(id);
                                     sh.again.lock().unwrap().hashers.remove(&id);
@@ -2684,6 +2926,10 @@ pub async fn run_upload(
                                 }
                             }
                             for r in &d.ranges {
+                                if manifest.is_file(r.file_id) && !durable_files.contains(&r.file_id) {
+                                    let had = parts.entry(r.file_id).or_default();
+                                    *had = had.saturating_add(r.len);
+                                }
                                 pg.bytes_durable.fetch_add(r.len, Ordering::Relaxed);
                                 s.large_durable_tick = s.large_durable_tick.saturating_add(r.len);
                                 large_left = large_left.saturating_sub(r.len);
@@ -2760,6 +3006,12 @@ pub async fn run_upload(
                                 continue;
                             }
                             pg.unchanged(&entry.path);
+                            if let Some(had) = parts.remove(&r.file_id) {
+                                // (Only this loop writes the counter.)
+                                let had = had.min(pg.bytes_durable.load(Ordering::Relaxed));
+                                pg.bytes_durable.fetch_sub(had, Ordering::Relaxed);
+                                large_left = large_left.saturating_add(had);
+                            }
                             let n = retries.entry(r.file_id).or_default();
                             *n += 1;
                             let all = pg.files_restarted.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2795,7 +3047,7 @@ pub async fn run_upload(
                                 a.hashers.remove(&r.file_id);
                             }
                             if let Some(d) = &opts.persist {
-                                let _ = std::fs::remove_file(d.join(format!("{}.ob", r.file_id)));
+                                let _ = std::fs::remove_file(outboard_file(d, &entry.path));
                             }
                             // The reader threads of the file's kind may have exited: start a
                             // set only then. A live one takes the retried file (it is pushed
@@ -2862,13 +3114,7 @@ pub async fn run_upload(
                     },
                     // The receiver ended the job (cancel, disk full, verify...): its
                     // session may stay open, so nothing else would tell this task.
-                    gen::JobCancel::TYPE => match f.decode::<gen::JobCancel>() {
-                        Ok(c) => break Err(SendError::Refused {
-                            status: c.reason,
-                            message: "the receiver ended the job".into(),
-                        }),
-                        Err(e) => break Err(SendError::Protocol(e.to_string())),
-                    },
+                    gen::JobCancel::TYPE => break Err(ended_by_receiver(&f).unwrap_or_else(|e| e)),
                     _ => {}
                 } },
             },
@@ -2927,11 +3173,13 @@ pub async fn run_upload(
                 }
                 // A long skip sends no data frame: tell the receiver it is progress, or its
                 // watchdog ends the job (SPEC.md §12.8). Older receivers ignore the frame.
-                if let Some(seq) = opts.seq.as_ref() {
-                    let n = skipped_now(seq);
-                    if skip_next.is_none() && skip_progress_due(n, skip_sent, skip_sent_at.elapsed()) {
-                        skip_next = Some(n);
-                    }
+                // So does reading what the receiver has of a large file, for its hash.
+                let n = match opts.seq.as_ref() {
+                    Some(seq) => skipped_now(seq),
+                    None => sh.hashed_only.load(Ordering::Relaxed),
+                };
+                if skip_next.is_none() && skip_progress_due(n, skip_sent, skip_sent_at.elapsed()) {
+                    skip_next = Some(n);
                 }
                 let secs = last_tick.elapsed().as_secs_f64();
                 last_tick = Instant::now();
@@ -2996,6 +3244,27 @@ pub async fn run_upload(
     // A lane open still in flight is abandoned (dropping it closes its connection).
     drop(opening);
     let mut result = result;
+    // A node that was stopped right after the job's end can close the connection before this side has read on: whichever
+    // send failed on that, the JobDone is here, and the job is complete.
+    if let Err(SendError::Disconnected(_)) = &result {
+        let end = link.rx.jobs_end().filter(|f| f.ty == JobDone::TYPE);
+        if let Some(d) = end.and_then(|f| f.decode::<JobDone>().ok()) {
+            if d.status == gen::STATUS_OK {
+                result = Ok(SendReport {
+                    status: d.status,
+                    message: d.message,
+                    files: d.files,
+                    bytes: d.bytes,
+                    resent: pg.resent_bytes.load(Ordering::Relaxed),
+                    damaged_blocks: pg.damaged_blocks.load(Ordering::Relaxed),
+                    files_restarted: pg.files_restarted.load(Ordering::Relaxed),
+                    max_lanes,
+                    bottleneck: last_bn,
+                    sequential,
+                });
+            }
+        }
+    }
     if settle_after && result.is_ok() {
         let max = opts.settle_max.unwrap_or(SETTLE_MAX);
         let why = settle_wait(link, &pg, &opts.cancel, max).await;
@@ -3204,6 +3473,7 @@ async fn open_as_responder(
             staged: 0,
             workers: 0,
             message: None,
+            run: open.run,
         })
         .await
         .map_err(|e| SendError::Disconnected(e.to_string()))?;
@@ -3219,6 +3489,7 @@ async fn open_as_responder(
             files: m.files(),
             bytes: m.bytes(),
             manifest_hash: m.hash(),
+            first_seq: Some(coming_frame_seq()),
         })
         .await
         .map_err(|e| SendError::Disconnected(e.to_string()))?;
@@ -3289,6 +3560,7 @@ pub async fn serve_download(
     if open.flags & gen::JF_ORDERED != 0 {
         opts.readers = 1;
         opts.cutoff = 0;
+        opts.flags |= gen::JF_ORDERED;
     }
     let opened = open_as_responder(link, &open, &manifest, &opts).await?;
     run_upload(link, manifest, source, opts, opened).await
@@ -3506,7 +3778,11 @@ mod tests {
         let mut durable = Need::default();
         durable.done.insert(1);
         durable.partial.entry(0).or_default().insert(0, 2 * GROUP);
-        let mut ob = Outboard::open(&dir.join("0.ob"), verify::groups(size)).unwrap();
+        let mut ob = Outboard::open(
+            &outboard_file(&dir, &m.entries[0].path),
+            verify::groups(size),
+        )
+        .unwrap();
         ob.put(0, &[1; 32]).unwrap();
         ob.sync().unwrap();
         let skip = skip_set(&m, &durable, Some(&dir));
@@ -3935,6 +4211,7 @@ mod tests {
         Arc::new(Shared {
             job: [0; 16],
             small_first: AtomicU32::new(0),
+            hashed_only: AtomicU64::new(0),
             sched: Mutex::new(Sched {
                 floor: 4,
                 ..Default::default()
@@ -4325,7 +4602,9 @@ mod tests {
         };
         // Nothing is known of the file yet: all of it is read, the part the receiver has as well.
         assert_eq!(session(1, most()).await, (size, "ccco".into()));
-        assert_eq!(session(1, most()).await, (2 * G + 5, "ccco".into()));
+        // What is missing; and the first block known, one in the middle and the last (5 bytes), to be sure of the rest.
+        let sure = 2 * G + 5;
+        assert_eq!(session(1, most()).await, (2 * G + 5 + sure, "ccco".into()));
         // Another version of it.
         assert_eq!(session(2, most()).await.0, size);
         // The receiver has nothing: what is known does not save sending it.
@@ -4563,6 +4842,7 @@ mod tests {
         let sh = Arc::new(Shared {
             job: [0; 16],
             small_first: AtomicU32::new(0),
+            hashed_only: AtomicU64::new(0),
             sched: Mutex::new(Sched {
                 floor: 4,
                 ..Default::default()
@@ -4742,6 +5022,7 @@ mod tests {
         let sh = Arc::new(Shared {
             job: [0; 16],
             small_first: AtomicU32::new(0),
+            hashed_only: AtomicU64::new(0),
             sched: Mutex::new(Sched {
                 floor: 4,
                 decision: Some(governor::Decision {
@@ -4916,6 +5197,7 @@ mod tests {
                                     staged: 1,
                                     workers: 4,
                                     message: None,
+                                    run: None,
                                 },
                             )
                             .await
@@ -5173,6 +5455,7 @@ mod tests {
                                 staged: 1,
                                 workers: 4,
                                 message: None,
+                                run: None,
                             }).await.unwrap();
                             if let Some(bytes) = rcv.credit_after_ack {
                                 let _ = peer_w.send_msg(0, &Credit { job_id: job, bytes }).await;
@@ -5843,6 +6126,7 @@ mod tests {
                                 staged: 1,
                                 workers: 4,
                                 message: None,
+                                run: None,
                             }).await.unwrap();
                         }
                         Some(f) if f.ty == ManifestEnd::TYPE => {

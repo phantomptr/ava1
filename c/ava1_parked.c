@@ -20,6 +20,7 @@
 #include "ava1_manifest.h"
 #include "ava1_platform.h"
 #include "ava1_ranges.h"
+#include "ava1_recv.h"
 #include "blake3.h"
 
 #define PARKED_PAGE_MAX 64u
@@ -94,19 +95,25 @@ static void each_record(const uint8_t *b, size_t n, rec_fn fn, void *ctx) {
 
 typedef struct {
     int done;        /* the last record so far is a Done that ends the job for good */
-    int seen_open;
+    int seen_open, tree;
 } end_t;
+
+/* A new folder that found its place taken at the end is not over: it has all its files in .ava-part, goes to its place once that
+ * is free, and can be discarded. */
+static int over(uint16_t status, int tree) { return final_status(status) && !(tree && status == AVA1_ERR_EXISTS); }
 
 static int end_visit(void *ctx, uint8_t kind, const uint8_t *body, size_t len) {
     end_t *e = ctx;
     if (!e->seen_open) {
+        ava1_jnl_open_t o;
         if (kind != AVA1_JNL_OPEN) return 1;
         e->seen_open = 1;
+        e->tree = ava1_jnl_open_decode(body, len, &o) == 0 && (o.staged & 1) && !(o.flags & AVA1_JF_SINGLE_FILE);
         return 0;
     }
     if (kind == AVA1_JNL_DONE) {
         ava1_jnl_done_t d;
-        e->done = ava1_jnl_done_decode(body, len, &d) == 0 && final_status(d.status);
+        e->done = ava1_jnl_done_decode(body, len, &d) == 0 && over(d.status, e->tree);
     } else if (kind != AVA1_JNL_SWEEP) { /* a sweep only settles files the Done already counted */
         e->done = 0;
     }
@@ -309,7 +316,7 @@ static int from_table(const uint8_t id[16], const uint8_t peer[32], char *root, 
     if (!j) return 0;
     pthread_mutex_lock(&j->mu);
     ok = j->kind == AVA1_JOB_UPLOAD && j->has_jnl_owner && memcmp(j->jnl_owner, peer, 32) == 0 && j->have_manifest &&
-         !(j->finished && final_status(j->final_status));
+         !(j->finished && over(j->final_status, j->staged && !(j->flags & AVA1_JF_SINGLE_FILE)));
     if (ok) {
         memset(e, 0, sizeof *e);
         memcpy(e->job_id, id, 16);
@@ -342,7 +349,7 @@ int ava1_parked_list(const uint8_t peer[32], const uint8_t *body, uint32_t len, 
     struct dirent *de;
     ava1_w_t iw, w;
     uint32_t limit;
-    int rc = AVA1_STATUS_OK;
+    int rc = AVA1_STATUS_OK, err = 0;
     if (ava1_job_parked_list_decode(body, len, &q) != 0) return AVA1_ERR_PROTOCOL;
     limit = q.limit == 0 || q.limit > PARKED_PAGE_MAX ? PARKED_PAGE_MAX : q.limit;
     ob = malloc(AVA1_MAX_PATH + 256);
@@ -352,7 +359,8 @@ int ava1_parked_list(const uint8_t peer[32], const uint8_t *body, uint32_t len, 
         goto out;
     }
     d = cfg->jobs_dir[0] ? opendir(cfg->jobs_dir) : NULL;
-    while (d && (de = readdir(d)) != NULL) {
+    if (!d && cfg->jobs_dir[0] && errno != ENOENT) err = errno;
+    while (d && (de = ava1_next_entry(d, &err)) != NULL) {
         ava1_jnl_open_t o;
         uint8_t id[16];
         uint8_t *jb;
@@ -384,6 +392,7 @@ int ava1_parked_list(const uint8_t peer[32], const uint8_t *body, uint32_t len, 
         c[nc++].mtime = last_write(dir);
     }
     if (d) closedir(d);
+    if (err && rc == AVA1_STATUS_OK) rc = ava1_try_later(err) ? AVA1_ERR_BUSY : AVA1_ERR_IO; /* not a list with some missing */
     if (rc != AVA1_STATUS_OK) goto out;
     if (nc) qsort(c, nc, sizeof *c, cand_newest_first);
     /* One item: 16 + 4 + 1 + 1 + 4 + 4 + 8 + 8 + 8 + 32 + 2 + root + 2 (ext count) + 4 (item length). */
@@ -437,33 +446,6 @@ out:
 
 /* ---- job.discard --------------------------------------------------------------------- */
 
-/* A merge job's part files: `<root>/<path>.ava-part` of its large files (SPEC.md §11.6). A name the
- * manifest could not hold (`P` beside `P.ava-part`) was refused before it was stored, so each one is ours. */
-static void drop_merge_parts(const char *dir, const char *root) {
-    uint8_t *blob;
-    size_t len;
-    ava1_mstore_t m;
-    uint32_t i;
-    char *p = malloc(AVA1_PATH_CAP + 16);
-    memset(&m, 0, sizeof m);
-    if (!p || ava1_manifest_file_read(dir, &blob, &len) != 0) {
-        free(p);
-        return;
-    }
-    if (ava1_mstore_from_blob(&m, blob, len) == 0)
-        for (i = 0; i < m.n; i++) {
-            struct stat st;
-            int n;
-            if (m.e[i].kind != AVA1_ENTRY_FILE || m.e[i].size < AVA1_LARGE_CUTOFF) continue;
-            n = snprintf(p, AVA1_PATH_CAP + 16, "%s/%s.ava-part", root, ava1_mstore_path(&m, i));
-            if (n < 0 || n >= AVA1_PATH_CAP + 16) continue;
-            if (lstat(p, &st) == 0 && S_ISREG(st.st_mode)) (void)unlink(p);
-        }
-    free(blob);
-    ava1_mstore_free(&m);
-    free(p);
-}
-
 uint32_t ava1_parked_test_discard_delay_ms;
 
 int ava1_parked_discard(const uint8_t peer[32], const uint8_t *body, uint32_t len, uint8_t *out, size_t cap,
@@ -472,10 +454,9 @@ int ava1_parked_discard(const uint8_t peer[32], const uint8_t *body, uint32_t le
     ava1_job_ref_t r;
     ava1_jnl_open_t o;
     ava1_job_t *j, *hold = NULL;
-    static const uint8_t no_owner[32]; /* like recovery's: a JobOpen for it is answered BUSY */
     uint8_t *ob;
-    char *dir, *root, *part;
-    int rc = AVA1_STATUS_OK, mine, staged, shared = 0;
+    char *dir, *root;
+    int rc = AVA1_STATUS_OK, mine;
     (void)out;
     (void)cap;
     *out_len = 0;
@@ -484,8 +465,7 @@ int ava1_parked_discard(const uint8_t peer[32], const uint8_t *body, uint32_t le
     ob = malloc(AVA1_MAX_PATH + 256);
     dir = malloc(DIR_CAP);
     root = malloc(AVA1_MAX_PATH + 1);
-    part = malloc(AVA1_MAX_PATH + 16);
-    if (!ob || !dir || !root || !part) {
+    if (!ob || !dir || !root) {
         rc = AVA1_ERR_INTERNAL;
         goto out;
     }
@@ -506,7 +486,8 @@ int ava1_parked_discard(const uint8_t peer[32], const uint8_t *body, uint32_t le
     }
     memcpy(root, o.root, o.root_len);
     root[o.root_len] = 0;
-    if ((j = ava1_job_find(r.job_id)) != NULL) {
+    /* (One that has ended, with an error, is driven by nobody, though its session may be there still.) */
+    if ((j = ava1_job_find(r.job_id)) != NULL && ava1_job_retire_ended(j) != 0) {
         /* In the table: a session drives it (refused), or it is parked and leaves the table first, so
          * nothing of it writes while its files go. */
         int t = ava1_job_retire_parked(j);
@@ -517,38 +498,46 @@ int ava1_parked_discard(const uint8_t peer[32], const uint8_t *body, uint32_t le
             goto out;
         }
     }
-    /* Its id is held while the files go, so no JobOpen (nor recovery) starts on the same directory. */
-    if (!(hold = ava1_job_create(r.job_id, no_owner))) {
+    if (ava1_jnl_ended_ok(dir) < 0) {
         rc = AVA1_ERR_BUSY;
+        if (cap) snprintf((char *)out, cap, "%s", "this upload's journal cannot be read right now; try again");
+        *out_len = cap ? strlen((char *)out) : 0;
         goto out;
     }
-    /* So is its destination, until its files are gone: a new upload there would lose its own empty <root> to the
-     * rmdir below. The root first: others look at it only once the kind is set. */
-    memcpy(hold->root, root, (size_t)o.root_len + 1);
-    hold->kind = AVA1_JOB_UPLOAD;
+    if (ava1_jnl_ended_ok(dir)) { /* it has ended since it was listed: what has its names now is another one's */
+        rc = AVA1_ERR_UNKNOWN_JOB;
+        goto out;
+    }
+    if (ava1_drive_away(dir, root, o.flags) == 1) { /* with its journal gone nobody would ever remove what is on it */
+        rc = AVA1_ERR_IO;
+        if (cap) snprintf((char *)out, cap, "%s", "the drive with this upload's files is not connected");
+        *out_len = cap ? strlen((char *)out) : 0;
+        goto out;
+    }
+    /* Its id is held while the files go, so no JobOpen (nor recovery) starts on the same directory. So is its destination: a
+     * new upload there would lose its own empty <root> to the rmdir, and one that is running its whole .ava-part. */
+    if (!(hold = ava1_data_hold(r.job_id, root, (o.staged & 1) && !(o.flags & AVA1_JF_SINGLE_FILE)))) {
+        rc = AVA1_ERR_BUSY;
+        if (cap) snprintf((char *)out, cap, "%s", "another transfer is writing to the same place; try again when it has ended");
+        *out_len = cap ? strlen((char *)out) : 0;
+        goto out;
+    }
     {
         uint32_t ms = __atomic_load_n(&ava1_parked_test_discard_delay_ms, __ATOMIC_RELAXED);
         if (ms) ava1_platform_sleep_ms(ms);
     }
-    staged = ava1_staged_part_of(dir, part, AVA1_MAX_PATH + 16);
-    if (staged == 1) {
+    {
+        /* The journal is the only thing that knows of these files: it goes last, and only when they are gone. */
         const char *self = strrchr(dir, '/');
-        shared = ava1_part_shared(cfg->jobs_dir, self ? self + 1 : dir, part);
-    }
-    if (staged == AVA1_JNL_LATER || shared == AVA1_JNL_LATER) {
-        rc = AVA1_ERR_BUSY; /* with its journal gone nothing would ever remove the folder */
-        goto out;
-    }
-    if (staged) {
-        if (!shared) (void)ava1_rm_tree(part);
-        if (o.staged & AVA1_STAGED_HELD) (void)rmdir(root); /* our empty lock folder; a non-empty one stays */
-    } else if (o.flags & AVA1_JF_SINGLE_FILE) {
-        struct stat st;
-        if (snprintf(part, AVA1_MAX_PATH + 16, "%s.ava-part", root) < AVA1_MAX_PATH + 16 && lstat(part, &st) == 0 &&
-            S_ISREG(st.st_mode))
-            (void)unlink(part);
-    } else {
-        drop_merge_parts(dir, root);
+        int left = ava1_drop_unfinished(cfg->jobs_dir, self ? self + 1 : dir, 1, NULL);
+        if (left != 0) {
+            rc = left == AVA1_JNL_LATER ? AVA1_ERR_BUSY : AVA1_ERR_IO;
+            if (left != AVA1_JNL_LATER) {
+                if (cap) snprintf((char *)out, cap, "some of its unfinished files could not be removed; try again");
+                *out_len = cap ? strlen((char *)out) : 0;
+            }
+            goto out;
+        }
     }
     if (ava1_rm_tree(dir) != 0) rc = AVA1_ERR_IO;
 out:
@@ -559,6 +548,5 @@ out:
     free(ob);
     free(dir);
     free(root);
-    free(part);
     return rc;
 }

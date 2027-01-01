@@ -106,11 +106,13 @@
     html_favicon_url = "https://raw.githubusercontent.com/phantomptr/ava1/main/branding/png/favicon-32.png"
 )]
 #![warn(missing_docs)]
+mod claim;
 pub mod conn;
 pub mod cpace;
 pub mod crc32c;
 pub mod damage;
 pub mod diag;
+mod drive;
 mod error;
 pub mod frame;
 pub mod fslock;

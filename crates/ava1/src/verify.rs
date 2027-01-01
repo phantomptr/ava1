@@ -169,30 +169,40 @@ pub const MAX_OUTBOARD_GROUPS: u64 = 1 << 22;
 
 /// Group CVs on disk: slot i at byte i*32; an all-zero slot is "not yet known".
 ///
-/// Writes are crash-safe: `put` stages a 32-byte slot into a shadow file and `sync`
-/// renames the shadow over the outboard, so a failed partial write or a crash between
-/// syncs can never tear an existing file — the outboard holds either the previous
-/// complete image or the new complete one. A crash that loses the rename costs only the
-/// last batch's CVs, which §13.4 re-hashes at resume. `put` itself is one 32-byte write
-/// (plus one full-image copy per batch), so feeding a group's CV is O(1).
+/// `put` only remembers a CV; `sync` writes the new ones into their slots and makes them durable. A receiver journals
+/// a group only after that, so a slot a crash left half written is one no journal names, and a resume compares every
+/// group with its slot anyway (SPEC.md §13.4). A file is open only while it is read or synced: a job can have
+/// thousands of large files on the way.
 ///
-/// One instance per path at a time: each rebuilds the whole image from the slots it read
-/// at open, so a second instance's `sync` would drop the first's updates.
+/// One instance per path at a time: a second one does not see what the first has not synced.
 pub struct Outboard {
     path: PathBuf,
-    f: File,
-    shadow: Option<File>,
-    slots: Vec<Option<[u8; 32]>>,
-    /// A `put` failed part-way through a slot: the shadow no longer holds a complete
-    /// image, so every later `put` and `sync` refuses rather than rename a torn file over
-    /// the outboard. Reopening recovers — the outboard itself was never written.
-    poisoned: bool,
+    groups: u64,
+    /// The slots by pages, a page only once one of its slots is known: the size of a file is its sender's word, and
+    /// costs nothing until its bytes arrive. All zero: not known, as on disk.
+    pages: Vec<Option<Box<[[u8; 32]]>>>,
+    /// Put since the last `sync`.
+    staged: std::collections::BTreeSet<u64>,
 }
 
+/// Slots of one page.
+const PAGE: usize = 1024;
+
 impl Outboard {
-    /// Opens or creates the outboard at `path` for a file of `groups` groups and reads
-    /// the slots it already holds. Fails with `InvalidInput` when `groups` is more than
-    /// [`MAX_OUTBOARD_GROUPS`].
+    fn slot(&mut self, i: u64) -> &mut [u8; 32] {
+        let (page, at) = (i as usize / PAGE, i as usize % PAGE);
+        let len = (self.groups as usize - page * PAGE).min(PAGE);
+        &mut self.pages[page].get_or_insert_with(|| vec![[0; 32]; len].into())[at]
+    }
+
+    /// How many slots it holds in memory.
+    pub(crate) fn in_memory(&self) -> usize {
+        self.pages.iter().flatten().map(|p| p.len()).sum()
+    }
+
+    /// Opens the outboard at `path` for a file of `groups` groups and reads the slots it already holds. The file is
+    /// made by the first [`sync`](Self::sync) that has something to write. Fails with `InvalidInput` when `groups` is
+    /// more than [`MAX_OUTBOARD_GROUPS`].
     pub fn open(path: &Path, groups: u64) -> io::Result<Self> {
         // The group count comes from a size a peer declared: refuse an absurd one before
         // allocating `groups * 32` bytes for it.
@@ -202,102 +212,84 @@ impl Outboard {
                 format!("{groups} groups is more than an outboard holds"),
             ));
         }
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        let need = groups * 32;
-        // A tail that is not a whole slot (a crash mid-write, a manual truncation) is not
-        // an error: the slots it covers are simply unknown, and the next `sync` rewrites
-        // the file whole.
-        let len = f.metadata()?.len().min(need) & !31;
-        let mut raw = vec![0u8; need as usize];
-        if len > 0 {
-            read_exact_at(&f, &mut raw[..len as usize], 0)?;
-        }
-        let slots = raw
-            .chunks(32)
-            .map(|c| {
-                let a: [u8; 32] = c.try_into().unwrap();
-                (a != [0; 32]).then_some(a)
-            })
-            .collect();
-        Ok(Self {
+        let mut ob = Self {
             path: path.to_owned(),
-            f,
-            shadow: None,
-            slots,
-            poisoned: false,
-        })
+            groups,
+            pages: vec![None; (groups as usize).div_ceil(PAGE)],
+            staged: std::collections::BTreeSet::new(),
+        };
+        match File::open(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(f) => {
+                // A tail that is not a whole slot (a crash mid-write, a manual truncation) is not
+                // an error: the slots it covers are simply unknown.
+                let len = f.metadata()?.len().min(groups * 32) / 32;
+                let mut raw = vec![0u8; PAGE * 32];
+                for page in 0..len.div_ceil(PAGE as u64) {
+                    let first = page * PAGE as u64;
+                    let raw = &mut raw[..(len - first).min(PAGE as u64) as usize * 32];
+                    read_exact_at(&f, raw, first * 32)?;
+                    for (k, cv) in raw.as_chunks::<32>().0.iter().enumerate() {
+                        if *cv != [0; 32] {
+                            *ob.slot(first + k as u64) = *cv;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(ob)
     }
 
     /// Group `i`'s CV, or `None` when it is not known yet or `i` is past the last group.
     pub fn get(&self, i: u64) -> Option<[u8; 32]> {
-        self.slots.get(i as usize).copied().flatten()
+        let page = self.pages.get(i as usize / PAGE)?.as_ref()?;
+        page.get(i as usize % PAGE)
+            .copied()
+            .filter(|cv| *cv != [0; 32])
     }
 
-    /// Stages group `i`'s CV in the shadow file (`<path>.tmp`); it reaches the outboard at
-    /// the next [`sync`](Self::sync). Panics when `i` is past the last group. After a
-    /// write error the instance is poisoned and refuses every later `put` and `sync`.
+    /// Takes group `i`'s CV; it reaches the drive at the next [`sync`](Self::sync). Panics when `i` is past the
+    /// last group.
     pub fn put(&mut self, i: u64, cv: &[u8; 32]) -> io::Result<()> {
-        if self.poisoned {
-            return Err(io::Error::other(
-                "the outboard's shadow was torn by a failed put",
-            ));
-        }
-        self.slots[i as usize] = Some(*cv);
-        match self.shadow.as_mut() {
-            Some(shadow) => match write_all_at(shadow, cv, i * 32) {
-                Ok(()) => Ok(()),
-                Err(e) => {
-                    self.poisoned = true;
-                    Err(e)
-                }
-            },
-            None => {
-                let mut img = vec![0u8; self.slots.len() * 32];
-                for (s, slot) in img.as_chunks_mut::<32>().0.iter_mut().zip(&self.slots) {
-                    if let Some(cv) = slot {
-                        s.copy_from_slice(cv);
-                    }
-                }
-                let sf = OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(tmp_path(&self.path))?;
-                write_all_at(&sf, &img, 0)?;
-                self.shadow = Some(sf);
-                Ok(())
-            }
-        }
-    }
-
-    /// Makes the staged CVs durable: syncs the shadow and renames it over the outboard
-    /// (only syncs the outboard when nothing was staged).
-    pub fn sync(&mut self) -> io::Result<()> {
-        if self.poisoned {
-            return Err(io::Error::other(
-                "the outboard's shadow was torn by a failed put",
-            ));
-        }
-        if let Some(shadow) = self.shadow.take() {
-            shadow.sync_data()?;
-            std::fs::rename(tmp_path(&self.path), &self.path)?;
-            self.f = shadow;
-        } else {
-            self.f.sync_data()?;
+        assert!(i < self.groups, "group {i} of {}", self.groups);
+        let slot = self.slot(i);
+        if slot != cv {
+            *slot = *cv;
+            self.staged.insert(i);
         }
         Ok(())
     }
-}
 
-fn tmp_path(path: &Path) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push(".tmp");
-    PathBuf::from(s)
+    /// Makes the CVs taken since the last one durable. After an error they are written again by the next. `true`: the
+    /// file is new, and is there for good only once its folder is synced too.
+    pub fn sync(&mut self) -> io::Result<bool> {
+        if self.staged.is_empty() {
+            return Ok(false);
+        }
+        let new = !self.path.exists();
+        let f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&self.path)?;
+        let (mut run, mut from) = (Vec::new(), 0);
+        for &i in &self.staged {
+            if !run.is_empty() && from + run.len() as u64 / 32 != i {
+                write_all_at(&f, &run, from * 32)?;
+                run.clear();
+            }
+            if run.is_empty() {
+                from = i;
+            }
+            run.extend_from_slice(&self.get(i).unwrap_or_default());
+        }
+        write_all_at(&f, &run, from * 32)?;
+        // The drive's own cache is flushed by the journal record that follows, for every file at once.
+        crate::recv::sys_fsync(&f)?;
+        self.staged.clear();
+        Ok(new)
+    }
 }
 
 /// Read exactly `buf.len()` bytes at `off` (shared with the receiver).
@@ -442,6 +434,36 @@ mod tests {
         h.add_group(3, &d[3 * g..4 * g]);
         h.add_group(4, &d[4 * g..]);
         assert_eq!(h.root(), Some(*blake3::hash(&d).as_bytes()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_outboard_writes_only_what_is_new_and_leaves_no_file_open() {
+        let dir = std::env::temp_dir().join(format!("ava1-ob-new-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("n.ob");
+        let _ = std::fs::remove_file(&p);
+        let mut ob = Outboard::open(&p, 1000).unwrap();
+        ob.sync().unwrap();
+        assert!(!p.exists(), "nothing to write yet");
+        for i in [0u64, 1, 2, 7, 8, 999] {
+            ob.put(i, &[i as u8 + 1; 32]).unwrap();
+        }
+        ob.sync().unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), 32_000);
+        // Somebody else's bytes in a slot this one did not put again stay: it was not written.
+        let mut raw = std::fs::read(&p).unwrap();
+        raw[32..64].copy_from_slice(&[0xee; 32]);
+        std::fs::write(&p, &raw).unwrap();
+        ob.put(1, &[2; 32]).unwrap(); // the same again
+        ob.put(500, &[5; 32]).unwrap();
+        ob.sync().unwrap();
+        let again = Outboard::open(&p, 1000).unwrap();
+        assert_eq!(again.get(1), Some([0xee; 32]));
+        assert_eq!(
+            (again.get(500), again.get(3), again.get(999)),
+            (Some([5; 32]), None, Some([232; 32]))
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

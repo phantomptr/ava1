@@ -409,19 +409,31 @@ async fn changed_source_restarts_the_file_never_splices() {
 /// attached session (a JobDone carrying ERR_CANCELLED), it does not just go quiet.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_on_the_console_ends_the_attached_sender() {
+    cancelled_on_the_console("e2e-console-cancel", 0, 400).await;
+}
+
+/// The same while the console is still opening the upload, which takes time on a slow drive: no session has the job yet,
+/// and its sender would begin it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_while_the_console_opens_the_upload_ends_the_sender() {
+    cancelled_on_the_console("e2e-cancel-opening", 700, 300).await;
+}
+
+async fn cancelled_on_the_console(tag: &str, opening_ms: u32, cancel_after: u64) {
     use ava1::gen::{self, JobRef};
     use ava1::send::{send_job, SendError, SendOptions};
     use ava1::session::connect;
     use ava1::source::LocalSource;
     use ava1::wire::Message;
 
-    let d = dir("e2e-console-cancel");
+    let d = dir(tag);
     let src = d.join("src");
     write_tree(&src, 600, |i| 2000 + i);
     let peers = d.join("peers");
     let (me, mine) = paired_client(&peers);
     // The console syncs slowly, so the cancel lands mid-way.
     let srv = CServer::start_data(SECRET, &peers, &d.join("jobs"), 200, 2000, 2000, 3000);
+    srv.knob("attach_delay_ms", opening_ms);
     let s = connect(&srv.addr(), me, mine, "rust", calm())
         .await
         .unwrap();
@@ -437,7 +449,7 @@ async fn a_cancel_on_the_console_ends_the_attached_sender() {
         SendOptions::upload(root.to_str().unwrap()),
     );
     let cancel = async {
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        tokio::time::sleep(Duration::from_millis(cancel_after)).await;
         let r = s
             .rpc(
                 gen::METHOD_JOB_CANCEL,

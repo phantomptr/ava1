@@ -91,7 +91,7 @@ static void cleanup(const char *sub, uint32_t files, int *fds, uint32_t nfds) {
 
 static uint32_t saturate_u32(uint64_t n) { return n > UINT32_MAX ? UINT32_MAX : (uint32_t)n; }
 
-int ava1_calibrate(const uint8_t *body, uint32_t len, uint8_t *out, size_t cap, size_t *out_len) {
+static int calibrate(const uint8_t *body, uint32_t len, uint8_t *out, size_t cap, size_t *out_len) {
     ava1_disk_calibrate_t q;
     ava1_disk_calibrate_result_t result;
     const ava1_data_cfg_t *cfg = ava1_data_cfg();
@@ -145,8 +145,9 @@ int ava1_calibrate(const uint8_t *body, uint32_t len, uint8_t *out, size_t cap, 
             snprintf(why, sizeof why, "disk.calibrate: path too long");
             break;
         }
-        /* An existing directory is not ours to overwrite or sweep. */
-        if (mkdir(sub, 0777) != 0) {
+        /* One that is there is what a run that was killed left behind: its test files go (only those, by their names).
+         * With something else in it the folder is not ours to overwrite or sweep. */
+        if (mkdir(sub, 0777) != 0 && (errno != EEXIST || (cleanup(sub, CAL_MAX_FILES, NULL, 0), mkdir(sub, 0777)) != 0)) {
             status = errno == EEXIST ? AVA1_ERR_EXISTS : AVA1_ERR_IO;
             snprintf(why, sizeof why, "disk.calibrate: mkdir %s failed: %s", sub, strerror(errno));
             break;
@@ -215,5 +216,18 @@ done:
     else if (status == AVA1_ERR_INTERNAL && !why[0]) ava1_rpc_msg(out, cap, out_len, "disk.calibrate: out of memory");
     free(data);
     free(fds);
+    return status;
+}
+
+int ava1_calibrate(const uint8_t *body, uint32_t len, uint8_t *out, size_t cap, size_t *out_len) {
+    static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER; /* two would write to the same folders, and measure each other */
+    int status;
+    *out_len = 0;
+    if (pthread_mutex_trylock(&one) != 0) {
+        ava1_rpc_msg(out, cap, out_len, "disk.calibrate: another one is running");
+        return AVA1_ERR_BUSY;
+    }
+    status = calibrate(body, len, out, cap, out_len);
+    pthread_mutex_unlock(&one);
     return status;
 }

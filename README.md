@@ -180,6 +180,17 @@ If you find AVA1 useful, consider buying me a coffee!
 
 Crypto addresses and QR codes are on [the PS5Upload website](https://ps5upload.phantomptr.com/#thanks).
 
+### Thank you
+
+These people keep AVA1 going. A gift supports every PhantomPtr project, not just one app. That's why each of them
+thanks the same people.
+
+<!-- supporters: scripts/supporters.py -->
+aazzawe · AciDFliX · ALi · Andre · Angry Cj · Ayan Bhattacharya · b1ackcoffee · B3aver08 · Bakasur · Beetle · BigPapii420 · broski · Bud · Christian · clincher · cybercho · Dan · David Rabilero · Dennis · DM · Doobey · drsam · f0d · Ferko · Florian · gabuscus · GerardoPTC · giorgen71 · GorFMan · Gr33k420 · Griffdaddy · Heng · here · hernanr1993 · Ice · J. R. Acosta · Jakob Trammell · Jasx316 · JB · Joe Szymkowicz · Joey Lam · John Malpas · Jojo007 · K3n1ch1V · Khairul Hazziq Zufar Che Zulkifly · kheops · Kojo220 · Kornakkel · KreeD · LEO · LSSwart · Luc56 · Lucky · maephisto · MagneTo · mais · Man Nguyen · Marc · Marv530e · Matt · Mayankk\! · Mehmet · Meylan · mikekay1 · Milan Jana · Moes · Mohd Rahimi Samsuddin · Moleculdoooo · Muucuusss · nebula · Niftyas · Niko · OLEKSII MARTYNOV · Pablo · Pedro Madureira · Peejay571 · peter · PS5FOREVA · Reinyaa · reo · Ronnie K. · Rubén · RunWhiteboyRun · Ry · SailorJill · Saketh · San · Slappula · Snowcone Wizard · Sponge Bob · StrijderNL · thanks · Thanks man · thdork · The One Piece Is Real · TheOnlyDRAGooN \(z3rounit\) · TheSpielor · Tom · TOPMUSICMAN8 · Turcan Vadim · USER · Waleed · washbear · WordsWorthLess · YouTube: Clawh · Zeiko
+
+…and 14 gifts without a name.
+<!-- /supporters -->
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or

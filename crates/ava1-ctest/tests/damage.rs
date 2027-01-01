@@ -525,6 +525,7 @@ async fn by_hand_n(srv: &CServer, ids: &Ids, dest: &Path, data: Vec<u8>, n: u32)
             files: n,
             bytes: m.bytes(),
             manifest_hash: m.hash(),
+            first_seq: None,
         })
         .await
         .unwrap();
@@ -586,6 +587,15 @@ impl Hand {
             .await
             .decode()
             .unwrap()
+    }
+    /// Waits until the receiver says that it has `n` bytes for good.
+    async fn durable(&mut self, n: u64) {
+        loop {
+            let f = control(&mut self.link, gen::Status::TYPE).await;
+            if f.decode::<gen::Status>().unwrap().bytes_durable >= n {
+                return;
+            }
+        }
     }
     async fn done(&mut self) -> JobDone {
         loop {
@@ -725,6 +735,9 @@ async fn a_file_outlives_the_root_of_a_dropped_session() {
             h.chunk(1, 2, true, None).await;
         }
         tokio::time::sleep(Duration::from_millis(600)).await; // the root is in the journal
+        if restart && complete {
+            h.durable(data.len() as u64).await; // a busy drive takes longer, and nobody here would send the block again
+        }
         h.s.close().await;
         if restart {
             drop(srv.take());

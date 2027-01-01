@@ -103,6 +103,7 @@ async fn send_manifest(link: &JobLink, job: [u8; 16], m: &Manifest) {
             files: m.files(),
             bytes: m.bytes(),
             manifest_hash: m.hash(),
+            first_seq: None,
         })
         .await
         .unwrap();

@@ -32,11 +32,11 @@ CI also runs the interop tests under ASan + UBSan and fuzzes the decoders.
 
 1. Set `version` in the root `Cargo.toml`, add its section to `CHANGELOG.md`, and run `make check`
    and `make package`.
-2. Tag the commit `vX.Y.Z` and push the tag. The release workflow checks that the tag matches
-   `Cargo.toml` and creates a GitHub pre-release with the C sources archive and the changelog
-   section as its notes.
-3. Promote the pre-release to a full release on GitHub. That publishes `ava1-gen` and then `ava1`
-   to crates.io; docs.rs builds the documentation from there.
+2. Merge it to `main` and wait until the `ci` run of that commit has passed.
+3. Tag the commit `vX.Y.Z` and push the tag. That is the release, there are no pre-releases: the
+   workflow checks the `ci` run, the tag against `Cargo.toml` and the changelog section, publishes
+   `ava1-gen` and then `ava1` to crates.io (docs.rs builds the documentation from there), and
+   makes the GitHub release, as Latest, with the C sources archive.
 
 crates.io credentials: each crate lists this repository, workflow `release.yml` and environment
 `crates-io` as a trusted publisher (crates.io → the crate → Settings → Trusted Publishing), so

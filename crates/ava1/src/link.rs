@@ -25,6 +25,9 @@ pub(crate) const OUTBOX_DEPTH: usize = 64;
 /// Frames waiting for the owner, per connection. A full queue stops the reader, which
 /// pushes back on the peer through TCP.
 pub(crate) const DELIVER_DEPTH: usize = 64;
+/// The same for a lane. Its task only hands them on, to where their bytes are counted, and never waits; what lies here is counted
+/// by nobody, and a frame can have 16 MiB.
+pub(crate) const LANE_DELIVER_DEPTH: usize = 2;
 /// The default slowest one frame may arrive or leave (after a `dead_after` grace) before
 /// the peer counts as gone: slow links are fine, a peer dripping a frame forever is not.
 pub(crate) const MIN_FRAME_RATE: u32 = 8 * 1024;
@@ -82,6 +85,8 @@ pub(crate) struct Outbox {
     /// True once the writer has ended, however it ended (the connection died, or the
     /// link was dropped): a frame still un-taken then never left this process.
     writer_dead: Arc<AtomicBool>,
+    /// Bytes of data frames the connection has received, those of one that is still arriving included.
+    data_rx: Arc<AtomicU64>,
 }
 
 /// How long a failed write waits for the reader to deliver the peer's own reason (an Error
@@ -130,6 +135,10 @@ pub(crate) enum Full {
 }
 
 impl Outbox {
+    pub(crate) fn data_rx(&self) -> u64 {
+        self.data_rx.load(Ordering::Relaxed)
+    }
+
     /// Queues a frame, waiting for room. Cancel-safe: dropped before it completes, the
     /// frame was not queued.
     pub(crate) async fn send<M: FrameMessage>(&self, channel: u32, m: &M) -> Result<(), Ava1Error> {
@@ -202,6 +211,42 @@ impl Outbox {
             .map_err(|_| Ava1Error::Lost("the connection has ended".into()))?;
         counted.queued();
         Ok(())
+    }
+
+    /// `send_frame` for a sender whose right to speak can end while it waits for room: with the room there, `under` is called
+    /// and queues the frame by calling what it is given, or does not. Whether it did.
+    pub(crate) async fn send_frame_under(
+        &self,
+        ty: u8,
+        flags: u8,
+        channel: u32,
+        body: FrameBody,
+        under: impl FnOnce(&mut dyn FnMut()),
+    ) -> Result<bool, Ava1Error> {
+        let counted = Counted::new(&self.unwritten);
+        let room = self.tx.reserve().await;
+        let room = room.map_err(|_| Ava1Error::Lost("the connection has ended".into()))?;
+        let taken = None;
+        let mut frame = Some((
+            room,
+            Out::Frame {
+                ty,
+                flags,
+                channel,
+                body,
+                taken,
+            },
+        ));
+        under(&mut || {
+            if let Some((room, f)) = frame.take() {
+                room.send(f);
+            }
+        });
+        let sent = frame.is_none();
+        if sent {
+            counted.queued();
+        }
+        Ok(sent)
     }
 
     /// Queues a frame only if there is room right now.
@@ -329,6 +374,8 @@ where
         min_rate: timing.min_frame_rate,
     };
     reader.set_pace(last_rx.clone(), pace);
+    let data_rx = Arc::new(AtomicU64::new(0));
+    reader.count_data(data_rx.clone());
     writer.set_pace(pace);
     let (out_tx, mut out_rx) = mpsc::channel::<Out>(OUTBOX_DEPTH);
     let unwritten = Arc::new(AtomicUsize::new(0));
@@ -337,6 +384,7 @@ where
         tx: out_tx,
         unwritten: unwritten.clone(),
         writer_dead: writer_dead.clone(),
+        data_rx,
     };
 
     // Ends the connection: every task is aborted, which drops both socket halves.

@@ -73,7 +73,7 @@ async fn disk_calibrate_respects_write_policy_and_existing_files() {
         .unwrap();
     let cal = d.join("cal");
     std::fs::create_dir_all(cal.join(".ava-cal-1")).unwrap();
-    std::fs::write(cal.join(".ava-cal-1/0"), b"keep").unwrap();
+    std::fs::write(cal.join(".ava-cal-1/mine"), b"keep").unwrap();
     for (files, size) in [(0, 4096), (20_001, 4096), (8, (1 << 20) + 1)] {
         let err = s
             .calibrate(cal.to_str().unwrap(), files, size)
@@ -86,7 +86,7 @@ async fn disk_calibrate_respects_write_policy_and_existing_files() {
         .await
         .unwrap_err();
     assert!(matches!(err, ava1::Ava1Error::Refused { .. }), "{err:?}");
-    assert_eq!(std::fs::read(cal.join(".ava-cal-1/0")).unwrap(), b"keep");
+    assert_eq!(std::fs::read(cal.join(".ava-cal-1/mine")).unwrap(), b"keep");
     std::fs::remove_dir_all(cal.join(".ava-cal-1")).unwrap();
     srv.knob("deny_write", 1);
     let err = s

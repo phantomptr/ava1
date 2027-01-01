@@ -1,6 +1,7 @@
 #include "ava1_job.h"
 #include "ava1_frame.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +12,7 @@
 #include "ava1_data.h"
 #include "ava1_internal.h"
 #include "ava1_op.h"
+#include "ava1_platform.h"
 #include "ava1_thread.h"
 
 static struct {
@@ -22,6 +24,8 @@ static struct {
     uint8_t retiring[2 * AVA1_MAX_JOBS][16];
     /* Its destination while its destroy still has files open there (an upload) or clears it (a cancelled copy); or NULL */
     char *retiring_root[2 * AVA1_MAX_JOBS];
+    ava1_place_t retiring_place[2 * AVA1_MAX_JOBS];
+    uint8_t retiring_copy[2 * AVA1_MAX_JOBS]; /* it is a copy's */
     unsigned retiring_n;
 } T = { .mu = PTHREAD_MUTEX_INITIALIZER };
 
@@ -35,6 +39,8 @@ static void retiring_add(const ava1_job_t *j) {
      * AVA1_MAX_JOBS ids are retiring (an eviction included, see there), and at most
      * AVA1_MAX_JOBS jobs are listed, so at most 2 * AVA1_MAX_JOBS - 1 ids ever retire at once. */
     if (T.retiring_n < 2 * AVA1_MAX_JOBS) {
+        T.retiring_copy[T.retiring_n] = j->kind == AVA1_JOB_COPY;
+        T.retiring_place[T.retiring_n] = j->root_place;
         T.retiring_root[T.retiring_n] = (j->discard_parts || j->kind == AVA1_JOB_UPLOAD) && j->root[0] ? strdup(j->root) : NULL;
         memcpy(T.retiring[T.retiring_n++], id, 16);
     }
@@ -47,32 +53,65 @@ static void retiring_clear(const uint8_t id[16]) {
         if (memcmp(T.retiring[i], id, 16) == 0) {
             free(T.retiring_root[i]);
             T.retiring_root[i] = T.retiring_root[--T.retiring_n];
+            T.retiring_copy[i] = T.retiring_copy[T.retiring_n];
+            T.retiring_place[i] = T.retiring_place[T.retiring_n];
             memcpy(T.retiring[i], T.retiring[T.retiring_n], 16);
             return;
         }
 }
 
-int ava1_job_root_of(const uint8_t id[16], char *out, size_t cap) {
+int ava1_job_root_of(const uint8_t id[16], int *copy, char *out, size_t cap) {
     const char *root = NULL;
     unsigned i;
     int n = 0;
     pthread_mutex_lock(&T.mu);
     for (i = 0; !root && i < AVA1_MAX_JOBS; i++)
-        if (T.jobs[i] && memcmp(T.jobs[i]->id, id, 16) == 0) root = T.jobs[i]->root;
+        if (T.jobs[i] && memcmp(T.jobs[i]->id, id, 16) == 0) {
+            root = T.jobs[i]->root;
+            *copy = T.jobs[i]->kind == AVA1_JOB_COPY;
+        }
     for (i = 0; !root && i < T.retiring_n; i++)
-        if (memcmp(T.retiring[i], id, 16) == 0) root = T.retiring_root[i];
+        if (memcmp(T.retiring[i], id, 16) == 0) {
+            root = T.retiring_root[i];
+            *copy = T.retiring_copy[i];
+        }
     if (root && root[0]) n = snprintf(out, cap, "%s", root);
     pthread_mutex_unlock(&T.mu);
     return n > 0 && (size_t)n < cap;
 }
 
-int ava1_job_root_retiring(const char *root) {
+int ava1_job_retiring(const uint8_t id[16]) {
     unsigned i;
     int hit = 0;
     pthread_mutex_lock(&T.mu);
-    for (i = 0; !hit && i < T.retiring_n; i++)
-        hit = T.retiring_root[i] && ava1_copy_paths_overlap(T.retiring_root[i], root);
+    for (i = 0; i < T.retiring_n && !hit; i++) hit = memcmp(T.retiring[i], id, 16) == 0;
     pthread_mutex_unlock(&T.mu);
+    return hit;
+}
+
+int ava1_job_root_retiring(const uint8_t id[16], const char *root, const ava1_place_t *at) {
+    struct {
+        char *root;
+        ava1_place_t place;
+    } *r;
+    unsigned i, n = 0;
+    int hit = 0;
+    /* Compared without the lock: that may ask the drive, which may have to wake up, and every frame's job lookup waits
+     * for this lock. */
+    pthread_mutex_lock(&T.mu);
+    r = T.retiring_n ? malloc(T.retiring_n * sizeof *r) : NULL;
+    if (T.retiring_n && !r) hit = 1; /* no memory to look: in use */
+    for (i = 0; r && i < T.retiring_n; i++) {
+        if (!T.retiring_root[i] || memcmp(T.retiring[i], id, 16) == 0) continue;
+        r[n].place = T.retiring_place[i];
+        if (!(r[n++].root = strdup(T.retiring_root[i]))) hit = 1;
+    }
+    pthread_mutex_unlock(&T.mu);
+    for (i = 0; i < n; i++) {
+        if (!hit) hit = ava1_places_touch(r[i].root, &r[i].place, root, at);
+        free(r[i].root);
+    }
+    free(r);
     return hit;
 }
 
@@ -110,6 +149,16 @@ ava1_job_t *ava1_job_find(const uint8_t id[16]) {
  * download). A copy, an operation and a send to another console keep their own rules: their status is read
  * by job id after they end. `concluded_ms` (set after `finished`, once the job's JobDone is out: its last commit
  * and journal append are behind it) and `unswept_n` are read without j->mu, as in the reaper. */
+/* A session that opened an ended job again is told how it ended once its file list is here, and that may take longer
+ * than an ended job stays. Bounded: a session that never sends its list is not waited for. */
+static int owes_answer(ava1_job_t *j, uint64_t now_ms, uint64_t most) {
+    int owes;
+    pthread_mutex_lock(&j->cmu);
+    owes = j->kind == AVA1_JOB_UPLOAD && j->attached && j->answer_gen != j->att_gen && now_ms < j->att_ms + most;
+    pthread_mutex_unlock(&j->cmu);
+    return owes;
+}
+
 static int transfer_ended(const ava1_job_t *j) {
     return (j->kind == AVA1_JOB_UPLOAD || j->kind == AVA1_JOB_DOWNLOAD) && !j->c2c &&
            j->concluded_ms && !j->unswept_n &&
@@ -118,17 +167,34 @@ static int transfer_ended(const ava1_job_t *j) {
            (!j->npsegs || j->settled);
 }
 
-/* Caller holds T.mu, and the table is full: the ended transfer nobody else holds (only the table's
- * reference) that ended longest ago, or -1. A session runs job after job (the Files screen sends a pick of
+/* The caller read `now` before it had the table: a job stamped since is 0 ms old, not 2^64. */
+static uint64_t parked_for(uint64_t now, uint64_t at) { return now > at ? now - at : 0; }
+
+/* A local copy that ended, and whose client knows that or has not asked for it in a minute. */
+#define COPY_UNASKED_MS 60000u
+static int copy_over(const ava1_job_t *j, uint64_t now) {
+    return j->kind == AVA1_JOB_COPY && j->finished && !ava1_copy_ending(j) && !j->unswept_n &&
+           (j->end_told || j->op_delivered || parked_for(now, j->parked_at_ms) > COPY_UNASKED_MS);
+}
+
+/* Caller holds T.mu, and the table is full: the ended transfer or copy nobody else holds (only the table's
+ * reference) that ended longest ago, or -1. A session runs job after job (the Files screen sends, or copies, a pick of
  * files one job each, #475), so its ended jobs must make room for the next one rather than answer BUSY. */
 static int evictable_locked(void) {
+    const uint64_t now = ava1_mono_ms();
+    uint64_t at = 0;
     int i, best = -1;
     for (i = 0; i < AVA1_MAX_JOBS; i++) {
         ava1_job_t *j = T.jobs[i];
-        if (!j || j->refs != 1 || !transfer_ended(j)) continue;
-        if (best < 0 || j->concluded_ms <
-                            T.jobs[best]->concluded_ms)
-            best = i;
+        const int copy = j && copy_over(j, now);
+        /* A download no session drives: nothing of it is lost, its next JobOpen starts it over in any case (take_id). */
+        const int left = j && j->kind == AVA1_JOB_DOWNLOAD && !j->c2c && !j->attached && j->parked_at_ms;
+        uint64_t ended;
+        if (!j || j->refs != 1 || (!copy && !left && (!transfer_ended(j) || owes_answer(j, now, AVA1_PARK_MS)))) continue;
+        ended = copy || left ? j->parked_at_ms : j->concluded_ms;
+        if (best >= 0 && ended >= at) continue;
+        best = i;
+        at = ended;
     }
     return best;
 }
@@ -220,6 +286,10 @@ static void attach_locked(ava1_job_t *j, const uint8_t sid[16]) {
     pthread_mutex_lock(&j->cmu);
     memcpy(j->sid, sid, 16);
     j->attached = 1;
+    j->att_gen++; /* with the session, in one step: what is still on its way out is not for the new one */
+    j->att_ms = ava1_mono_ms();
+    j->att_granted = 0;
+    j->ready = 0;
     pthread_mutex_unlock(&j->cmu);
     j->parked_at_ms = 0;
 }
@@ -266,10 +336,13 @@ static void free_frames(ava1_inframe_t *f) {
     }
 }
 
+#define CLEAR_TRIES 30u /* 100 ms apart */
+
 /* Stops threads, closes files, returns credit. Journal and job directory stay. */
 static void job_destroy(ava1_job_t *j) {
     uint32_t i;
     ava1_work_t *w;
+    j->leaving = 1;
     pthread_mutex_lock(&j->mu);
     j->stopping = 1;
     pthread_cond_broadcast(&j->cv);
@@ -310,7 +383,8 @@ static void job_destroy(ava1_job_t *j) {
     free(j->pend_root);
     free(j->last_ranges);
     ava1_mstore_free(&j->m_in);
-    if (j->discard_parts) ava1_copy_clear(j); /* a cancelled copy: every thread is joined */
+    /* A cancelled copy, or a failed one that could not be cleared yet: every thread is joined. */
+    for (i = 0; j->discard_parts && ava1_copy_clear(j, i >= CLEAR_TRIES) != 0; i++) ava1_platform_sleep_ms(100);
     ava1_apply_rb_keep_save(j); /* every thread is joined: what was read back stays for a later run */
     if (j->lf) {
         for (i = 0; i < j->m.n; i++)
@@ -333,6 +407,7 @@ static void job_destroy(ava1_job_t *j) {
     ava1_jnl_close(&j->jnl);
     ava1_bits_free(&j->done);
     ava1_bits_free(&j->recheck);
+    ava1_bits_free(&j->proven);
     ava1_mstore_free(&j->m);
     if (j->credit) ava1_budget_give(j->credit);
     free_frames(j->held_head);
@@ -378,6 +453,14 @@ void ava1_job_put_nowait(ava1_job_t *j) {
     if (ava1_data_spawn(put_main, j) != 0) ava1_job_put(j); /* no thread: free it here */
 }
 
+void ava1_job_name(ava1_job_t *j, uint8_t kind, const char *root, const ava1_place_t *place) {
+    pthread_mutex_lock(&T.mu);
+    snprintf(j->root, sizeof j->root, "%s", root);
+    j->root_place = *place;
+    j->kind = kind; /* last: others look at the root only once this is set */
+    pthread_mutex_unlock(&T.mu);
+}
+
 static void unlist(ava1_job_t *j) {
     int i;
     for (i = 0; i < AVA1_MAX_JOBS; i++)
@@ -414,9 +497,6 @@ void ava1_job_park_session(const uint8_t sid[16]) {
     pthread_mutex_unlock(&T.mu);
 }
 
-/* The caller read `now` before it had the table: a job stamped since is 0 ms old, not 2^64. */
-static uint64_t parked_for(uint64_t now, uint64_t at) { return now > at ? now - at : 0; }
-
 void ava1_job_reap(uint64_t now_ms) {
     ava1_job_t *gone[AVA1_MAX_JOBS];
     int i, n = 0;
@@ -434,11 +514,19 @@ void ava1_job_reap(uint64_t now_ms) {
          * stall every reader thread's job lookup. It only ever goes 0 -> 1, so a stale read
          * reaps later. */
         if (!j) continue;
+        /* Its folder is gone, or its drive was taken out or mounted again (ENODEV, parents_again in ava1_apply.c): this job can never
+         * settle its last files. The recovery can: it asks where the drive is, and whether the folder was deleted. */
+        if (j->kind == AVA1_JOB_UPLOAD && j->concluded_ms && j->unswept_n && j->sweep_err == ENODEV &&
+            !owes_answer(j, now_ms, age)) {
+            gone[n++] = j;
+            unlist(j);
+            continue;
+        }
         if (j->attached) {
             /* An upload or download ends on the session that ran it, and that session goes on to the
              * next job: the ended one leaves the table ended_ms after it ended, as if its session had let go
              * of it (SPEC.md §11.7), not when the session ends (#475). */
-            if (transfer_ended(j) && now_ms > j->concluded_ms + done_age) {
+            if (transfer_ended(j) && now_ms > j->concluded_ms + done_age && !owes_answer(j, now_ms, age)) {
                 gone[n++] = j;
                 unlist(j);
             }
@@ -472,7 +560,18 @@ void ava1_job_reap(uint64_t now_ms) {
         }
     }
     pthread_mutex_unlock(&T.mu);
-    for (i = 0; i < n; i++) ava1_job_put(gone[i]); /* the table's reference */
+    /* The table's reference. Its threads are joined elsewhere: one may hang on a drive, and housekeeping must go on. */
+    for (i = 0; i < n; i++) ava1_job_put_nowait(gone[i]);
+}
+
+int ava1_job_none(void) {
+    unsigned i;
+    int none;
+    pthread_mutex_lock(&T.mu);
+    none = T.retiring_n == 0;
+    for (i = 0; i < AVA1_MAX_JOBS; i++) none = none && !T.jobs[i];
+    pthread_mutex_unlock(&T.mu);
+    return none;
 }
 
 unsigned ava1_job_count(void) {
@@ -561,6 +660,22 @@ int ava1_job_retire_parked(ava1_job_t *j) {
     pthread_mutex_unlock(&T.mu);
     ava1_job_put(j); /* retired: the last reference, so its threads are joined now */
     return rc;
+}
+
+int ava1_job_evict_parked(void) {
+    ava1_job_t *j = NULL;
+    int i;
+    pthread_mutex_lock(&T.mu);
+    for (i = 0; i < AVA1_MAX_JOBS; i++) {
+        ava1_job_t *k = T.jobs[i];
+        if (!k || k->kind != AVA1_JOB_UPLOAD || k->attached || !k->parked_at_ms || k->refs != 1 || k->unswept_n || !k->credit) continue;
+        if (!j || k->parked_at_ms < j->parked_at_ms) j = k;
+    }
+    if (j) unlist(j);
+    pthread_mutex_unlock(&T.mu);
+    if (!j) return 0;
+    ava1_job_put_nowait(j); /* the table's reference, the last. Its threads are joined elsewhere (one may hang on a drive); then its budget is back */
+    return 1;
 }
 
 int ava1_job_unlist(ava1_job_t *j, int parked_only) {

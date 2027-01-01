@@ -18,7 +18,7 @@ use crate::gen::{
 use crate::handshake::{self, refuse, Admission};
 use crate::keys::{self, Identity, SessionKeys};
 use crate::launch::LaunchSecret;
-use crate::link::{drive, Full, Outbox, DELIVER_DEPTH};
+use crate::link::{drive, Full, Outbox, DELIVER_DEPTH, LANE_DELIVER_DEPTH};
 use crate::peers::PeerStore;
 use crate::router::{is_data_type, job_of, ConnTx, JobHost, JobLink, Router};
 use crate::session::{RpcReply, Timing};
@@ -226,6 +226,8 @@ pub(crate) struct SessionEntry {
     conns: Mutex<Vec<Weak<ConnSlot>>>,
     /// Held while the session is welcomed but unconfirmed.
     unpaired: Mutex<Option<UnpairedSlot>>,
+    /// The session's place among `MAX_SESSIONS`.
+    slot: Mutex<Option<SessionSlot>>,
 }
 
 impl SessionEntry {
@@ -244,6 +246,7 @@ impl SessionEntry {
             }
         }
         self.unpaired.lock().unwrap().take();
+        self.slot.lock().unwrap().take();
     }
 }
 
@@ -256,6 +259,9 @@ async fn over(ended: &mut watch::Receiver<bool>) {
 async fn taken_over(gens: &mut watch::Receiver<[u32; 9]>, lane: usize, gen_no: u32) {
     let _ = gens.wait_for(|g| g[lane] != gen_no).await;
 }
+
+/// When a pairing code was shown, and the code.
+type OnScreen = (Instant, u32);
 
 /// One node's server: its identity, paired peers, pairing window, hooks, limits and live
 /// sessions. Build it with [`ServerCtx::new`] and the `with_*` methods, then run it with
@@ -273,7 +279,8 @@ pub struct ServerCtx {
     pairing_until: Mutex<Option<Instant>>,
     notify: NotifyHook,
     /// Pairing requests shown lately, by (address, key): an identical repeat is not shown again.
-    shown: Mutex<HashMap<(IpAddr, [u8; 32]), Instant>>,
+    /// With the code that was shown: the repeat has the same one, or the user would type a code that is no longer good.
+    shown: Mutex<HashMap<(IpAddr, [u8; 32]), OnScreen>>,
     log: LogHook,
     /// An extra veto on top of the code check (never a substitute for it).
     approve: Option<PairHook>,
@@ -586,6 +593,13 @@ impl ServerCtx {
         Ok(())
     }
 
+    /// The code that is on the screen for this device, which asked a moment ago.
+    fn code_on_screen(&self, ip: IpAddr, key: &[u8; 32]) -> Option<u32> {
+        let shown = self.shown.lock().unwrap();
+        let (at, code) = shown.get(&(ip, *key))?;
+        (at.elapsed() < self.limits.notify_every).then_some(*code)
+    }
+
     /// Shows a pairing request: every session shows its own code (the user must always see the
     /// code of their attempt), except an identical repeat (same address and key) within
     /// `notify_every`. A flood is bounded by `Limits::unpaired`, the per-address rate of new
@@ -597,16 +611,16 @@ impl ServerCtx {
             let mut shown = self.shown.lock().unwrap();
             let now = Instant::now();
             if shown.len() > 64 {
-                shown.retain(|_, t| now.duration_since(*t) < self.limits.notify_every);
+                shown.retain(|_, (t, _)| now.duration_since(*t) < self.limits.notify_every);
             }
             let key = (req.ip, req.peer_key);
             if shown
                 .get(&key)
-                .is_some_and(|t| now.duration_since(*t) < self.limits.notify_every)
+                .is_some_and(|(t, _)| now.duration_since(*t) < self.limits.notify_every)
             {
                 return;
             }
-            shown.insert(key, now);
+            shown.insert(key, (now, req.code));
         }
         let seq = {
             let mut n = self.notice.lock().unwrap();
@@ -624,6 +638,13 @@ impl ServerCtx {
                         let _ = ctx.notice_take();
                         ctx.notice.lock().unwrap().credit_ms = 0;
                         (ctx.notify)(&req);
+                    } else {
+                        // Never on the screen: this device's next try is.
+                        let mut shown = ctx.shown.lock().unwrap();
+                        let key = (req.ip, req.peer_key);
+                        if shown.get(&key).is_some_and(|(_, c)| *c == req.code) {
+                            shown.remove(&key);
+                        }
                     }
                 });
             }
@@ -850,7 +871,7 @@ async fn control(
                 }
             },
             (if ctx.jobs.is_some() {
-                gen::CAP_DATA_PLANE
+                gen::CAP_DATA_PLANE | gen::CAP_JOB_LEFT
             } else {
                 0
             }) | (if ctx.mgmt { gen::CAP_MGMT } else { 0 }),
@@ -864,11 +885,12 @@ async fn control(
         peer_key: est.peer_key,
         peer_name: est.peer_name.clone(),
         // A random code for this session, from the CSPRNG; shown on the console's screen
-        // only, never derived from the transcript and never sent (SPEC.md §5.5).
-        code: if est.pairing.is_some() {
-            cpace::random_code()?
-        } else {
-            0
+        // only, never derived from the transcript and never sent (SPEC.md §5.5). A device that asks
+        // again within seconds is not shown again, so it gets the code that is on the screen.
+        code: match ctx.code_on_screen(slot_ip, &est.peer_key) {
+            _ if est.pairing.is_none() => 0,
+            Some(code) => code,
+            None => cpace::random_code()?,
         },
     };
     let entry = Arc::new(SessionEntry {
@@ -884,6 +906,7 @@ async fn control(
         ended: watch::Sender::new(false),
         conns: Mutex::default(),
         unpaired: Mutex::new(unpaired_slot),
+        slot: Mutex::new(session_slot),
     });
     entry.adopt(slot);
     let mut ended = entry.ended.subscribe();
@@ -1131,34 +1154,27 @@ async fn control(
                     refuse_on(&outbox, gen::ERR_NOT_PAIRED, "this device is not paired").await;
                     break;
                 }
-                // A JobOpen for a job id that is still registered (the sender cancelled it a
-                // moment ago and is resuming it on this session) must not be routed to the old
-                // job: its receiver is draining what the old lanes buffered, ends on the
-                // JobCancel queued before this frame, and drops whatever is queued behind it,
-                // so the open would never be answered. BUSY now; the sender retries.
-                if f.ty == gen::JobOpen::TYPE {
-                    if let Some(job) = job_of(&f).filter(|j| entry.router.has_job(j)) {
-                        let busy = gen::JobOpenAck {
-                            job_id: job,
-                            status: gen::ERR_BUSY,
-                            credit: 0,
-                            staged: 0,
-                            workers: 0,
-                            message: Some("the job's previous run is still closing".into()),
-                        };
-                        if outbox.try_send(f.channel, &busy).is_err() {
-                            break;
-                        }
-                        continue;
-                    }
-                }
+                // A JobOpen begins the job anew, also one whose last run has not ended here (its sender dropped it, or
+                // cancelled it a moment ago): that run would take the open for itself and drop it. It is told that it is
+                // replaced instead, and the new one waits until it has let go of the files (SPEC.md §11.5).
+                let run = match f.ty {
+                    gen::JobOpen::TYPE => f.decode::<gen::JobOpen>().ok().and_then(|o| o.run),
+                    _ => None,
+                };
+                let again = f.ty == gen::JobOpen::TYPE
+                    && job_of(&f).is_some_and(|j| entry.router.has_job(&j));
+                let unclaimed = if again {
+                    Some(f)
+                } else {
+                    entry.router.route_control(f).await
+                };
                 // A known job's frames were delivered by the router; what comes back is
                 // for no job at all.
-                if let Some(f) = entry.router.route_control(f).await {
+                if let Some(f) = unclaimed {
                     let opens = f.ty == gen::JobOpen::TYPE || f.ty == gen::Resume::TYPE;
                     // Admission: every open job holds a task and an inbox, so a paired peer
                     // cannot open them without bound.
-                    if opens && entry.router.job_count() >= MAX_JOBS_PER_SESSION {
+                    if opens && !again && entry.router.job_count() >= MAX_JOBS_PER_SESSION {
                         if let Some(job) = job_of(&f) {
                             let refused = if f.ty == gen::JobOpen::TYPE {
                                 outbox.try_send(
@@ -1170,6 +1186,7 @@ async fn control(
                                         staged: 0,
                                         workers: 0,
                                         message: Some("too many jobs are open".into()),
+                                        run,
                                     },
                                 )
                             } else {
@@ -1198,12 +1215,13 @@ async fn control(
                         job_of(&f),
                         entry.paired.load(Ordering::SeqCst),
                     ) {
-                        let link = JobLink::new(
+                        let mut link = JobLink::new(
                             job,
                             entry.router.clone(),
                             ConnTx::new(outbox.clone()),
                             None,
                         );
+                        link.run = run;
                         host.accept(link, f, est.peer_key);
                     }
                     // Anything else for an unknown job is a late frame: dropped.
@@ -1341,7 +1359,7 @@ async fn lane(
         gen_no = g[lane];
     });
     let (mut gens, mut ended) = (entry.lane_gen.subscribe(), entry.ended.subscribe());
-    let (tx, mut rx) = mpsc::channel(DELIVER_DEPTH);
+    let (tx, mut rx) = mpsc::channel(LANE_DELIVER_DEPTH);
     let (link, outbox) = drive(r, w, ctx.timing, tx);
     let lane_gen = entry.router.lane_up(j.lane_id, outbox.clone());
     // A job closes the lane through this (a credit violation, SPEC.md §12.4); a lane that came
@@ -1381,7 +1399,17 @@ async fn lane(
             }
             Pong::TYPE => {}
             gen::Bye::TYPE | gen::Error::TYPE => break,
-            t if is_data_type(t) => entry.router.route_lane_gen(j.lane_id, lane_gen, f).await,
+            t if is_data_type(t) => {
+                if !entry.router.route_lane_gen(j.lane_id, lane_gen, f) {
+                    refuse_on(
+                        &outbox,
+                        gen::ERR_CREDIT,
+                        "more data than the credit granted",
+                    )
+                    .await;
+                    break;
+                }
+            }
             _ if f.ignorable() => {}
             _ => {
                 refuse_on(&outbox, gen::ERR_PROTOCOL, "unexpected frame on a lane").await;

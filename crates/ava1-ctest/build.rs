@@ -27,8 +27,17 @@ fn build() -> cc::Build {
     b
 }
 
+/// `AVA1_CTEST_STORM=1`: every system call, allocation and thread start of the library can fail at random
+/// (`csrc/storm.h`), for `tests/storm.rs`, and a folder can behave as a drive of another kind (`csrc/drives.h`), for
+/// `tests/drives.rs`.
+fn storm() -> bool {
+    std::env::var("AVA1_CTEST_STORM").as_deref() == Ok("1")
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=AVA1_CTEST_SANITIZE");
+    println!("cargo:rerun-if-env-changed=AVA1_CTEST_STORM");
+    println!("cargo:rustc-check-cfg=cfg(ava1_ctest_storm)");
     println!("cargo:rustc-check-cfg=cfg(ava1_ctest_sanitize)");
     if let Some(s) = sanitizers() {
         // -Zsanitizer=thread links rustc's own TSan runtime; a second one must not come in.
@@ -69,56 +78,69 @@ fn main() {
         .opt_level(2)
         .warnings(false)
         .compile("ava1b3");
-    build()
-        .files([
-            c.join("ava1_wire.c"),
-            c.join("ava1_frame.c"),
-            c.join("ava1_keys.c"),
-            c.join("ava1_noise.c"),
-            c.join("ava1_aead.c"),
-            c.join("ava1_conn.c"),
-            c.join("ava1_store.c"),
-            c.join("ava1_pairlimit.c"),
-            c.join("ava1_server.c"),
-            c.join("ava1_trust.c"),
-            c.join("ava1_ranges.c"),
-            c.join("ava1_journal.c"),
-            c.join("ava1_tune.c"),
-            c.join("ava1_thread.c"),
-            c.join("ava1_manifest.c"),
-            c.join("ava1_job.c"),
-            c.join("ava1_data.c"),
-            c.join("ava1_apply.c"),
-            c.join("ava1_recv.c"),
-            c.join("ava1_send.c"),
-            c.join("ava1_copy.c"),
-            c.join("ava1_calibrate.c"),
-            c.join("ava1_op.c"),
-            c.join("ava1_parked.c"),
-            c.join("ava1_events.c"),
-            c.join("ava1_b3.c"),
-            c.join("platform_posix.c"),
-            c.join("gen/ava1_gen.c"),
-            here.join("csrc/sizes.c"),
-            here.join("csrc/test_shim.c"),
-            here.join("csrc/recv_cases.c"),
-        ])
-        .include(&c)
-        .include(c.join("gen"))
-        .include(&mono)
-        .include(&b3)
-        .include(here.join("csrc"))
-        // blake3_impl.h must see the same configuration in ava1_b3.c as in the
-        // ava1b3 build, whose blake3_hash_many it calls.
-        .define("BLAKE3_NO_SSE2", None)
-        .define("BLAKE3_NO_SSE41", None)
-        .define("BLAKE3_NO_AVX2", None)
-        .define("BLAKE3_NO_AVX512", None)
-        .define("BLAKE3_USE_NEON", "0")
-        .warnings(true)
-        .extra_warnings(true)
-        .warnings_into_errors(true)
-        .compile("ava1c");
+    let unit = || {
+        let mut b = build();
+        b.include(&c)
+            .include(c.join("gen"))
+            .include(&mono)
+            .include(&b3)
+            .include(here.join("csrc"))
+            // blake3_impl.h must see the same configuration in ava1_b3.c as in the
+            // ava1b3 build, whose blake3_hash_many it calls.
+            .define("BLAKE3_NO_SSE2", None)
+            .define("BLAKE3_NO_SSE41", None)
+            .define("BLAKE3_NO_AVX2", None)
+            .define("BLAKE3_NO_AVX512", None)
+            .define("BLAKE3_USE_NEON", "0")
+            .warnings(true)
+            .extra_warnings(true)
+            .warnings_into_errors(true);
+        b
+    };
+    let mut shims = unit();
+    shims.files([
+        here.join("csrc/sizes.c"),
+        here.join("csrc/test_shim.c"),
+        here.join("csrc/recv_cases.c"),
+    ]);
+    let mut lib = unit();
+    if storm() {
+        println!("cargo:rustc-cfg=ava1_ctest_storm");
+        shims.files([here.join("csrc/storm.c"), here.join("csrc/drives.c")]);
+        lib.flag("-include").flag(here.join("csrc/storm.h"));
+    }
+    shims.compile("ava1shim");
+    lib.files([
+        c.join("ava1_wire.c"),
+        c.join("ava1_frame.c"),
+        c.join("ava1_keys.c"),
+        c.join("ava1_noise.c"),
+        c.join("ava1_aead.c"),
+        c.join("ava1_conn.c"),
+        c.join("ava1_store.c"),
+        c.join("ava1_pairlimit.c"),
+        c.join("ava1_server.c"),
+        c.join("ava1_trust.c"),
+        c.join("ava1_ranges.c"),
+        c.join("ava1_journal.c"),
+        c.join("ava1_tune.c"),
+        c.join("ava1_thread.c"),
+        c.join("ava1_manifest.c"),
+        c.join("ava1_job.c"),
+        c.join("ava1_data.c"),
+        c.join("ava1_apply.c"),
+        c.join("ava1_recv.c"),
+        c.join("ava1_send.c"),
+        c.join("ava1_copy.c"),
+        c.join("ava1_calibrate.c"),
+        c.join("ava1_op.c"),
+        c.join("ava1_parked.c"),
+        c.join("ava1_events.c"),
+        c.join("ava1_b3.c"),
+        c.join("platform_posix.c"),
+        c.join("gen/ava1_gen.c"),
+    ])
+    .compile("ava1c");
     // The AVX2 ChaCha20 is its own unit, built with -mavx2 only on x86-64 (where the
     // run-time CPUID check picks it); elsewhere it compiles to nothing.
     let mut avx2 = build();

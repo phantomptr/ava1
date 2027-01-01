@@ -48,6 +48,8 @@
 #define AVA1_CAP_READBACK 8ULL
 /* `ServerInfo.caps` bit: the node lists and discards the caller's unfinished uploads from its job directories (`job.parked`, `job.discard`) and understands `JF_REVERIFY` (SPEC.md §7.1.2, §11.5). */
 #define AVA1_CAP_JOB_RECOVERY 16ULL
+/* `ServerInfo.caps` bit: the node takes `JobCancel{ERR_UNKNOWN_JOB}` from its peer for a run that was left, not for a job that was cancelled: what it prepares for the job serves the next run (SPEC.md §11.7). */
+#define AVA1_CAP_JOB_LEFT 32ULL
 /* RPC `job.copy`: `JobCopy` request, `Status` reply; a copy or move on the node itself (SPEC.md §7.1, §15.5). */
 #define AVA1_METHOD_JOB_COPY 16ULL
 /* RPC `job.status`: `JobRef` request, `Status` reply (SPEC.md §7.1). */
@@ -1042,6 +1044,10 @@ typedef struct {
     /* `JOB_DOWNLOAD`: the credit the opener grants, in bytes (SPEC.md §12.4). */
     int has_credit;
     uint64_t credit;
+    /* A number the opener gives this attempt. The answer repeats it: a job that was stopped and is opened again at once may
+     * still get the answer to its first open, which is not about this one (SPEC.md §11.3). */
+    int has_run;
+    uint32_t run;
 } ava1_job_open_t;
 
 int ava1_job_open_encode(const ava1_job_open_t *m, ava1_w_t *w);
@@ -1063,6 +1069,9 @@ typedef struct {
     int has_message;
     const uint8_t *message;
     uint16_t message_len;
+    /* The `run` of the `JobOpen` this answers, when it had one (SPEC.md §11.3). */
+    int has_run;
+    uint32_t run;
 } ava1_job_open_ack_t;
 
 int ava1_job_open_ack_encode(const ava1_job_open_ack_t *m, ava1_w_t *w);
@@ -1091,6 +1100,10 @@ typedef struct {
     uint64_t bytes;
     /* BLAKE3 over every entry, without its ext (SPEC.md §11.3). */
     uint8_t manifest_hash[32];
+    /* The sequence number the sender gives its next lane frame. An earlier one is a frame of an earlier run of this job
+     * that was still on the way: it names its files by that run's list, so the receiver drops it (SPEC.md §12.3). */
+    int has_first_seq;
+    uint32_t first_seq;
 } ava1_manifest_end_t;
 
 int ava1_manifest_end_encode(const ava1_manifest_end_t *m, ava1_w_t *w);

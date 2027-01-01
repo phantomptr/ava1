@@ -46,7 +46,16 @@ static int write_file_atomic(const char *path, const uint8_t *data, size_t n, in
         return -1;
     }
     ava1_parent_of(path, dir, sizeof dir);
-    return ava1_sync_dir(dir) == 0 ? 0 : -1;
+    /* It is written, and that is what the caller is told: taken for a failure, a pairing would be refused that the next
+     * start knows. No descriptor left, or a drive that hiccups, passes. */
+    for (fd = 0; ava1_sync_dir(dir) != 0; fd++) {
+        if (fd == 5) {
+            fprintf(stderr, "[ava1] %s is written, but its folder cannot be synced: %s\n", path, strerror(errno));
+            break;
+        }
+        ava1_platform_sleep_ms(50);
+    }
+    return 0;
 }
 
 int ava1_identity_load_or_create(const char *path, ava1_identity_t *id) {

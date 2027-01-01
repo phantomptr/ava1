@@ -89,8 +89,15 @@ uint32_t ava1_recv_recover_pass(const char *jobs_dir, uint32_t max);
 /* Pack bytes of files not yet swept, all jobs together (the cross-job cap's counter). */
 void ava1_unswept_add(int64_t delta);
 uint64_t ava1_unswept_total(void);
+/* Bytes of data frames that came for the job's session: part of a frame is a sign of life too. `*frames`: how many have come
+ * whole, of all its jobs. */
+uint64_t ava1_data_arriving(ava1_job_t *j, uint64_t *frames);
 /* 0 once ava1_data_stop has begun: long background work (recovery) checks it and returns. */
 int ava1_data_running(void);
+/* Takes job `id`, which nobody has open, and its destination for somebody who removes its files (job.discard, the clean-up):
+ * a listed placeholder, to be ended with ava1_job_free_one and ava1_job_put. NULL while the job is listed, or with `alone` while
+ * another job writes to that destination. */
+ava1_job_t *ava1_data_hold(const uint8_t id[16], const char *root, int alone);
 /* The roots of up to `max` uploads a session is sending now (attached, not finished or stopping,
  * not a recovery placeholder), read under the open lock: the console page's "Uploading" badge. */
 int ava1_data_upload_roots(char (*roots)[AVA1_MAX_PATH + 1], unsigned max);
@@ -106,6 +113,9 @@ void ava1_budget_give(uint64_t n);
  * when unreadable). The apply engine's pending small-file descriptors, all jobs together,
  * stay within ava1_pend_share() (half of it); disk.calibrate holds at most that many. */
 int ava1_data_boot_recovered(void); /* the start-time recovery pass has run */
+/* A message the job's peer waits for could not be made (no memory): the session ends as if it had been lost on the way,
+ * and the peer takes the job up again. A local copy has no session and nobody to tell it again: it fails. */
+void ava1_data_untold(ava1_job_t *j);
 uint32_t ava1_fd_budget(void);
 /* Reads and raises RLIMIT_NOFILE and probes the real descriptor ceiling (it opens descriptors until the
  * kernel refuses, for a moment). Call it before any listener thread exists; the data layer's start then
@@ -162,19 +172,30 @@ int ava1_data_rpc(uint16_t method, const uint8_t *body, uint32_t len, uint8_t *o
 /* JOB_CANCEL without the owner check, for the console page (which runs under its own identity
  * and may stop any job, a paired PC's included): AVA1_STATUS_OK, or AVA1_ERR_UNKNOWN_JOB. */
 int ava1_job_cancel_any(const uint8_t id[16]);
+/* Whether a job.copy or c2c.send that is still listing its source, and so is no job yet, was cancelled. */
+int ava1_beginning_cancelled(const uint8_t id[16]);
+/* The user has cancelled the JobOpen of `id` that the session `sid` has in progress: the JobCancel waits behind it. */
+int ava1_open_cancelled(const uint8_t id[16], const uint8_t sid[16]);
 /* Five file-create/fsync measurements used to choose an initial worker count. */
 int ava1_calibrate(const uint8_t *body, uint32_t len, uint8_t *out, size_t cap, size_t *out_len);
-/* Attaches a job to session `sid`: its messages go there (waiting sends), its lanes are
- * counted, frames held for an earlier session are dropped and lane frames wait for the
- * new session's map. `credit` nonzero is this attach's grant (JobOpenAck.credit): the
- * sender's allowance restarts from it; 0 (Resume) keeps the allowance running. Returns 0,
- * or -1 when the job is no longer listed or its feeder cannot start (the job is parked). */
 /* Drops the control frames waiting in the inbox: a new session's JobOpen starts its own manifest. Called
  * with j->mu held (cmu nests inside it). */
 void ava1_data_inbox_void(ava1_job_t *j);
 /* Whether a control frame that came under attach `gen` still belongs to the job's session (0: always). */
 int ava1_data_ctl_current(ava1_job_t *j, uint64_t gen);
-int ava1_job_attach(ava1_job_t *j, const uint8_t sid[16], uint64_t credit);
+/* Attaches a job to session `sid`: its messages go there (waiting sends), its lanes are
+ * counted, frames held for an earlier session are dropped and lane frames wait for the
+ * new session's map. `grant`: the sender's allowance starts anew, from what is free now, which is
+ * put there for the caller to tell it (JobOpenAck.credit, or a Credit after a Resume); NULL for a sender's
+ * job, which grants nothing. Returns 0, or -1 when the job is no longer listed or its feeder cannot start
+ * (the job is parked). */
+int ava1_job_attach(ava1_job_t *j, const uint8_t sid[16], uint64_t *grant);
+/* The sender has been told its grant: credit freed since may follow. A sender drops a Credit that comes before its
+ * JobOpenAck, and its window would stay smaller for good. */
+void ava1_data_granted(ava1_job_t *j, const uint8_t sid[16]); /* `sid`: the session that was told */
+/* Gives the sender the credit freed since, when it is `least` bytes or more and the job is not holding it back
+ * (JF_READBACK). Kept while no session is there: its grant will hold it. */
+void ava1_data_give_credit(ava1_job_t *j, uint64_t least);
 
 /* Records a failure found off the job thread (a sender job's on_frame hook, a worker):
  * the job thread ends the job within one 25 ms tick. Never blocks on I/O. */
@@ -188,6 +209,8 @@ void ava1_data_feed_hold(ava1_job_t *j, int hold);
 extern uint32_t ava1_data_test_open_delay_ms;
 extern uint32_t ava1_data_test_open_work_delay_ms; /* the slow work of a JobOpen waits this long */
 extern uint32_t ava1_data_test_map_delay_ms;
+extern uint32_t ava1_data_test_attach_delay_ms; /* an opened upload is attached to its session this late */
+extern uint32_t ava1_data_test_ack_delay_ms; /* the JobOpenAck goes out this late: its thread did not run */
 extern int ava1_data_test_ack_fail;        /* JobOpenAck's send "fails" with this code */
 extern int ava1_data_test_feeder_fail;     /* a job's feeder thread "cannot start" */
 extern uint32_t ava1_data_test_ctl_delay_ms;  /* the feeder waits this long after taking a control frame */

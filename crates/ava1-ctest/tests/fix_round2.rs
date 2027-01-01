@@ -123,6 +123,7 @@ async fn a_cap_refusal_landing_mid_open_refuses_the_open_busy() {
             files: m.files(),
             bytes: m.bytes(),
             manifest_hash: m.hash(),
+            first_seq: None,
         };
         let mut link = s.job(job);
         link.control

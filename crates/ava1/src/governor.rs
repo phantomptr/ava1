@@ -349,7 +349,8 @@ impl Governor {
                 LaneStep::Hold(0) => LaneStep::Steady,
                 LaneStep::Hold(n) => LaneStep::Hold(n - 1),
                 LaneStep::Trying { before, wait: 0 } => {
-                    if rate >= before * gain {
+                    // (On a slow link a tick may see no frame arrive: nothing is no gain over nothing.)
+                    if rate > 0.0 && rate >= before * gain {
                         LaneStep::Steady
                     } else {
                         self.lanes = self.lanes.saturating_sub(1).max(1);

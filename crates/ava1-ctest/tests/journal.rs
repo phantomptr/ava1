@@ -94,13 +94,14 @@ fn the_c_compaction_replays_to_the_same_state_in_rust() {
     for i in 0..20u32 {
         let r = Record::Batch(JnlBatch {
             files: vec![FileRun { first: i, count: 1 }],
+            // File 70 never finishes: of a finished one a snapshot keeps no ranges and no root.
             ranges: vec![FileRange {
-                file_id: 7,
+                file_id: 70,
                 offset: (i as u64) << 20,
                 len: 1 << 20,
             }],
             roots: vec![RootItem {
-                file_id: 7,
+                file_id: 70,
                 root: [i as u8; 32],
             }],
             pack_len: None,

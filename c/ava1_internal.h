@@ -5,6 +5,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 
 #include "ava1_b3.h"
@@ -21,10 +22,21 @@
 
 static inline uint64_t ava1_groups_of(uint64_t size) { return (size + AVA1_GROUP_LEN - 1) / AVA1_GROUP_LEN; }
 
+/* Everything below the job's folder is its own work (a folder that is new, SPEC.md §15.5). */
+static inline int ava1_own_tree(const ava1_job_t *j) { return j->staged && !(j->flags & AVA1_JF_SINGLE_FILE); }
+
+/* The file has the list's time, as far as its drive can tell: some keep it in steps of two seconds (FAT32, exFAT). */
+int ava1_has_time(ava1_job_t *j, const struct stat *st, uint64_t mtime);
+/* Which times the drive of the folder `dir` keeps, asked with a file made for it: 1 every second (also when it cannot be asked), 2 every
+ * other second, 0 none that it is given. */
+int ava1_times_kept(const char *dir, const uint8_t job_id[16]);
+
 /* A directory's entries are durable only once it is synced (SPEC.md §12.6). 0 or an errno;
  * a filesystem that cannot sync a directory (EINVAL, ENOTSUP) is not an error. */
 int ava1_sync_dir(const char *dir);
 void ava1_parent_of(const char *p, char *out, size_t cap);
+/* The name a small file is written under, in its own folder, until it is whole. The length, as snprintf. */
+int ava1_small_name(char *out, size_t cap, const uint8_t job_id[16], uint32_t file_id);
 /* mkdir -p of every directory above `path` (not `path` itself). 0 or -errno. */
 int ava1_mkparents(const char *path);
 /* mkdir -p of `path` itself too; with `sync`, the parent of every directory it creates is

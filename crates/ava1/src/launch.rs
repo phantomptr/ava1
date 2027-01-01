@@ -168,8 +168,7 @@ impl LaunchTokens {
             f.write_all(text.as_bytes())?;
             f.sync_all()?;
         }
-        std::fs::rename(tmp.path(), path)?;
-        tmp.disarm();
+        tmp.place(path)?;
         Ok(())
     }
 

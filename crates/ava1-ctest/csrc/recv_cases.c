@@ -222,12 +222,12 @@ static const char *recovery_keeps_the_log(void) {
     if (geteuid() == 0) return NULL; /* root writes a read-only file all the same */
     ava1_data_stop();
     snprintf(p, sizeof p, "%s/b", root);
-    CHECK(truncate(p, 0) == 0 && chmod(p, 0400) == 0); /* lost its pages, and cannot be written for now */
+    CHECK(truncate(p, 0) == 0 && chmod(root, 0500) == 0); /* lost its pages, and nothing can be written there for now */
     SET(fail_sweep_of, -2);
     CHECK(ava1_data_start(&cfg) == 0);
     WAIT(ava1_data_boot_recovered(), 30000);
     CHECK(has_log()); /* the only copy of b */
-    CHECK(chmod(p, 0600) == 0);
+    CHECK(chmod(root, 0755) == 0);
     counts_reset();
     CHECK((j = open_job(0, NULL)) != NULL);
     manifest(j, BC, 2);
@@ -252,9 +252,14 @@ static const char *failed_recovery_refuses_the_open(void) {
     ava1_data_stop();
     CHECK(ava1_data_start(&cfg) == 0);
     WAIT(ava1_data_boot_recovered(), 60000);
-    CHECK(open_job(AVA1_JF_SINGLE_FILE, &st) == NULL); /* never a new job over the log */
-    CHECK(st == AVA1_ERR_BUSY);
+    /* The open is answered at once; the log settles before the map, and never is there a new job over it. */
+    counts_reset();
+    CHECK((j = open_job(AVA1_JF_SINGLE_FILE, &st)) != NULL && st == AVA1_STATUS_OK);
+    manifest(j, &one, 1);
+    WAIT(GET(n_maps), 30000);
+    CHECK(GET(map_status) == AVA1_ERR_BUSY);
     CHECK(has_log());
+    ava1_job_put(j);
     SET(fail_sweep_of, -2);
     counts_reset();
     CHECK((j = open_job(AVA1_JF_SINGLE_FILE, NULL)) != NULL);
@@ -351,17 +356,18 @@ static const char *a_root_of_the_old_session_does_not_block_the_new(void) {
     ava1_mstore_t none;
     uint8_t b[256];
     ava1_w_t w;
+    uint64_t grant;
     int i, have = 0;
     (void)mkdir(root, 0755);
     CHECK((j = open_job(0, NULL)) != NULL);
-    CHECK(ava1_job_attach(j, s1, 64u << 20) == 0);
+    CHECK(ava1_job_attach(j, s1, &grant) == 0);
     memset(&fr, 0, sizeof fr);
     memcpy(fr.job_id, ID, 16);
     ava1_w_init(&w, b, sizeof b);
     CHECK(ava1_file_root_encode(&fr, &w) == 0);
     (void)h->on_control(s1, OWNER, AVA1_TYPE_FILE_ROOT, 0, b, w.len);
     CHECK((k = open_job(0, NULL)) == j);
-    CHECK(ava1_job_attach(k, s2, 64u << 20) == 0);
+    CHECK(ava1_job_attach(k, s2, &grant) == 0);
     memset(&x, 0, sizeof x);
     memcpy(x.job_id, ID, 16);
     memset(&none, 0, sizeof none);

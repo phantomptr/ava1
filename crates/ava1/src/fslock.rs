@@ -36,6 +36,21 @@ pub fn lock(path: &Path) -> io::Result<FileLock> {
     Ok(FileLock { _file: file })
 }
 
+/// The lock for `path` when nobody holds it now; `None` when somebody does.
+pub(crate) fn try_lock(path: &Path) -> io::Result<Option<FileLock>> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(sidecar(path))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(FileLock { _file: file })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 /// A temp path beside `path` that only this call will ever use: pid plus a counter, so
 /// two threads or two processes writing the same file never share (or truncate) one.
 pub fn unique_tmp(path: &Path) -> PathBuf {
@@ -61,9 +76,24 @@ impl TmpGuard {
     pub fn path(&self) -> &Path {
         self.0.as_deref().expect("armed")
     }
-    /// Keeps the file (call it once the file has been renamed into place).
+    /// Keeps the file (call it once the file has been renamed into place; [`place`](Self::place) does both).
     pub fn disarm(mut self) {
         self.0 = None;
+    }
+    /// Renames the file to `path`, and sees to it that a power cut does not undo that: an identity would be lost, or a
+    /// device that was removed trusted again.
+    pub fn place(mut self, path: &Path) -> std::io::Result<()> {
+        std::fs::rename(self.path(), path)?;
+        self.0 = None;
+        let dir = match path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        // It is there now, whatever this says: taken for a failure, the caller would go on with the old contents.
+        if let Err(e) = crate::journal::sync_dir(dir) {
+            crate::diag::line(format_args!("[ava1] {}: {e}", dir.display()));
+        }
+        Ok(())
     }
 }
 
