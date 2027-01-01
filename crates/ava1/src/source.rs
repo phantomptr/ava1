@@ -3,6 +3,39 @@
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
+/// An error of the system with the file it is about: what the `io::Error` of [`SendError::Source`](crate::send::SendError)
+/// holds then. The error itself is its [`source`](std::error::Error::source), with its `raw_os_error`.
+#[derive(Debug)]
+pub struct FileError {
+    /// The file or folder, as this side names it.
+    pub path: String,
+    /// What the system said.
+    pub cause: io::Error,
+}
+
+impl std::fmt::Display for FileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path, self.cause)
+    }
+}
+
+impl std::error::Error for FileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+/// `e` with the file it is about, of the same kind. An error that a [`Source`] or a sink made itself stays as it is: the
+/// application looks for its own type in it. So does one that says that no descriptor is left: what waits for one asks for its
+/// number.
+pub(crate) fn at_path(path: impl std::fmt::Display, cause: io::Error) -> io::Error {
+    if cause.get_ref().is_some() || crate::recv::is_fd_exhausted(&cause) {
+        return cause;
+    }
+    let path = path.to_string();
+    io::Error::new(cause.kind(), FileError { path, cause })
+}
+
 /// Positioned reads from one open file. Readers run on their own threads, so each holds
 /// its own `ReadAt`.
 pub trait ReadAt: Send {
@@ -205,8 +238,7 @@ impl Source for LocalSource {
         let (mut out, mut gone) = (Vec::new(), Vec::new());
         let here = || {
             let at = self.path(rel);
-            let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", at.display()));
-            std::fs::read_dir(&at).map_err(named)
+            std::fs::read_dir(&at).map_err(|e| at_path(at.display(), e))
         };
         for e in here()? {
             let e = e?;
