@@ -91,9 +91,13 @@ static time_t move_began(const char *dir, const char *src) {
     struct stat st;
     int fd;
     moving_path(dir, p, sizeof p);
-    if (lstat(p, &st) == 0) return st.st_mtime;
+    if ((fd = open(p, O_RDONLY | O_NOFOLLOW)) >= 0) {
+        const time_t since = fstat(fd, &st) == 0 ? st.st_mtime : 0;
+        close(fd);
+        return since;
+    }
     ava1_mount_of(src, mount, sizeof mount);
-    if ((fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600)) < 0) return 0;
+    if ((fd = open(p, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600)) < 0) return 0;
     if (pwrite(fd, mount, strlen(mount), 0) == (ssize_t)strlen(mount)) (void)fsync(fd); /* empty it says as much, but not where */
     close(fd);
     (void)ava1_sync_dir(dir);
@@ -438,6 +442,15 @@ static int is_as_copied(ava1_job_t *j, uint32_t i, const char *p, const struct s
     return same_bytes(p, copy, j->m.e[i].size);
 }
 
+/* Deletes the source file `p`, which was as `st` says when it was checked. That may have taken long, as its bytes are compared:
+ * it is looked at again right before, and one that somebody has saved meanwhile stays. */
+static int delete_checked(const char *p, const struct stat *st) {
+    struct stat now;
+    if (lstat(p, &now) != 0) return errno == ENOENT ? 0 : -1;
+    if (now.st_ino != st->st_ino || now.st_dev != st->st_dev || now.st_size != st->st_size || version_of(&now) != version_of(st)) return -1;
+    return unlink(p);
+}
+
 /* Delete only the files the manifest saw. A changed file stays at the source; an
  * unlink failure is reported to job.status rather than silently called success. */
 static int delete_source(ava1_job_t *j) {
@@ -452,7 +465,7 @@ static int delete_source(ava1_job_t *j) {
         /* Directory mode; the per-file checks below do the deletion. */
     } else {
         if (lstat(j->src, &st) == 0) {
-            if (j->m.n != 1 || !is_as_copied(j, 0, j->src, &st) || unlink(j->src) != 0) left++;
+            if (j->m.n != 1 || !is_as_copied(j, 0, j->src, &st) || delete_checked(j->src, &st) != 0) left++;
         } else if (errno != ENOENT) left++;
         __atomic_store_n(&ava1_copy_test_delete_active, 0, __ATOMIC_RELEASE);
         return left;
@@ -464,7 +477,7 @@ static int delete_source(ava1_job_t *j) {
                 continue;
             }
             if (lstat(p, &st) == 0) {
-                if (!is_as_copied(j, i, p, &st) || unlink(p) != 0) left++;
+                if (!is_as_copied(j, i, p, &st) || delete_checked(p, &st) != 0) left++;
             } else if (errno != ENOENT) left++;
         }
     for (i = j->m.n; i-- > 0;)

@@ -505,8 +505,15 @@ static int rm_tree(const char *p, const struct stat *top, uint64_t *steps, const
     if (!q) return -ENOMEM;
     do { /* again as long as that helps: a drive may skip entries of a listing that others are deleted from */
         DIR *d = opendir(p);
+        struct stat now;
         if (!d) {
             rc = -errno;
+            break;
+        }
+        /* opendir follows a link: one that has just taken the folder's place would lead out of the tree. */
+        if (lstat(p, &now) != 0 || !S_ISDIR(now.st_mode) || now.st_dev != st.st_dev || now.st_ino != st.st_ino) {
+            closedir(d);
+            rc = -EAGAIN;
             break;
         }
         removed = 0;
