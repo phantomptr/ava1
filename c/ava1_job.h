@@ -163,8 +163,8 @@ struct ava1_job {
     _Atomic uint8_t kind;
     _Atomic uint8_t policy;
     uint32_t flags;
-    int staged;
-    int dest_held;                  /* staged and <root> is our empty lock folder */
+    _Atomic int staged;
+    _Atomic int dest_held;                  /* staged and <root> is our empty lock folder */
     char root[AVA1_MAX_PATH + 1];   /* the job root as requested */
     char base[AVA1_MAX_PATH + 16];  /* where entries land: root, or root.ava-part */
     char dir[512];                  /* job directory (journal, manifest, outboards) */
@@ -189,7 +189,7 @@ struct ava1_job {
     _Atomic int landed;             /* what the job made is in its place: never to be cleared (job thread) */
     ava1_mstore_t m;                /* the manifest; file ids index everything below */
     ava1_mstore_t m_in;             /* pages of a JobOpen still arriving */
-    int have_manifest;
+    _Atomic int have_manifest;
     int replay_done;                /* the journal ended with JnlDone */
     uint16_t replay_status;         /* ... and this status */
     uint8_t manifest_hash[32];
@@ -308,7 +308,7 @@ struct ava1_job {
     int tree_kept;                  /* a staged tree of an earlier run: it may hold files the journal does not call done */
     /* The key JnlOpen names as the job's opener (ext `owner`), kept so a compaction writes it again even
      * for a job recovery reopened under its all-zero key. */
-    int has_jnl_owner;
+    _Atomic int has_jnl_owner;
     uint8_t jnl_owner[32];
     uint64_t rb_files, rb_bytes, rb_us, rb_mismatches;
     uint64_t rb_read_us, rb_hash_us; /* summed over read-back threads: where the time went */

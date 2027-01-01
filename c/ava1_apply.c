@@ -3627,8 +3627,10 @@ int ava1_apply_compact(ava1_job_t *j) {
          * reopened under the all-zero key, the one its journal named. */
         static const uint8_t zero[32];
         if (memcmp(j->owner, zero, 32) != 0) {
+            pthread_mutex_lock(&j->mu); /* job.parked looks at it meanwhile */
             memcpy(j->jnl_owner, j->owner, 32);
             j->has_jnl_owner = 1;
+            pthread_mutex_unlock(&j->mu);
         }
         if (j->has_jnl_owner) {
             o.has_owner = 1;

@@ -185,7 +185,7 @@ static int replay_one(replay_t *r, uint8_t kind, const uint8_t *body, size_t len
             memcmp(o.root, j->root, o.root_len) != 0)
             return 1;
         memcpy(j->manifest_hash, o.manifest_hash, 32);
-        if (o.has_owner) {
+        if (o.has_owner && (!j->has_jnl_owner || memcmp(j->jnl_owner, o.owner, 32) != 0)) { /* (read a second time it is the same) */
             memcpy(j->jnl_owner, o.owner, 32);
             j->has_jnl_owner = 1;
         }
@@ -2722,8 +2722,10 @@ static uint16_t adopt(ava1_job_t *j, ava1_mstore_t *in, const uint8_t hash[32], 
         o.root = (const uint8_t *)j->root;
         o.root_len = (uint16_t)strlen(j->root);
         if (!owner_is_recovery(j->owner)) { /* job.parked lists it to this key alone (SPEC.md §7.1.2) */
+            pthread_mutex_lock(&j->mu); /* job.parked looks at it meanwhile (from_table) */
             memcpy(j->jnl_owner, j->owner, 32);
             j->has_jnl_owner = 1;
+            pthread_mutex_unlock(&j->mu);
         }
         if (j->has_jnl_owner) {
             o.has_owner = 1;
